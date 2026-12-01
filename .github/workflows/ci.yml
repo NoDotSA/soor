@@ -22,7 +22,7 @@ jobs:
     name: fmt, clippy, test, audit, deny
     runs-on: [self-hosted]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Ensure C toolchain on runner
         run: |
@@ -83,7 +83,7 @@ jobs:
     runs-on: [self-hosted]
     needs: checks
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Ensure C toolchain on runner
         run: |
@@ -118,8 +118,24 @@ jobs:
           fi
           rustup toolchain install
 
-      # zig provides the ARM64 linker/sysroot, so the runner needs no sudo or Docker.
-      - uses: mlugg/setup-zig@v2
+      # zig provides the ARM64 linker/sysroot. Pinned release, verified by SHA-256,
+      # cached on the runner between runs.
+      - name: Install zig
+        env:
+          ZIG_VERSION: 0.17.1
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        run: |
+          dir="$HOME/.cache/soor-ci/zig-$ZIG_VERSION"
+          if [ ! -x "$dir/zig" ]; then
+            tmp=$(mktemp -d)
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+            echo "$ZIG_SHA256  $tmp/zig.tar.xz" | sha256sum -c -
+            mkdir -p "$dir"
+            tar -xJf "$tmp/zig.tar.xz" -C "$dir" --strip-components=1
+            rm -rf "$tmp"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/zig" version
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
