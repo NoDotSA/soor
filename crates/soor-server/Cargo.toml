@@ -1,0 +1,16 @@
+[package]
+name = "soor-server"
+description = "SOOR all-in-one build for home users: DR node plus dashboard."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+soor-dr = { path = "../soor-dr" }
+soor-mgmt = { path = "../soor-mgmt" }

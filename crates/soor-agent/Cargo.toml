@@ -1,0 +1,18 @@
+[package]
+name = "soor-agent"
+description = "SOOR agent daemon and client/admin CLI (`soor` binary)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[[bin]]
+name = "soor"
+path = "src/main.rs"

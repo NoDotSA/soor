@@ -1,6 +1,28 @@
-[package]
-name = "soor"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
+license = "BUSL-1.1"
+repository = "https://github.com/NoDotSA/soor"
+publish = false
 
-[dependencies]
+[workspace.lints.rust]
+# No `unsafe` outside isolated FFI modules (which opt out with a safety comment).
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# No panics on bad input.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
