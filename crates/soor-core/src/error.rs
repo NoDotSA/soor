@@ -31,6 +31,15 @@ pub enum Error {
     InvalidParams(&'static str),
     #[error("compression failed")]
     Compress,
+    #[error("invalid catalogue: {0}")]
+    InvalidCatalogue(&'static str),
+    #[error("encoded tree is {0} bytes, over the maximum chunk size")]
+    TreeTooLarge(usize),
+    #[error("expected a {expected:?} chunk, found {found:?}")]
+    WrongKind {
+        expected: crate::Kind,
+        found: crate::Kind,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

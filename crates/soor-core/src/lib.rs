@@ -4,6 +4,7 @@
 //! layouts must never change for format version 1: existing repositories and
 //! the frozen test vectors depend on them.
 
+pub mod catalogue;
 pub mod chunker;
 pub mod compress;
 mod error;

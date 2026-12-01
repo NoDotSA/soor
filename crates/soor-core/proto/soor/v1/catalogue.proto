@@ -1,0 +1,62 @@
+syntax = "proto3";
+package soor.v1;
+
+import "soor/v1/common.proto";
+
+// Catalogue: a Merkle tree of tree chunks, each a serialised Tree, sealed like
+// any data chunk with kind = catalogue. Field numbers are part of the storage
+// format and never change. Fields are declared in tag order.
+
+message Tree { repeated Entry entries = 1; }   // sorted by name bytes, unique names
+
+message Entry {
+  bytes name = 1;                 // raw bytes (Linux) or UTF-16LE (Windows), never normalised
+  enum Type { FILE = 0; DIR = 1; SYMLINK = 2; HARDLINK = 3; DEVICE = 4; FIFO = 5; SOCKET = 6; }
+  Type type = 2;
+  uint32 mode = 3;                // POSIX permission bits incl. setuid/sticky
+  uint32 uid = 4;
+  uint32 gid = 5;
+  string user = 6;                // names, for cross-host restore mapping
+  string group = 7;
+  int64 mtime_ns = 8;
+  int64 ctime_ns = 9;
+  int64 btime_ns = 10;
+  uint64 size = 11;
+  repeated ChunkRef content = 12; // FILE: ordered chunk list
+  ChunkId subtree = 13;           // DIR: child tree chunk
+  bytes link_target = 14;         // SYMLINK
+  bytes hardlink_target = 15;     // HARDLINK: path of first occurrence within snapshot
+  uint64 rdev = 16;               // DEVICE
+  repeated Xattr xattrs = 17;     // incl. POSIX ACLs (system.posix_acl_*), SELinux labels
+  bytes windows_sd = 18;          // Windows security descriptor (self-relative)
+  uint32 windows_attrs = 19;
+  repeated AltStream ads = 20;    // NTFS alternate data streams
+  bool possibly_inconsistent = 21;
+  bool sparse = 22;
+}
+
+// A sparse hole is ChunkRef{hole = true, plain_len} with no id.
+message ChunkRef { ChunkId id = 1; uint32 plain_len = 2; uint64 offset = 3; bool hole = 4; }
+message Xattr { bytes name = 1; bytes value = 2; }
+message AltStream { bytes name = 1; repeated ChunkRef content = 2; }
+
+// Sealed as a catalogue chunk. A DR stores it encrypted and keeps only
+// {snapshot_id, agent, priority, committed_at, partial, root, logical_bytes}
+// in plaintext.
+message SnapshotRecord {
+  bytes snapshot_id = 1;          // 16 random bytes
+  NodeId agent = 2;
+  string hostname = 3;
+  repeated string folders = 4;    // configured roots in this snapshot group
+  uint32 priority = 5;
+  int64 started_ms = 6;
+  int64 finished_ms = 7;
+  ChunkId root = 8;
+  bool partial = 9;
+  uint64 files = 10;
+  uint64 logical_bytes = 11;
+  uint64 new_bytes = 12;
+  uint32 skipped_files = 13;
+  uint32 format_version = 14;
+  uint32 key_id = 15;
+}

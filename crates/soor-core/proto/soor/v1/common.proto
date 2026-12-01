@@ -1,0 +1,9 @@
+syntax = "proto3";
+package soor.v1;
+
+// Identifiers shared by the catalogue and the wire protocol. All IDs are raw
+// bytes, never hex strings. Fields are declared in tag order: canonical
+// encoding writes them in that order.
+
+message ChunkId { bytes id = 1; }   // 32 bytes, keyed BLAKE3
+message NodeId  { bytes id = 1; }   // 32 bytes = BLAKE3(ed25519 public key)

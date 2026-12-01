@@ -15,6 +15,7 @@ workspace = true
 blake3 = "=1.8.9"
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 fastcdc = "=5.0.0"
+prost = "=0.14.6"
 subtle = "=2.6.1"
 thiserror = "=2.0.21"
 zeroize = { version = "=1.9.2", features = ["derive"] }
@@ -33,3 +34,7 @@ vectors = []
 [[example]]
 name = "gen_vectors"
 required-features = ["vectors"]
+
+[build-dependencies]
+prost-build = "=0.14.6"
+protox = "=0.10.0"
