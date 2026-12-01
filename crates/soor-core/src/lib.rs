@@ -1,0 +1,22 @@
+//! SOOR core: chunking, hashing, crypto, chunk format, catalogue types.
+//!
+//! Everything here is a storage format. Context strings, constants and byte
+//! layouts must never change for format version 1: existing repositories and
+//! the frozen test vectors depend on them.
+
+pub mod chunker;
+pub mod compress;
+mod error;
+pub mod format;
+pub mod keys;
+pub mod seal;
+
+pub use error::Error;
+pub use format::{ChunkId, Compression, Kind};
+pub use keys::{KeyRing, MasterKey};
+pub use seal::{Opened, Sealed};
+
+/// DR-side integrity hash of a framed chunk: plain BLAKE3, no key needed.
+pub fn storage_hash(framed: &[u8]) -> [u8; 32] {
+    *blake3::hash(framed).as_bytes()
+}
