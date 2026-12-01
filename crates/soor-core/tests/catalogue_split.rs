@@ -1,0 +1,228 @@
+//! Directories larger than one chunk are split into continuation trees.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+mod common;
+use common::*;
+use soor_core::catalogue::{
+    self,
+    pb::{ChunkRef, Entry, Tree, entry::Type},
+};
+use soor_core::{ChunkId, Error, KeyRing, MasterKey, format};
+use std::collections::HashMap;
+
+fn ring() -> KeyRing {
+    KeyRing::new(MasterKey::from_bytes(test_master()))
+}
+
+fn file(i: u32) -> Entry {
+    Entry {
+        name: format!("file-{i:08}").into_bytes(),
+        r#type: Type::File as i32,
+        size: 4096,
+        content: vec![ChunkRef {
+            id: Some(ChunkId::from_bytes([(i % 251) as u8; 32]).into()),
+            plain_len: 4096,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// Entry carrying a large opaque blob, to make big trees cheaply.
+fn blob(i: u32, len: usize) -> Entry {
+    Entry {
+        name: format!("blob-{i:04}").into_bytes(),
+        r#type: Type::File as i32,
+        windows_sd: vec![(i % 256) as u8; len],
+        ..Default::default()
+    }
+}
+
+fn store(sealed: &catalogue::SealedDir) -> HashMap<ChunkId, Vec<u8>> {
+    sealed
+        .chunks
+        .iter()
+        .map(|s| (s.chunk_id, s.framed.clone()))
+        .collect()
+}
+
+fn fetcher(m: &HashMap<ChunkId, Vec<u8>>) -> impl FnMut(&ChunkId) -> Result<Vec<u8>, Error> + '_ {
+    move |id| {
+        m.get(id)
+            .cloned()
+            .ok_or(Error::InvalidCatalogue("missing chunk"))
+    }
+}
+
+#[test]
+fn small_directory_is_one_chunk() {
+    let r = ring();
+    let entries: Vec<Entry> = (0..10).rev().map(file).collect(); // unsorted input
+    let sealed = r.seal_dir(entries.clone()).unwrap();
+    assert_eq!(sealed.chunks.len(), 1);
+    assert_eq!(sealed.chunks[0].chunk_id, sealed.root);
+
+    let mut want = entries;
+    catalogue::sort_entries(&mut want).unwrap();
+    let m = store(&sealed);
+    assert_eq!(r.read_dir(&sealed.root, fetcher(&m)).unwrap(), want);
+}
+
+#[test]
+fn large_directory_splits_and_reassembles() {
+    let r = ring();
+    let entries: Vec<Entry> = (0..90_000).map(file).collect(); // ~6.5 MiB encoded
+    assert!(
+        catalogue::encode_tree_unchecked(&Tree {
+            entries: entries.clone()
+        })
+        .len()
+            > format::MAX_PLAIN_LEN
+    );
+    let sealed = r.seal_dir(entries.clone()).unwrap();
+    assert!(sealed.chunks.len() >= 3, "parts plus root");
+    for c in &sealed.chunks {
+        let h = format::parse_framed(&c.framed).unwrap();
+        assert!(h.plain_len as usize <= format::MAX_PLAIN_LEN);
+    }
+
+    let m = store(&sealed);
+    let root = r.open_tree(&m[&sealed.root]).unwrap();
+    assert!(
+        root.entries
+            .iter()
+            .all(|e| e.name.starts_with(b"\0cont\0") && e.r#type == Type::Dir as i32)
+    );
+    assert_eq!(root.entries[0].name, b"\0cont\x000");
+
+    assert_eq!(r.read_dir(&sealed.root, fetcher(&m)).unwrap(), entries);
+}
+
+#[test]
+fn more_than_ten_parts_reassemble_in_numeric_order() {
+    let r = ring();
+    let entries: Vec<Entry> = (0..40).map(|i| blob(i, 1 << 20)).collect(); // ~3 per part
+    let sealed = r.seal_dir(entries.clone()).unwrap();
+    let m = store(&sealed);
+    let root = r.open_tree(&m[&sealed.root]).unwrap();
+    assert!(root.entries.len() > 10);
+    // byte order puts "10" before "2"; reading must still follow numeric order
+    let names: Vec<&[u8]> = root.entries.iter().map(|e| e.name.as_slice()).collect();
+    assert_eq!(names[1], b"\0cont\x001");
+    assert_eq!(names[2], b"\0cont\x0010");
+    assert_eq!(r.read_dir(&sealed.root, fetcher(&m)).unwrap(), entries);
+}
+
+#[test]
+fn splitting_is_deterministic() {
+    let r = ring();
+    let entries: Vec<Entry> = (0..12).map(|i| blob(i, 1 << 20)).collect();
+    let a = r.seal_dir(entries.clone()).unwrap();
+    let b = r.seal_dir(entries).unwrap();
+    assert_eq!(a.root, b.root);
+    let ids = |s: &catalogue::SealedDir| s.chunks.iter().map(|c| c.chunk_id).collect::<Vec<_>>();
+    assert_eq!(ids(&a), ids(&b));
+}
+
+#[test]
+fn real_names_with_continuation_prefix_are_refused() {
+    let mut e = file(1);
+    e.name = b"\0cont\x000".to_vec();
+    assert!(ring().seal_dir(vec![e]).is_err());
+}
+
+#[test]
+fn single_entry_over_the_limit_is_refused() {
+    let e = blob(0, format::MAX_PLAIN_LEN + 1);
+    assert!(matches!(
+        ring().seal_dir(vec![e]),
+        Err(Error::EntryTooLarge(_))
+    ));
+}
+
+#[test]
+fn read_dir_rejects_a_chunk_that_is_not_the_requested_one() {
+    let r = ring();
+    let a = r.seal_dir(vec![file(1)]).unwrap();
+    let b = r.seal_dir(vec![file(2)]).unwrap();
+    let wrong = b.chunks[0].framed.clone();
+    assert!(r.read_dir(&a.root, |_| Ok(wrong.clone())).is_err());
+}
+
+fn cont(name: &[u8], target: ChunkId) -> Entry {
+    Entry {
+        name: name.to_vec(),
+        r#type: Type::Dir as i32,
+        subtree: Some(target.into()),
+        ..Default::default()
+    }
+}
+
+/// Seals a hand-made parent tree pointing at `part` and reads it back.
+fn read_parent(parent_entries: Vec<Entry>, part: &soor_core::Sealed) -> Result<Vec<Entry>, Error> {
+    let r = ring();
+    let parent = r
+        .seal_tree(&Tree {
+            entries: parent_entries,
+        })
+        .unwrap();
+    let mut m = HashMap::new();
+    m.insert(parent.chunk_id, parent.framed.clone());
+    m.insert(part.chunk_id, part.framed.clone());
+    r.read_dir(&parent.chunk_id, fetcher(&m))
+}
+
+#[test]
+fn malformed_split_trees_are_rejected() {
+    let r = ring();
+    let part = r
+        .seal_tree(&Tree {
+            entries: vec![file(1)],
+        })
+        .unwrap();
+    let p = part.chunk_id;
+
+    // well-formed control case
+    assert!(read_parent(vec![cont(b"\0cont\x000", p)], &part).is_ok());
+    // numbering must start at 0 and have no gaps
+    assert!(read_parent(vec![cont(b"\0cont\x001", p)], &part).is_err());
+    // leading zeros are not canonical
+    assert!(read_parent(vec![cont(b"\0cont\x0000", p)], &part).is_err());
+    // non-digits
+    assert!(read_parent(vec![cont(b"\0cont\x00x", p)], &part).is_err());
+    // continuation entries cannot be mixed with real entries
+    assert!(read_parent(vec![cont(b"\0cont\x000", p), file(9)], &part).is_err());
+    // continuation entries must be DIR
+    let mut not_dir = cont(b"\0cont\x000", p);
+    not_dir.r#type = Type::File as i32;
+    assert!(read_parent(vec![not_dir], &part).is_err());
+}
+
+#[test]
+fn parts_must_join_in_sorted_order() {
+    // two parts whose entries overlap in name order
+    let r = ring();
+    let p0 = r
+        .seal_tree(&Tree {
+            entries: vec![file(5)],
+        })
+        .unwrap();
+    let p1 = r
+        .seal_tree(&Tree {
+            entries: vec![file(3)],
+        })
+        .unwrap();
+    let parent = r
+        .seal_tree(&Tree {
+            entries: vec![
+                cont(b"\0cont\x000", p0.chunk_id),
+                cont(b"\0cont\x001", p1.chunk_id),
+            ],
+        })
+        .unwrap();
+    let m: HashMap<_, _> = [&p0, &p1, &parent]
+        .iter()
+        .map(|s| (s.chunk_id, s.framed.clone()))
+        .collect();
+    assert!(r.read_dir(&parent.chunk_id, fetcher(&m)).is_err());
+}

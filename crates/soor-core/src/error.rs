@@ -35,6 +35,8 @@ pub enum Error {
     InvalidCatalogue(&'static str),
     #[error("encoded tree is {0} bytes, over the maximum chunk size")]
     TreeTooLarge(usize),
+    #[error("a single catalogue entry encodes to {0} bytes, over the maximum chunk size")]
+    EntryTooLarge(usize),
     #[error("expected a {expected:?} chunk, found {found:?}")]
     WrongKind {
         expected: crate::Kind,
