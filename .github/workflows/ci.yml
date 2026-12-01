@@ -24,14 +24,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check runner prerequisites
+      - name: Ensure C toolchain on runner
         run: |
-          missing=""
-          for t in cc c++ make pkg-config; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+          need() { for t in cc c++ make pkg-config; do command -v "$t" >/dev/null 2>&1 || echo "$t"; done; }
+          missing=$(need | xargs)
           if [ -n "$missing" ]; then
-            echo "::error::Runner is missing:$missing. Install once on the runner host: Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config | RHEL: sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config"
-            exit 1
+            echo "Missing: $missing - installing"
+            if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif sudo -n true 2>/dev/null; then SUDO="sudo -n"; else
+              echo "::error::Missing $missing and the runner user has no passwordless sudo. Install once on the runner host: Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config | RHEL: sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config"
+              exit 1
+            fi
+            if command -v apt-get >/dev/null 2>&1; then
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -q
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q build-essential pkg-config
+            elif command -v dnf >/dev/null 2>&1; then
+              $SUDO dnf install -y -q gcc gcc-c++ make pkgconf-pkg-config
+            else
+              echo "::error::No apt-get or dnf found; install a C toolchain (cc, c++, make, pkg-config) manually."
+              exit 1
+            fi
+            missing=$(need | xargs)
+            [ -z "$missing" ] || { echo "::error::Still missing after install: $missing"; exit 1; }
           fi
+          cc --version | head -1
 
       - name: Ensure rustup and pinned toolchain
         run: |
@@ -70,14 +85,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check runner prerequisites
+      - name: Ensure C toolchain on runner
         run: |
-          missing=""
-          for t in cc c++ make pkg-config; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+          need() { for t in cc c++ make pkg-config; do command -v "$t" >/dev/null 2>&1 || echo "$t"; done; }
+          missing=$(need | xargs)
           if [ -n "$missing" ]; then
-            echo "::error::Runner is missing:$missing. Install once on the runner host: Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config | RHEL: sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config"
-            exit 1
+            echo "Missing: $missing - installing"
+            if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif sudo -n true 2>/dev/null; then SUDO="sudo -n"; else
+              echo "::error::Missing $missing and the runner user has no passwordless sudo. Install once on the runner host: Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config | RHEL: sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config"
+              exit 1
+            fi
+            if command -v apt-get >/dev/null 2>&1; then
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -q
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q build-essential pkg-config
+            elif command -v dnf >/dev/null 2>&1; then
+              $SUDO dnf install -y -q gcc gcc-c++ make pkgconf-pkg-config
+            else
+              echo "::error::No apt-get or dnf found; install a C toolchain (cc, c++, make, pkg-config) manually."
+              exit 1
+            fi
+            missing=$(need | xargs)
+            [ -z "$missing" ] || { echo "::error::Still missing after install: $missing"; exit 1; }
           fi
+          cc --version | head -1
 
       - name: Ensure rustup and pinned toolchain
         run: |
