@@ -24,6 +24,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check runner prerequisites
+        run: |
+          missing=""
+          for t in cc c++ make pkg-config; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+          if [ -n "$missing" ]; then
+            echo "::error::Runner is missing:$missing. Install once on the runner host: Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config | RHEL: sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config"
+            exit 1
+          fi
+
       - name: Ensure rustup and pinned toolchain
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
@@ -60,6 +69,15 @@ jobs:
     needs: checks
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check runner prerequisites
+        run: |
+          missing=""
+          for t in cc c++ make pkg-config; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+          if [ -n "$missing" ]; then
+            echo "::error::Runner is missing:$missing. Install once on the runner host: Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config | RHEL: sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config"
+            exit 1
+          fi
 
       - name: Ensure rustup and pinned toolchain
         run: |
