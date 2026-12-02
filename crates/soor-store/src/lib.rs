@@ -1,5 +1,6 @@
 //! SOOR DR storage: pack segments, placement, erasure coding, index.
 
+pub mod ec;
 mod error;
 pub mod segment;
 pub mod store;

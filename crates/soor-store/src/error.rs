@@ -10,6 +10,8 @@ pub enum Error {
     Corrupt(&'static str),
     #[error("not found")]
     NotFound,
+    #[error("too many shards of the segment are lost to rebuild it")]
+    Unrecoverable,
     #[error("index database error: {0}")]
     Db(#[from] redb::Error),
     #[error("priority must be 0, 1 or 2")]
