@@ -1,1 +1,18 @@
-//! SOOR DR storage: placement, erasure coding, index.
+//! SOOR DR storage: pack segments, placement, erasure coding, index.
+
+mod error;
+pub mod segment;
+
+pub use error::Error;
+
+/// Generated storage records (`soor.v1`).
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::restriction,
+    missing_docs
+)]
+pub mod pb {
+    include!(concat!(env!("OUT_DIR"), "/soor.v1.rs"));
+}

@@ -1,0 +1,22 @@
+syntax = "proto3";
+package soor.v1;
+
+import "soor/v1/common.proto";
+
+// DR-local storage records. Field numbers never change; declared in tag order.
+
+// Index of one sealed segment, written in the segment file's trailer.
+message SegmentIndex {
+  bytes segment_id = 1;           // 16 bytes
+  uint32 k = 2;                   // data shards (1 = single copy)
+  uint32 m = 3;                   // parity shards
+  uint64 shard_size = 4;          // bytes of chunk data in the segment
+  repeated SegmentEntry entries = 5;
+}
+
+message SegmentEntry {
+  ChunkId id = 1;
+  uint64 offset = 2;
+  uint32 framed_len = 3;
+  bytes storage_hash = 4;         // BLAKE3 of the framed chunk
+}

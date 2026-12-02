@@ -1057,6 +1057,15 @@ dependencies = [
 [[package]]
 name = "soor-store"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "prost",
+ "prost-build",
+ "protox",
+ "soor-core",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "subtle"
