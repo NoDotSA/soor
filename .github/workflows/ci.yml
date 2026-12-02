@@ -80,6 +80,21 @@ jobs:
       - name: cargo deny
         run: cargo deny check
 
+  vectors:
+    name: test vectors (independent Python reference)
+    runs-on: [self-hosted]
+    steps:
+      - uses: actions/checkout@v6
+
+      # uv fetches a pinned Python and dependency; no system Python or root needed.
+      - name: Install uv
+        uses: taiki-e/install-action@v2
+        with:
+          tool: uv
+
+      - name: Recompute testvectors/v1.json without the Rust code
+        run: uv run --no-project --python 3.12 --with cryptography==50.0.2 tools/ref/check_vectors.py testvectors/v1.json
+
   fuzz:
     name: fuzz (30 s per target)
     runs-on: [self-hosted]
