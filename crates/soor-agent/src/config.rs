@@ -686,6 +686,26 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             );
         }
     }
+    // a priority group runs whenever any of its folders is due
+    for p in [Priority::High, Priority::Normal, Priority::Low] {
+        let in_group: Vec<&(Folder, Range<usize>)> = folders
+            .iter()
+            .filter(|(f, _)| f.priority.value == p)
+            .collect();
+        if let Some(((first, _), rest)) = in_group.split_first().map(|(a, b)| (*a, b))
+            && let Some((_, span)) = rest
+                .iter()
+                .find(|(f, _)| f.schedule.value != first.schedule.value)
+        {
+            d.warn(
+                span,
+                format!(
+                    "folders with priority {} have different schedules; they are one snapshot group, which runs on each of them",
+                    p.name()
+                ),
+            );
+        }
+    }
     // explicit folders beat parent exclusions
     for (f, span) in &folders {
         let Some(parent) = &f.parent else { continue };

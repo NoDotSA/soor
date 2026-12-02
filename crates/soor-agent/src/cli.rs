@@ -14,6 +14,7 @@ use crate::Error;
 use crate::backup;
 use crate::client::Dr;
 use crate::config::{self, Config, Options, Priority, Report, Severity, Source};
+use crate::daemon;
 use crate::db::StateDb;
 use crate::restore;
 use crate::setup;
@@ -87,6 +88,19 @@ enum Cmd {
         /// Do not ask before replacing files in the original location.
         #[arg(long)]
         yes: bool,
+    },
+    /// Run the agent: back up on schedule until stopped.
+    Run {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Install the agent as a system service (systemd).
+    Install {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Print the service definition instead of installing it.
+        #[arg(long)]
+        print: bool,
     },
     /// Manage the master key.
     Key {
@@ -187,6 +201,8 @@ where
         Cmd::Key { cmd } => finish(key(cmd, out)),
         Cmd::Backup { config, only } => finish(backup(config.as_deref(), &only, out)),
         Cmd::Snapshots { config } => finish(snapshots(config.as_deref(), out)),
+        Cmd::Run { config } => finish(run_daemon(config.as_deref())),
+        Cmd::Install { config, print } => finish(install(config.as_deref(), print, out)),
         Cmd::Restore {
             config,
             snapshot,
@@ -520,6 +536,82 @@ fn restore_cmd(
         );
     }
     Ok(r.failed.is_empty())
+}
+
+fn run_daemon(path: Option<&Path>) -> Result<(), Error> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+    let m = machine(path)?;
+    runtime()?.block_on(daemon::run(
+        m.cfg,
+        m.state,
+        daemon::Options::default(),
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("stopping");
+        },
+    ))
+}
+
+/// The systemd unit that runs `soor run` with this config.
+pub fn systemd_unit(exe: &Path, config: &Path) -> String {
+    format!(
+        "[Unit]
+Description=SOOR backup agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart={} run --config {}
+Restart=on-failure
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target
+",
+        exe.display(),
+        config.display()
+    )
+}
+
+pub const UNIT_PATH: &str = "/etc/systemd/system/soor.service";
+
+fn install(path: Option<&Path>, print: bool, out: &mut dyn Write) -> Result<(), Error> {
+    let config = path.map_or_else(config::default_config_path, Path::to_path_buf);
+    load_config(Some(&config))?;
+    let config = std::path::absolute(&config).map_err(|e| Error::Io(config.clone(), e))?;
+    let exe = std::env::current_exe().map_err(|e| Error::Io(PathBuf::from("soor"), e))?;
+    let unit = systemd_unit(&exe, &config);
+    if print {
+        let _ = write!(out, "{unit}");
+        return Ok(());
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(Error::Usage(
+            "installing as a service is only supported with systemd on Linux so far; use --print or run `soor run` from your service manager".into(),
+        ));
+    }
+    std::fs::write(UNIT_PATH, unit).map_err(|e| Error::Io(PathBuf::from(UNIT_PATH), e))?;
+    for args in [
+        &["daemon-reload"][..],
+        &["enable", "--now", "soor.service"][..],
+    ] {
+        let st = std::process::Command::new("systemctl")
+            .args(args)
+            .status()
+            .map_err(|e| Error::Io(PathBuf::from("systemctl"), e))?;
+        if !st.success() {
+            return Err(Error::Usage(format!("systemctl {} failed", args.join(" "))));
+        }
+    }
+    let _ = writeln!(out, "installed and started soor.service");
+    Ok(())
 }
 
 fn key(cmd: KeyCmd, out: &mut dyn Write) -> Result<(), Error> {

@@ -30,6 +30,12 @@ impl TestDr {
 
     /// Starts a DR on an existing data directory (for restarts).
     pub fn start_in(dir: tempfile::TempDir, offset_ms: i64) -> Self {
+        Self::start_on(dir, offset_ms, "127.0.0.1:0")
+    }
+
+    /// Starts a DR listening on `listen` (to come back on the same port).
+    pub fn start_on(dir: tempfile::TempDir, offset_ms: i64, listen: &str) -> Self {
+        let listen = listen.to_owned();
         let offset = Arc::new(AtomicI64::new(offset_ms));
         let o = Arc::clone(&offset);
         let now: soor_dr::Now = Arc::new(move || {
@@ -44,7 +50,9 @@ impl TestDr {
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async move {
-                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let l = tokio::net::TcpListener::bind(listen.as_str())
+                    .await
+                    .unwrap();
                 addr_tx.send(l.local_addr().unwrap().to_string()).unwrap();
                 soor_dr::serve(dr, l, async {
                     let _ = stop_rx.await;

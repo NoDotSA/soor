@@ -58,7 +58,7 @@ max_file_size = "50GB"
 [[folder]]
 path = "@/home/app1/pictures"
 priority = "high"
-schedule = "0 */4 * * *"
+schedule = "every 4h"
 "#;
 
 #[test]
@@ -88,12 +88,7 @@ fn valid_file_is_understood() {
 
     let pics = &c.folders[2];
     assert_eq!(pics.parent, Some(p("@/home/app1")));
-    assert_eq!(
-        pics.schedule.value,
-        Schedule::Cron {
-            expr: "0 */4 * * *".into()
-        }
-    );
+    assert_eq!(pics.schedule.value, Schedule::Every { seconds: 4 * 3600 });
 
     let groups = c.groups();
     assert_eq!(groups.len(), 2);
@@ -403,7 +398,7 @@ fn rendered_report_names_overrides() {
     );
     assert!(
         out.contains(&format!(
-            "  overrides {}: priority high, schedule cron 0 */4 * * *\n",
+            "  overrides {}: priority high, schedule every 4h\n",
             app.display()
         )),
         "{out}"
@@ -413,4 +408,16 @@ fn rendered_report_names_overrides() {
         "{out}"
     );
     assert!(out.ends_with("result: valid\n"), "{out}");
+}
+
+#[test]
+fn differing_schedules_in_one_group_warn() {
+    let r = check(
+        "config_version = 1\n[[dr]]\naddress = \"a:1\"\n[[folder]]\npath = \"@/a\"\nschedule = \"every 1h\"\n[[folder]]\npath = \"@/b\"\nschedule = \"daily 03:00\"\n[[folder]]\npath = \"@/c\"\npriority = \"low\"\n",
+    );
+    assert_eq!(r.exit_code(), 1);
+    let w = messages(&r, Severity::Warning);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0].0, Some(7));
+    assert!(w[0].1.contains("priority normal have different schedules"));
 }

@@ -18,6 +18,8 @@ pub const DB_FILE: &str = "agent.redb";
 const FILES: TableDefinition<(u8, &[u8]), &[u8]> = TableDefinition::new("files");
 /// group -> open session ID.
 const SESSIONS: TableDefinition<u8, [u8; 16]> = TableDefinition::new("sessions");
+/// group -> (last start ms, consecutive skipped runs).
+const RUNS: TableDefinition<u8, (u64, u32)> = TableDefinition::new("runs");
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct CacheRow {
@@ -49,6 +51,7 @@ impl StateDb {
         let tx = db.begin_write().map_err(db_err)?;
         tx.open_table(FILES).map_err(db_err)?;
         tx.open_table(SESSIONS).map_err(db_err)?;
+        tx.open_table(RUNS).map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(Self { db })
     }
@@ -125,6 +128,29 @@ impl StateDb {
         tx.open_table(FILES)
             .map_err(db_err)?
             .retain(|(kg, _), _| kg != g)
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// When the group's last run started, and how many runs in a row were
+    /// skipped because it was still busy.
+    pub fn last_run(&self, group: Priority) -> Result<(Option<u64>, u32), Error> {
+        let tx = self.db.begin_read().map_err(db_err)?;
+        let t = tx.open_table(RUNS).map_err(db_err)?;
+        Ok(match t.get(group as u8).map_err(db_err)? {
+            Some(v) => {
+                let (start, skips) = v.value();
+                (Some(start), skips)
+            }
+            None => (None, 0),
+        })
+    }
+
+    pub fn set_last_run(&self, group: Priority, start: u64, skips: u32) -> Result<(), Error> {
+        let tx = self.db.begin_write().map_err(db_err)?;
+        tx.open_table(RUNS)
+            .map_err(db_err)?
+            .insert(group as u8, (start, skips))
             .map_err(db_err)?;
         tx.commit().map_err(db_err)
     }
