@@ -12,10 +12,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-blake3 = "=1.8.9"
+blake3 = { version = "=1.8.9", features = ["zeroize"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 fastcdc = "=5.0.0"
 getrandom = "=0.4.3"
+hybrid-array = { version = "=0.4.15", features = ["zeroize"] }
 prost = "=0.14.6"
 subtle = "=2.6.1"
 thiserror = "=2.0.21"
@@ -24,7 +25,7 @@ zstd = "=0.14.5"
 
 [dev-dependencies]
 soor-core = { path = ".", features = ["vectors"] }
-blake3 = "=1.8.9"
+blake3 = { version = "=1.8.9", features = ["zeroize"] }
 hex = "=0.4.3"
 serde_json = "=1.0.154"
 

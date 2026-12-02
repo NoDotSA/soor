@@ -15,6 +15,12 @@ use crate::compress::{self, should_store_compressed};
 use crate::format::{self, FORMAT_VERSION, Header, MAX_PLAIN_LEN, PREFIX_LEN};
 use crate::{ChunkId, Compression, Error, KeyRing, Kind};
 
+/// The per-chunk key as the cipher's key type, wiped on drop. (The cipher
+/// object wipes its own copy on drop too.)
+fn cipher_key(key: &crate::keys::Secret32) -> zeroize::Zeroizing<chacha20poly1305::Key> {
+    zeroize::Zeroizing::new(chacha20poly1305::Key::from(key.0))
+}
+
 /// Whether sealing may compress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressionMode {
@@ -79,7 +85,7 @@ impl KeyRing {
         let aad = header.aad();
 
         let (key, nonce) = self.secrets(key_id, &chunk_id)?;
-        let cipher = XChaCha20Poly1305::new(&key.0.into())
+        let cipher = XChaCha20Poly1305::new(&cipher_key(&key))
             .encrypt(
                 &XNonce::from(nonce),
                 Payload {
@@ -112,7 +118,7 @@ impl KeyRing {
         let aad = framed.get(..format::HEADER_LEN).ok_or(Error::Truncated)?;
         let cipher = framed.get(PREFIX_LEN..).ok_or(Error::Truncated)?;
 
-        let body = XChaCha20Poly1305::new(&key.0.into())
+        let body = XChaCha20Poly1305::new(&cipher_key(&key))
             .decrypt(&XNonce::from(nonce), Payload { msg: cipher, aad })
             .map_err(|_| Error::Decrypt)?;
         let plaintext = match header.compression {

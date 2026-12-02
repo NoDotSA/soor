@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{ChunkId, Error};
 
@@ -24,9 +24,9 @@ pub(crate) const CTX_CDC_SEED: &str = "soor v1 cdc-seed";
 /// The key_id of the first master key, which also defines dedup and chunking.
 pub const FIRST_KEY_ID: u32 = 1;
 
-/// 32 secret bytes. No `PartialEq` (secrets are never compared with `==`),
-/// redacted `Debug`, wiped on drop.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+/// 32 secret bytes. No `Clone` and no `PartialEq` (secrets are never copied
+/// by accident or compared with `==`), redacted `Debug`, wiped on drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub(crate) struct Secret32(pub(crate) [u8; 32]);
 
 impl std::fmt::Debug for Secret32 {
@@ -35,8 +35,34 @@ impl std::fmt::Debug for Secret32 {
     }
 }
 
-/// A 32-byte master key.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+/// The first 32 bytes of a hasher's output (equal to `finalize()`), written
+/// straight into a wiped-on-drop buffer; the output reader is wiped too.
+fn xof32(h: &blake3::Hasher) -> Secret32 {
+    let mut out = Secret32([0; 32]);
+    Zeroizing::new(h.finalize_xof()).fill(&mut out.0);
+    out
+}
+
+/// A 32-byte master key. Cannot be cloned or compared, so no unwiped copy is
+/// made by accident:
+///
+/// ```compile_fail
+/// let k = soor_core::MasterKey::from_bytes([0; 32]);
+/// let _copy = k.clone();
+/// ```
+///
+/// ```compile_fail
+/// let (a, b) = (soor_core::MasterKey::from_bytes([0; 32]), soor_core::MasterKey::from_bytes([0; 32]));
+/// let _ = a == b;
+/// ```
+///
+/// A key ring cannot be cloned either:
+///
+/// ```compile_fail
+/// let r = soor_core::KeyRing::new(soor_core::MasterKey::from_bytes([0; 32]));
+/// let _copy = r.clone();
+/// ```
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct MasterKey(Secret32);
 
 impl MasterKey {
@@ -52,8 +78,11 @@ impl MasterKey {
         Ok(key)
     }
 
+    /// `blake3::derive_key(context, key)`, with the hasher state wiped.
     pub(crate) fn derive(&self, context: &str) -> Secret32 {
-        Secret32(blake3::derive_key(context, &self.0.0))
+        let mut h = Zeroizing::new(blake3::Hasher::new_derive_key(context));
+        h.update(&self.0.0);
+        xof32(&h)
     }
 }
 
@@ -106,7 +135,10 @@ impl KeyRing {
     }
 
     pub fn chunk_id(&self, plaintext: &[u8]) -> ChunkId {
-        ChunkId::from_bytes(*blake3::keyed_hash(&self.id_key.0, plaintext).as_bytes())
+        // keyed with the dedup key: wipe the hasher state afterwards
+        let mut h = Zeroizing::new(blake3::Hasher::new_keyed(&self.id_key.0));
+        h.update(plaintext);
+        ChunkId::from_bytes(*h.finalize().as_bytes())
     }
 
     /// Per-chunk AEAD key and 24-byte nonce for `key_id`.
@@ -115,14 +147,14 @@ impl KeyRing {
             .enc_keys
             .get(&key_id)
             .ok_or(Error::UnknownKeyId(key_id))?;
-        let mut h = blake3::Hasher::new_keyed(&enc.0);
+        let mut h = Zeroizing::new(blake3::Hasher::new_keyed(&enc.0));
         h.update(b"key").update(id.as_bytes());
-        let key = Secret32(*h.finalize().as_bytes());
+        let key = xof32(&h);
 
-        let mut h = blake3::Hasher::new_keyed(&enc.0);
+        let mut h = Zeroizing::new(blake3::Hasher::new_keyed(&enc.0));
         h.update(b"nonce").update(id.as_bytes());
         let mut nonce = [0u8; 24];
-        h.finalize_xof().fill(&mut nonce);
+        Zeroizing::new(h.finalize_xof()).fill(&mut nonce);
         Ok((key, nonce))
     }
 }
