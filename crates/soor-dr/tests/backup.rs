@@ -646,18 +646,24 @@ async fn maintenance_seals_segments_and_expires_sessions() {
     let srv = Server::start(dir.path(), &clk).await;
     let mut c = client(srv.addr, Some(AGENT)).await;
     let s = open(&mut c, 1).await;
-    put(&mut c, &s, vec![chunk(1).1]).await;
+    let (ptr, framed) = chunk(1);
+    put(&mut c, &s, vec![framed]).await;
 
+    // Whether the uploaded chunk's segment is sealed (the DR's own log
+    // entries live in segments of their own).
     let sealed = || async {
         srv.dr
-            .with_store(|st, _| Ok(st.sealed_segments().unwrap().len()))
+            .with_store(move |st, _| {
+                let seg = st.segment_of(&ptr).unwrap().unwrap();
+                Ok(st.sealed_segments().unwrap().contains(&seg))
+            })
             .await
             .unwrap()
     };
-    assert_eq!(sealed().await, 0);
+    assert!(!sealed().await);
     clk.fetch_add(30_000, Ordering::SeqCst);
     srv.dr.maintain(false).await.unwrap();
-    assert_eq!(sealed().await, 1);
+    assert!(sealed().await);
 
     clk.fetch_add(soor_store::store::BACKUP_SESSION_MS, Ordering::SeqCst);
     srv.dr.maintain(true).await.unwrap();

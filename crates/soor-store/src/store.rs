@@ -240,6 +240,7 @@ pub struct Store {
     tz: jiff::tz::TimeZone,
     probe: Option<space::SpaceProbe>,
     node: [u8; 32],
+    signer: Option<std::sync::Arc<soor_core::NodeKey>>,
 }
 
 // ---- encoding helpers --------------------------------------------------------
@@ -402,12 +403,14 @@ fn shards_dir(root: &Path) -> PathBuf {
 
 mod gc;
 mod index_snapshot;
+mod log;
 mod rebuild;
 mod retention;
 mod scrub;
 mod space;
 pub use gc::{CompactReport, GcReport};
 pub use index_snapshot::{IndexSnapshotReport, RestoreReport};
+pub use log::PeerEntry;
 pub use rebuild::{RebuildReport, SweepReport};
 pub use retention::{Candidate as RetentionCandidate, kept_snapshots};
 pub use scrub::ScrubReport;
@@ -441,6 +444,8 @@ impl Store {
             tx.open_table(CHUNKS)?;
             tx.open_table(MISSING)?;
             tx.open_table(SERIES)?;
+            tx.open_table(log::LOG)?;
+            tx.open_table(log::LOG_MEMBERSHIP)?;
             for t in [PINS, STAGED, MANIFESTS] {
                 tx.open_table(t)?;
             }
@@ -507,6 +512,7 @@ impl Store {
             tz,
             probe: None,
             node,
+            signer: None,
         };
         if store.index_lost()? {
             store.restore_index(now_ms)?;
@@ -683,6 +689,11 @@ impl Store {
                 .map(|(_, w)| w.entries().to_vec())
                 .unwrap_or_default();
             self.index_entries(seg, &entries, priority, now_ms)?;
+            {
+                let tx = self.db.begin_write()?;
+                log::index_log_frames(&tx, &bytes, &entries)?;
+                tx.commit()?;
+            }
             let mut rec = rec;
             rec.buffer_disks = fixed.iter().map(|(d, _)| d.0.to_vec()).collect();
             self.save_record(seg, &rec)?;
@@ -1505,7 +1516,8 @@ impl Store {
         self.drop_session(&tx, &input.session)?;
         self.save_clock(&tx)?;
         tx.commit()?;
-        self.apply_retention(agent, meta.series_id)?;
+        self.log_commit(&meta, now_ms)?;
+        self.apply_retention(agent, meta.series_id, now_ms)?;
         Ok(meta)
     }
 

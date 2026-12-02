@@ -20,6 +20,8 @@ pub enum Error {
     NotLoopback(std::net::SocketAddr),
     #[error(transparent)]
     Store(#[from] soor_store::Error),
+    #[error("cluster: {0}")]
+    Cluster(&'static str),
     #[error("gRPC server: {0}")]
     Transport(#[from] tonic::transport::Error),
 }

@@ -47,6 +47,8 @@ const T_SNAPSHOTS: u32 = 3;
 const T_MANIFESTS: u32 = 4;
 const T_SERIES: u32 = 5;
 const T_META: u32 = 6;
+const T_LOG: u32 = 7;
+const T_LOG_MEMBERSHIP: u32 = 8;
 
 /// What writing a snapshot did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -218,6 +220,14 @@ impl Store {
                 let (k, v) = r?;
                 push(row(T_SERIES, &k.value(), v.value()), &mut part)?;
             }
+            for r in tx.open_table(super::log::LOG)?.iter()? {
+                let (k, v) = r?;
+                push(row(T_LOG, &k.value(), &v.value()), &mut part)?;
+            }
+            for r in tx.open_table(super::log::LOG_MEMBERSHIP)?.iter()? {
+                let (k, v) = r?;
+                push(row(T_LOG_MEMBERSHIP, &k.value(), &v.value()), &mut part)?;
+            }
             let meta = tx.open_table(META)?;
             if let Some(v) = meta.get(META_CLOCK)? {
                 push(row(T_META, META_CLOCK.as_bytes(), v.value()), &mut part)?;
@@ -243,6 +253,16 @@ impl Store {
         let head_chunk = key.seal_signed(Kind::IndexSnapshot, &head.encode_to_vec())?;
         self.store_signed(std::slice::from_ref(&head_chunk.framed), now_ms)?;
         let head_place = self.place_of(&head_chunk.ptr())?;
+        let entry = soor_log::pb::IndexSnapshot {
+            head: Some(head_chunk.ptr().into()),
+            seq,
+            covered_until_ms: stamp.wall_ms,
+        };
+        self.append_log(
+            soor_log::entry::types::INDEX_SNAPSHOT,
+            entry.encode_to_vec(),
+            now_ms,
+        )?;
 
         let mut chunks: Vec<_> = sealed.iter().map(|s| s.ptr().into()).collect();
         chunks.push(head_chunk.ptr().into());
@@ -437,6 +457,8 @@ impl Store {
             let mut manifests = tx.open_table(MANIFESTS)?;
             let mut series = tx.open_table(SERIES)?;
             let mut meta = tx.open_table(META)?;
+            let mut log = tx.open_table(super::log::LOG)?;
+            let mut membership = tx.open_table(super::log::LOG_MEMBERSHIP)?;
             let bad = || Error::Corrupt("malformed index snapshot row");
             for row in parts.iter().flat_map(|p| &p.rows) {
                 let k = row.key.as_slice();
@@ -463,6 +485,16 @@ impl Store {
                         let key: [u8; 48] = k.try_into().map_err(|_| bad())?;
                         series.insert(&key, row.value.as_slice())?;
                     }
+                    T_LOG => {
+                        let key: [u8; 40] = k.try_into().map_err(|_| bad())?;
+                        let v: [u8; 64] = row.value.as_slice().try_into().map_err(|_| bad())?;
+                        log.insert(key, v)?;
+                    }
+                    T_LOG_MEMBERSHIP => {
+                        let key: [u8; 52] = k.try_into().map_err(|_| bad())?;
+                        let v: [u8; 64] = row.value.as_slice().try_into().map_err(|_| bad())?;
+                        membership.insert(key, v)?;
+                    }
                     T_META if k == META_CLOCK.as_bytes() => {
                         meta.insert(META_CLOCK, row.value.as_slice())?;
                     }
@@ -481,6 +513,9 @@ impl Store {
         tx.open_table(SNAPSHOTS)?.retain(|_, _| false)?;
         tx.open_table(MANIFESTS)?.retain(|_, _| false)?;
         tx.open_table(SERIES)?.retain(|_, _| false)?;
+        tx.open_table(super::log::LOG)?.retain(|_, _| false)?;
+        tx.open_table(super::log::LOG_MEMBERSHIP)?
+            .retain(|_, _| false)?;
         tx.commit()?;
         Ok(())
     }
@@ -695,6 +730,7 @@ impl Store {
         report.scanned_segments += 1;
         let priority = u8::try_from(rec.priority).unwrap_or(1);
         let tx = self.db.begin_write()?;
+        super::log::index_log_frames(&tx, &logical, &entries)?;
         {
             let mut t = tx.open_table(CHUNKS)?;
             for e in &entries {

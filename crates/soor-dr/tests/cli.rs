@@ -158,3 +158,38 @@ fn disks_are_added_explicitly_and_used() {
         .unwrap();
     });
 }
+
+#[test]
+fn a_cluster_is_founded_once() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path().to_str().unwrap();
+    let node = soor_dr::init(data.path(), 0).unwrap();
+    assert_eq!(
+        soor_dr::run_with(["soor-dr", "cluster", "status", "--data", d]),
+        0
+    );
+    let id = soor_dr::cluster::init(data.path(), "dr1.example:7443", 0).unwrap();
+    let c = soor_dr::cluster::status(data.path(), 0).unwrap();
+    assert_eq!(c.cluster_id, Some(id));
+    let members: Vec<_> = c.current().collect();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].node, node);
+    assert_eq!(members[0].address, "dr1.example:7443");
+    // Founding again is refused.
+    assert_eq!(
+        soor_dr::run_with([
+            "soor-dr",
+            "cluster",
+            "init",
+            "--data",
+            d,
+            "--address",
+            "x:1"
+        ]),
+        1
+    );
+    assert_eq!(
+        soor_dr::run_with(["soor-dr", "cluster", "status", "--data", d]),
+        0
+    );
+}

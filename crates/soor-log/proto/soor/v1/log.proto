@@ -1,0 +1,79 @@
+syntax = "proto3";
+package soor.v1;
+
+import "soor/v1/common.proto";
+
+// Each DR's append-only log. One entry is one signed kind-3 chunk whose
+// payload is a LogEntry; the chunk signature (by the DR's node key) signs
+// the entry. Entries are verified over their stored bytes, never over a
+// re-encoding, so fields added later survive older readers.
+// Fields are declared in tag order.
+
+message LogEntry {
+  bytes dr_id = 1;                // 32 bytes: the DR whose log this is (the signer)
+  uint64 seq = 2;                 // 1, 2, 3 ... with no gaps
+  uint64 hlc_wall_ms = 3;
+  uint32 hlc_logical = 4;
+  string type = 5;                // e.g. "SnapshotCommitted"; unknown types are kept and skipped
+  bytes payload = 6;              // the type's message
+  repeated bytes admin_sigs = 7;  // admin assertions; empty until admin identities exist
+}
+
+// The first entry of a cluster, in the founding DR's log.
+message ClusterGenesis {
+  bytes cluster_id = 1;           // 16 random bytes
+  NodeId founder = 2;
+  bytes founder_public_key = 3;   // Ed25519, 32 bytes
+  string founder_address = 4;     // host:port peers reach it on
+}
+
+message DrJoined {
+  NodeId node = 1;
+  bytes public_key = 2;           // Ed25519, 32 bytes
+  string address = 3;
+  bool immutable = 4;
+  bytes placement_seed_hash = 5;  // BLAKE3 of the new DR's placement seed
+}
+
+message DrRemoved {
+  NodeId node = 1;
+  string reason = 2;
+}
+
+// Plaintext metadata of a committed snapshot, and how to check its
+// manifest when pulling it.
+message SnapshotCommitted {
+  bytes snapshot_id = 1;
+  NodeId agent = 2;
+  uint32 priority = 3;
+  uint64 committed_wall_ms = 4;
+  uint32 committed_logical = 5;
+  bytes committed_node = 6;
+  bool partial = 7;
+  ChunkPtr root = 8;
+  uint64 logical_bytes = 9;
+  ChunkPtr snapshot_record = 10;
+  bytes series_id = 11;
+  RetentionPolicy retention = 12;
+  uint64 opened_ms = 13;
+  bytes manifest_hash = 14;       // BLAKE3 of the sorted 64-byte chunk keys
+  uint64 manifest_chunks = 15;
+}
+
+message SnapshotDeleted {
+  bytes snapshot_id = 1;
+  string reason = 2;              // "retention", ...
+  bytes request_id = 3;           // admin request, when there is one
+}
+
+message GcCompleted {
+  uint64 gc_start_ms = 1;
+  uint64 freed_bytes = 2;
+  uint64 deleted_count = 3;
+}
+
+message IndexSnapshot {
+  ChunkPtr head = 1;
+  uint64 seq = 2;                 // the index snapshot's own sequence number
+  uint64 covered_until_ms = 3;
+}

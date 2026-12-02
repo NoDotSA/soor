@@ -78,7 +78,7 @@ pub struct Dr {
 }
 
 impl Dr {
-    pub fn new(store: Store, key: soor_core::NodeKey, now: Now) -> Self {
+    pub fn new(store: Store, key: Arc<soor_core::NodeKey>, now: Now) -> Self {
         let first_snapshot = now().saturating_add(INDEX_SNAPSHOT_MS);
         Self {
             store: Arc::new(Mutex::new(Some(store))),
@@ -87,7 +87,7 @@ impl Dr {
             rebuild_at: Arc::new(AtomicU64::new(0)),
             gc_at: Arc::new(AtomicU64::new(0)),
             fill_alert: Arc::new(AtomicU64::new(0)),
-            key: Arc::new(key),
+            key,
             snapshot_at: Arc::new(AtomicU64::new(first_snapshot)),
         }
     }

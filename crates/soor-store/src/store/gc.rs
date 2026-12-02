@@ -105,7 +105,8 @@ impl Store {
                 "snapshot manifests were lost with the index; cleanup stays off until they are restored",
             ));
         }
-        let index_chunks = self.index_snapshot_chunks()?;
+        let mut index_chunks = self.index_snapshot_chunks()?;
+        index_chunks.extend(self.log_chunk_keys()?);
         let longest = self.longest_recent_backup_ms(now_ms)?;
         if self.cfg.gc_grace_ms <= longest.saturating_mul(2) {
             return Err(Error::InvalidConfig(
@@ -157,6 +158,16 @@ impl Store {
         self.save_clock(&tx)?;
         tx.commit()?;
         self.compaction.next_search_ms = 0;
+        let entry = soor_log::pb::GcCompleted {
+            gc_start_ms: report.gc_start_ms,
+            freed_bytes: report.freed_bytes,
+            deleted_count: report.deleted_count,
+        };
+        self.append_log(
+            soor_log::entry::types::GC_COMPLETED,
+            entry.encode_to_vec(),
+            now_ms,
+        )?;
         if report.deleted_count > 0 {
             tracing::info!(
                 gc_start = report.gc_start_ms,

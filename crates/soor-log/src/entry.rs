@@ -1,0 +1,118 @@
+//! Log entries: one signed kind-3 chunk each.
+//!
+//! The chunk's signature (by the DR's node key) is the entry's signature.
+//! An entry is valid only in the log of the DR that signed it, and only
+//! when read from its stored bytes.
+
+use prost::Message;
+use soor_core::signed::{self, Verified};
+use soor_core::{ChunkPtr, Kind, NodeKey, Sealed};
+
+use crate::hlc::Hlc;
+use crate::pb;
+
+/// Entry type names.
+pub mod types {
+    pub const CLUSTER_GENESIS: &str = "ClusterGenesis";
+    pub const DR_JOINED: &str = "DrJoined";
+    pub const DR_REMOVED: &str = "DrRemoved";
+    pub const SNAPSHOT_COMMITTED: &str = "SnapshotCommitted";
+    pub const SNAPSHOT_DELETED: &str = "SnapshotDeleted";
+    pub const GC_COMPLETED: &str = "GcCompleted";
+    pub const INDEX_SNAPSHOT: &str = "IndexSnapshot";
+
+    /// Types that change who is in the cluster.
+    pub fn is_membership(t: &str) -> bool {
+        matches!(t, CLUSTER_GENESIS | DR_JOINED | DR_REMOVED)
+    }
+}
+
+/// Errors reading or writing log entries.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("invalid log chunk: {0}")]
+    Chunk(#[from] soor_core::Error),
+    #[error("malformed log entry")]
+    Malformed,
+    #[error("log entry signed by a DR other than the log's owner")]
+    WrongSigner,
+}
+
+/// A log entry, as written or as verified from its chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub dr_id: [u8; 32],
+    pub seq: u64,
+    pub hlc: Hlc,
+    pub kind: String,
+    pub payload: Vec<u8>,
+}
+
+impl Entry {
+    fn to_pb(&self) -> pb::LogEntry {
+        pb::LogEntry {
+            dr_id: self.dr_id.to_vec(),
+            seq: self.seq,
+            hlc_wall_ms: self.hlc.wall_ms,
+            hlc_logical: self.hlc.logical,
+            r#type: self.kind.clone(),
+            payload: self.payload.clone(),
+            admin_sigs: Vec::new(),
+        }
+    }
+
+    /// Signs the entry as a kind-3 chunk. The key must be the log owner's.
+    pub fn seal(&self, key: &NodeKey) -> Result<Sealed, Error> {
+        if key.node_id() != self.dr_id {
+            return Err(Error::WrongSigner);
+        }
+        Ok(key.seal_signed(Kind::Log, &self.to_pb().encode_to_vec())?)
+    }
+
+    /// Verifies a stored entry: chunk signature, and that the signer owns
+    /// the log it claims to be in.
+    pub fn open(framed: &[u8]) -> Result<(Self, ChunkPtr), Error> {
+        let v: Verified = signed::open_signed(framed)?;
+        if v.kind != Kind::Log {
+            return Err(Error::Malformed);
+        }
+        let e = pb::LogEntry::decode(v.payload.as_slice()).map_err(|_| Error::Malformed)?;
+        let dr_id: [u8; 32] = e
+            .dr_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Malformed)?;
+        if dr_id != v.signer {
+            return Err(Error::WrongSigner);
+        }
+        if e.seq == 0 {
+            return Err(Error::Malformed);
+        }
+        let ptr = ChunkPtr::of_framed(framed)?;
+        Ok((
+            Self {
+                dr_id,
+                seq: e.seq,
+                hlc: Hlc {
+                    wall_ms: e.hlc_wall_ms,
+                    logical: e.hlc_logical,
+                    node: dr_id,
+                },
+                kind: e.r#type,
+                payload: e.payload,
+            },
+            ptr,
+        ))
+    }
+}
+
+/// BLAKE3 over sorted 64-byte chunk keys: names a snapshot's manifest in
+/// its `SnapshotCommitted` entry.
+pub fn manifest_hash<'a>(sorted_keys: impl IntoIterator<Item = &'a [u8; 64]>) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    for k in sorted_keys {
+        h.update(k);
+    }
+    *h.finalize().as_bytes()
+}

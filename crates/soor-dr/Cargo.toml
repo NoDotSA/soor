@@ -13,7 +13,9 @@ workspace = true
 
 [dependencies]
 clap = { version = "=4.6.10", features = ["derive"] }
+getrandom = "=0.4.3"
 hex = "=0.4.3"
+prost = "=0.14.6"
 serde = { version = "=1.0.229", features = ["derive"] }
 soor-core = { version = "0.1.0", path = "../soor-core" }
 soor-log = { version = "0.1.0", path = "../soor-log" }

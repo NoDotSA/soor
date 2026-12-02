@@ -146,6 +146,7 @@ impl Store {
         &mut self,
         agent: [u8; 32],
         series: [u8; 16],
+        now_ms: u64,
     ) -> Result<Vec<[u8; 16]>, Error> {
         let mut snaps: Vec<SnapshotMeta> = self
             .list_snapshots(Some(agent))?
@@ -190,6 +191,16 @@ impl Store {
         for id in &drop {
             let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
             tracing::info!(snapshot = %hex, "snapshot deleted by retention");
+            let entry = soor_log::pb::SnapshotDeleted {
+                snapshot_id: id.to_vec(),
+                reason: "retention".to_owned(),
+                request_id: Vec::new(),
+            };
+            self.append_log(
+                soor_log::entry::types::SNAPSHOT_DELETED,
+                prost::Message::encode_to_vec(&entry),
+                now_ms,
+            )?;
         }
         Ok(drop)
     }

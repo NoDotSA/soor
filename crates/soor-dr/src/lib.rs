@@ -3,6 +3,7 @@
 //! A DR data directory holds `node.key` (the node's Ed25519 key) and the
 //! chunk store (`index.redb`, `shards/`).
 
+pub mod cluster;
 pub mod disks;
 mod error;
 pub mod identity;
@@ -55,8 +56,10 @@ pub fn open(data: &Path, mut cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]
         cfg.disks = disks::load(data)?;
     }
     let id = key.node_id();
-    let store = Store::open(data, id, cfg, now())?;
-    Ok((Dr::new(store, key.into_inner(), now), id))
+    let key = std::sync::Arc::new(key.into_inner());
+    let mut store = Store::open(data, id, cfg, now())?;
+    store.set_signer(std::sync::Arc::clone(&key));
+    Ok((Dr::new(store, key, now), id))
 }
 
 /// Refuses non-loopback addresses unless `insecure_dev` is set.
@@ -145,6 +148,28 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DiskCmd,
     },
+    /// Cluster membership (run while the DR is stopped).
+    Cluster {
+        #[command(subcommand)]
+        cmd: ClusterCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// Found a new cluster with this DR as its first member.
+    Init {
+        #[arg(long)]
+        data: PathBuf,
+        /// host:port where the other DRs reach this one.
+        #[arg(long)]
+        address: String,
+    },
+    /// Show the cluster and its members.
+    Status {
+        #[arg(long)]
+        data: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -222,6 +247,38 @@ fn exec(cli: Cli) -> Result<(), Error> {
         } => {
             let id = disks::add(&data, &path, enclosure, force, now())?;
             println!("added disk {} at {}", id.hex(), path.display());
+            Ok(())
+        }
+        Cmd::Cluster {
+            cmd: ClusterCmd::Init { data, address },
+        } => {
+            let id = cluster::init(&data, &address, now())?;
+            println!("founded cluster {}", hex::encode(id));
+            Ok(())
+        }
+        Cmd::Cluster {
+            cmd: ClusterCmd::Status { data },
+        } => {
+            let c = cluster::status(&data, now())?;
+            match c.cluster_id {
+                None => println!("not in a cluster"),
+                Some(id) => {
+                    println!("cluster {}", hex::encode(id));
+                    for m in c.members.values() {
+                        println!(
+                            "{} {} {}{}",
+                            hex::encode(m.node),
+                            m.address,
+                            if m.removed.is_some() {
+                                "removed"
+                            } else {
+                                "member"
+                            },
+                            if m.immutable { " immutable" } else { "" }
+                        );
+                    }
+                }
+            }
             Ok(())
         }
         Cmd::Disk {

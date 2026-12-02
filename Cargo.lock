@@ -1547,7 +1547,9 @@ name = "soor-dr"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "getrandom",
  "hex",
+ "prost",
  "serde",
  "soor-core",
  "soor-log",
@@ -1567,6 +1569,11 @@ dependencies = [
 name = "soor-log"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "prost",
+ "prost-build",
+ "protox",
+ "soor-core",
  "thiserror",
 ]
 
