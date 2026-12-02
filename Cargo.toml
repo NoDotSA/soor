@@ -24,6 +24,13 @@ indexing_slicing = "warn"
 dbg_macro = "warn"
 todo = "warn"
 
+# Line tables are enough for backtraces and keep target/ small.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -160,6 +160,15 @@ jobs:
             if ! cargo fuzz run -O --target "$TARGET" "$t" "$corpus" -- -max_total_time=30 -max_len="$max_len"; then
               failed="$failed $t"
               echo "::error::fuzz target $t failed"
+            else
+              # Keep the corpus small: only inputs that add coverage, and a
+              # hard cap on its size.
+              cargo fuzz cmin -O --target "$TARGET" "$t" "$corpus" -- -max_len="$max_len"
+              size_kb=$(du -sk "$corpus" | cut -f1)
+              if [ "$size_kb" -gt 65536 ]; then
+                echo "::warning::$t corpus is ${size_kb} KiB after cmin; trimming the largest inputs"
+                ls -S "$corpus" | head -n "$(( $(ls "$corpus" | wc -l) / 2 ))" | sed "s|^|$corpus/|" | xargs rm -f
+              fi
             fi
             echo "::endgroup::"
           done

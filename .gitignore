@@ -1,2 +1,7 @@
+# Build output and generated data never go into the repository.
 /target
+*.profraw
+*.img
+*.iso
+/tmp/
 __pycache__/
