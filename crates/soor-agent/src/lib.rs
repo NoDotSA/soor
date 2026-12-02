@@ -4,6 +4,8 @@ pub mod cli;
 pub mod client;
 pub mod config;
 mod error;
+pub mod meta;
+pub mod scan;
 pub mod setup;
 pub mod state;
 

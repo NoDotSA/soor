@@ -1,0 +1,417 @@
+//! Walks a snapshot group's folders and builds its catalogue.
+//!
+//! Directories are processed depth first: a directory's tree is sealed once
+//! all its children are, so catalogue chunks are produced bottom-up and the
+//! root tree comes last. File data goes to a [`Sink`] as plaintext with its
+//! chunk ID; the sink decides what to upload.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{File, Metadata};
+use std::path::{Path, PathBuf};
+
+use ignore::gitignore::Gitignore;
+use soor_core::catalogue::pb::{ChunkRef, Entry, entry::Type};
+use soor_core::chunker::{CdcStream, Cut, FixedStream};
+use soor_core::{ChunkId, KeyRing, Sealed};
+
+use crate::Error;
+use crate::config::{Chunking, Folder};
+use crate::meta::{self, Names, Stamp};
+
+/// Where chunks go. Implemented by the uploader and by tests.
+pub trait Sink {
+    /// A data chunk, by ID and plaintext. The sink seals and uploads it only
+    /// if the DR does not have it yet.
+    fn data(&mut self, id: ChunkId, plain: Vec<u8>) -> Result<(), Error>;
+    /// Data chunks referenced by an unchanged file; they must already be on
+    /// the DR.
+    fn reuse(&mut self, ids: &[ChunkId]) -> Result<(), Error>;
+    /// A sealed catalogue chunk (tree or chunk list).
+    fn catalogue(&mut self, chunk: Sealed) -> Result<(), Error>;
+}
+
+/// A file as recorded by the previous successful run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cached {
+    pub stamp: Stamp,
+    pub refs: Vec<ChunkRef>,
+    pub inconsistent: bool,
+}
+
+/// Previous-run file records, by full path.
+pub type FileCache = HashMap<PathBuf, Cached>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub files: u64,
+    pub dirs: u64,
+    pub logical_bytes: u64,
+    /// Files and directories that could not be read.
+    pub skipped: u32,
+    pub inconsistent: u32,
+    /// Files reused from the cache without reading.
+    pub unchanged: u64,
+}
+
+/// Result of scanning one snapshot group.
+pub struct Scanned {
+    pub root: ChunkId,
+    pub stats: Stats,
+    /// File records for the next run (store them only after a commit).
+    pub cache: FileCache,
+    /// Paths that could not be read, with the reason.
+    pub problems: Vec<(PathBuf, String)>,
+}
+
+/// Paths and names never backed up when default exclusions are on.
+fn default_excluded(path: &Path, name: &[u8], is_dir: bool) -> bool {
+    if cfg!(unix) && is_dir {
+        for p in ["/proc", "/sys", "/dev", "/run", "/tmp"] {
+            if path == Path::new(p) {
+                return true;
+            }
+        }
+    }
+    if cfg!(unix) && !is_dir && (path == Path::new("/swapfile") || path == Path::new("/swap.img")) {
+        return true;
+    }
+    if cfg!(windows) && !is_dir {
+        let lower = String::from_utf16_lossy(
+            &name
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect::<Vec<_>>(),
+        )
+        .to_ascii_lowercase();
+        return matches!(
+            lower.as_str(),
+            "pagefile.sys" | "hiberfil.sys" | "swapfile.sys"
+        );
+    }
+    false
+}
+
+/// Settings shared by the whole scan.
+pub struct Scanner<'a> {
+    pub ring: &'a KeyRing,
+    pub default_exclusions: bool,
+    /// Absolute paths never backed up (state and cache directories).
+    pub always_excluded: Vec<PathBuf>,
+    /// The previous run's records; files that match are not read again.
+    pub previous: &'a FileCache,
+    /// Retries when a file changes while it is read.
+    pub read_tries: u32,
+}
+
+struct Walk<'s, 'a> {
+    sc: &'s Scanner<'a>,
+    sink: &'s mut dyn Sink,
+    folder: &'s Folder,
+    excludes: Gitignore,
+    skip: BTreeSet<PathBuf>,
+    root_dev: Option<u64>,
+    names: Names,
+    links: HashMap<(u64, u64), Vec<u8>>,
+    stats: Stats,
+    cache: FileCache,
+    problems: Vec<(PathBuf, String)>,
+}
+
+impl Scanner<'_> {
+    /// Scans `folders` (one snapshot group) and seals their trees. The root
+    /// tree has one directory entry per folder, named by its full path.
+    pub fn scan(&self, folders: &[&Folder], sink: &mut dyn Sink) -> Result<Scanned, Error> {
+        let mut root_entries = Vec::new();
+        let mut stats = Stats::default();
+        let mut cache = FileCache::new();
+        let mut problems = Vec::new();
+        for folder in folders {
+            let excludes = crate::config::matcher(&folder.path, &folder.exclude)
+                .map_err(|_| Error::InvalidConfig)?;
+            let mut w = Walk {
+                sc: self,
+                sink: &mut *sink,
+                folder,
+                excludes,
+                skip: folder.nested.iter().cloned().collect(),
+                root_dev: None,
+                names: Names::default(),
+                links: HashMap::new(),
+                stats: Stats::default(),
+                cache: FileCache::new(),
+                problems: Vec::new(),
+            };
+            let m = match std::fs::metadata(&folder.path) {
+                Ok(m) if m.is_dir() => m,
+                Ok(_) | Err(_) => {
+                    stats.skipped += 1;
+                    problems.push((folder.path.clone(), "folder is missing".to_owned()));
+                    continue;
+                }
+            };
+            w.root_dev = meta::device(&m);
+            let name = meta::name_bytes(folder.path.as_os_str());
+            let path_name = name.clone();
+            if let Some(e) = w.dir(&folder.path, name, &m, &path_name)? {
+                root_entries.push(e);
+            }
+            stats.files += w.stats.files;
+            stats.dirs += w.stats.dirs;
+            stats.logical_bytes += w.stats.logical_bytes;
+            stats.skipped += w.stats.skipped;
+            stats.inconsistent += w.stats.inconsistent;
+            stats.unchanged += w.stats.unchanged;
+            cache.extend(w.cache);
+            problems.extend(w.problems);
+        }
+        let sealed = self.ring.seal_dir(root_entries)?;
+        let root = sealed.root;
+        for c in sealed.chunks {
+            sink.catalogue(c)?;
+        }
+        Ok(Scanned {
+            root,
+            stats,
+            cache,
+            problems,
+        })
+    }
+}
+
+type ChunkItem = Result<(Cut, Vec<u8>), soor_core::Error>;
+
+/// Joins a catalogue path (names separated by `/`).
+fn join(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut v = parent.to_vec();
+    if cfg!(windows) {
+        v.extend_from_slice(&u16::from(b'/').to_le_bytes());
+    } else {
+        v.push(b'/');
+    }
+    v.extend_from_slice(name);
+    v
+}
+
+impl Walk<'_, '_> {
+    fn skip_problem(&mut self, path: &Path, why: impl std::fmt::Display) {
+        self.stats.skipped += 1;
+        self.problems.push((path.to_path_buf(), why.to_string()));
+    }
+
+    /// Seals a directory and returns its entry, or `None` if it could not be
+    /// read at all.
+    fn dir(
+        &mut self,
+        path: &Path,
+        name: Vec<u8>,
+        m: &Metadata,
+        cat_path: &[u8],
+    ) -> Result<Option<Entry>, Error> {
+        let rd = match std::fs::read_dir(path) {
+            Ok(rd) => rd,
+            Err(e) => {
+                self.skip_problem(path, e);
+                return Ok(None);
+            }
+        };
+        let mut children: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+        for de in rd {
+            match de {
+                Ok(de) => children.push((meta::name_bytes(&de.file_name()), de.path())),
+                Err(e) => self.skip_problem(path, e),
+            }
+        }
+        children.sort();
+
+        let mut entries = Vec::with_capacity(children.len());
+        for (cname, cpath) in children {
+            if let Some(e) = self.child(&cpath, cname, cat_path)? {
+                entries.push(e);
+            }
+        }
+        let sealed = self.sc.ring.seal_dir(entries)?;
+        for c in sealed.chunks {
+            self.sink.catalogue(c)?;
+        }
+        self.stats.dirs += 1;
+        let mut e = meta::entry(name, path, m, Type::Dir, &mut self.names);
+        e.subtree = Some(sealed.root.into());
+        Ok(Some(e))
+    }
+
+    fn excluded(&self, path: &Path, name: &[u8], is_dir: bool) -> bool {
+        if self.skip.contains(path) || self.sc.always_excluded.iter().any(|p| p == path) {
+            return true;
+        }
+        if self.sc.default_exclusions && default_excluded(path, name, is_dir) {
+            return true;
+        }
+        path.strip_prefix(&self.folder.path).is_ok_and(|rel| {
+            self.excludes
+                .matched_path_or_any_parents(rel, is_dir)
+                .is_ignore()
+        })
+    }
+
+    fn child(&mut self, path: &Path, name: Vec<u8>, parent: &[u8]) -> Result<Option<Entry>, Error> {
+        let m = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.skip_problem(path, e);
+                return Ok(None);
+            }
+        };
+        let Some(ty) = meta::entry_type(&m) else {
+            return Ok(None);
+        };
+        if self.excluded(path, &name, ty == Type::Dir) {
+            return Ok(None);
+        }
+        let cat_path = join(parent, &name);
+        match ty {
+            Type::Dir => {
+                if self.root_dev.is_some() && meta::device(&m) != self.root_dev {
+                    // Other filesystems are backed up only if configured.
+                    return Ok(None);
+                }
+                self.dir(path, name, &m, &cat_path)
+            }
+            Type::File => {
+                if self.folder.max_file_size.is_some_and(|max| m.len() > max) {
+                    return Ok(None);
+                }
+                if let Some(id) = meta::link_id(&m) {
+                    if let Some(first) = self.links.get(&id) {
+                        let mut e = meta::entry(name, path, &m, Type::Hardlink, &mut self.names);
+                        e.hardlink_target = first.clone();
+                        return Ok(Some(e));
+                    }
+                    self.links.insert(id, cat_path);
+                }
+                self.file(path, name, &m)
+            }
+            other => Ok(Some(meta::entry(name, path, &m, other, &mut self.names))),
+        }
+    }
+
+    fn file(&mut self, path: &Path, name: Vec<u8>, m: &Metadata) -> Result<Option<Entry>, Error> {
+        let stamp = meta::stamp(m);
+        let cached = self
+            .sc
+            .previous
+            .get(path)
+            .filter(|c| c.stamp == stamp)
+            .cloned();
+        let (refs, inconsistent, stamp) = match cached {
+            Some(c) => {
+                let ids: Vec<ChunkId> = c
+                    .refs
+                    .iter()
+                    .filter_map(|r| r.id.as_ref().and_then(|i| ChunkId::try_from(i).ok()))
+                    .collect();
+                self.sink.reuse(&ids)?;
+                self.stats.unchanged += 1;
+                (c.refs, c.inconsistent, stamp)
+            }
+            None => match self.read(path, stamp)? {
+                Some(r) => r,
+                None => return Ok(None),
+            },
+        };
+        let packed = self.sc.ring.pack_content(refs.clone())?;
+        for c in packed.chunks {
+            self.sink.catalogue(c)?;
+        }
+        let mut e = meta::entry(name, path, m, Type::File, &mut self.names);
+        e.size = stamp.size;
+        e.mtime_ns = stamp.mtime_ns;
+        e.content = packed.content;
+        e.content_lists = packed.content_lists;
+        e.possibly_inconsistent = inconsistent;
+        self.stats.files += 1;
+        self.stats.logical_bytes += stamp.size;
+        if inconsistent {
+            self.stats.inconsistent += 1;
+        }
+        self.cache.insert(
+            path.to_path_buf(),
+            Cached {
+                stamp,
+                refs,
+                inconsistent,
+            },
+        );
+        Ok(Some(e))
+    }
+
+    /// Reads and chunks a file. If it changes while being read it is read
+    /// again, up to `read_tries` times, then kept as possibly inconsistent.
+    fn read(
+        &mut self,
+        path: &Path,
+        mut before: Stamp,
+    ) -> Result<Option<(Vec<ChunkRef>, bool, Stamp)>, Error> {
+        let tries = self.sc.read_tries.max(1);
+        for attempt in 1..=tries {
+            let refs = match self.chunk_file(path)? {
+                Ok(r) => r,
+                Err(e) => {
+                    self.skip_problem(path, e);
+                    return Ok(None);
+                }
+            };
+            let after = match std::fs::symlink_metadata(path) {
+                Ok(m) => meta::stamp(&m),
+                Err(e) => {
+                    self.skip_problem(path, e);
+                    return Ok(None);
+                }
+            };
+            let read_len: u64 = refs.iter().map(|r| u64::from(r.plain_len)).sum();
+            let stable = after.size == before.size
+                && after.mtime_ns == before.mtime_ns
+                && read_len == after.size;
+            if stable {
+                return Ok(Some((refs, false, after)));
+            }
+            if attempt == tries {
+                let mut s = after;
+                s.size = read_len;
+                return Ok(Some((refs, true, s)));
+            }
+            before = after;
+        }
+        Ok(None)
+    }
+
+    /// Chunks a file into the sink. The inner error is a read problem (the
+    /// file is skipped); the outer one is a sink failure (the run stops).
+    fn chunk_file(&mut self, path: &Path) -> Result<std::io::Result<Vec<ChunkRef>>, Error> {
+        let f = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
+        let iter: Box<dyn Iterator<Item = ChunkItem>> = match self.folder.chunking.value {
+            Chunking::Cdc => Box::new(CdcStream::new(f, self.sc.ring.cdc_seed())),
+            Chunking::Fixed => Box::new(FixedStream::new(f)),
+        };
+        let mut refs = Vec::new();
+        for item in iter {
+            let (cut, plain) = match item {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(std::io::Error::other(e))),
+            };
+            let id = self.sc.ring.chunk_id(&plain);
+            refs.push(ChunkRef {
+                id: Some(id.into()),
+                plain_len: u32::try_from(plain.len()).map_err(|_| Error::InvalidConfig)?,
+                offset: cut.offset as u64,
+                hole: false,
+            });
+            self.sink.data(id, plain)?;
+        }
+        Ok(Ok(refs))
+    }
+}

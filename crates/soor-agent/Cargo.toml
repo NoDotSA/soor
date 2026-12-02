@@ -27,10 +27,16 @@ tokio-stream = "=0.1.19"
 tonic = "=0.14.9"
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.32.0", features = ["user"] }
+
 [dev-dependencies]
 soor-dr = { version = "0.1.0", path = "../soor-dr" }
 soor-store = { version = "0.1.0", path = "../soor-store" }
 tempfile = "=3.27.0"
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.32.0", features = ["user"] }
 
 [[bin]]
 name = "soor"
