@@ -23,7 +23,7 @@ pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/soor.v1.rs"));
 }
 
-use pb::{ChunkRef, Entry, SnapshotRecord, Tree, entry::Type};
+use pb::{ChunkList, ChunkRef, Entry, SnapshotRecord, Tree, entry::Type};
 
 const CHUNK_ID_LEN: usize = 32;
 const NODE_ID_LEN: usize = 32;
@@ -78,6 +78,65 @@ fn check_refs(refs: &[ChunkRef]) -> Result<(), Error> {
     Ok(())
 }
 
+/// A file's content is either inline (at most [`CHUNK_LIST_REFS`] refs) or
+/// in two or more chunk lists, never both.
+fn check_content(content: &[ChunkRef], lists: &[pb::ChunkId]) -> Result<(), Error> {
+    check_refs(content)?;
+    if content.len() > CHUNK_LIST_REFS {
+        return Err(Error::InvalidCatalogue(
+            "too many inline chunk references; use chunk lists",
+        ));
+    }
+    if !lists.is_empty() && !content.is_empty() {
+        return Err(Error::InvalidCatalogue(
+            "content and content_lists are both set",
+        ));
+    }
+    if lists.len() == 1 {
+        return Err(Error::InvalidCatalogue(
+            "a single chunk list fits inline and must not be used",
+        ));
+    }
+    lists.iter().try_for_each(check_chunk_id)
+}
+
+/// Validates the part references of a continuation tree: DIR entries with a
+/// subtree, named `\0cont\0<n>` with n running 0..len without gaps.
+fn validate_continuation(tree: &Tree) -> Result<Vec<ChunkId>, Error> {
+    if tree.entries.is_empty() {
+        return Err(Error::InvalidCatalogue("empty continuation tree"));
+    }
+    let mut parts = vec![None; tree.entries.len()];
+    for e in &tree.entries {
+        let n = parse_cont(&e.name).ok_or(Error::InvalidCatalogue(
+            "continuation tree entry without a continuation name",
+        ))??;
+        let sub = match (&e.subtree, Type::try_from(e.r#type)) {
+            (Some(sub), Ok(Type::Dir)) => ChunkId::try_from(sub)?,
+            _ => {
+                return Err(Error::InvalidCatalogue(
+                    "continuation entry must be a DIR with a subtree",
+                ));
+            }
+        };
+        let slot = usize::try_from(n)
+            .ok()
+            .and_then(|i| parts.get_mut(i))
+            .ok_or(Error::InvalidCatalogue(
+                "continuation numbers must run 0..n without gaps",
+            ))?;
+        if slot.replace(sub).is_some() {
+            return Err(Error::InvalidCatalogue("duplicate continuation number"));
+        }
+    }
+    parts
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Error::InvalidCatalogue(
+            "continuation numbers must run 0..n without gaps",
+        ))
+}
+
 /// Structural validation of a tree (applied on encode and decode).
 pub fn validate_tree(tree: &Tree) -> Result<(), Error> {
     if tree
@@ -89,14 +148,17 @@ pub fn validate_tree(tree: &Tree) -> Result<(), Error> {
             "entries not sorted by name or not unique",
         ));
     }
+    if tree.continuation {
+        return validate_continuation(tree).map(|_| ());
+    }
     for e in &tree.entries {
         Type::try_from(e.r#type).map_err(|_| Error::InvalidCatalogue("unknown entry type"))?;
         if let Some(sub) = &e.subtree {
             check_chunk_id(sub)?;
         }
-        check_refs(&e.content)?;
+        check_content(&e.content, &e.content_lists)?;
         for ads in &e.ads {
-            check_refs(&ads.content)?;
+            check_content(&ads.content, &ads.content_lists)?;
         }
     }
     Ok(())
@@ -192,13 +254,15 @@ impl KeyRing {
 // Splitting directories larger than one chunk.
 //
 // A directory whose tree would exceed the chunk limit is packed, in name
-// order, into parts that each fit. A parent tree then holds only DIR-type
-// continuation entries named `\0cont\0<n>` (n in decimal ASCII from 0, no
-// leading zeros) whose `subtree` is the part. Parts are read in numeric order
-// of n, not in the parent's byte order ("10" sorts before "2"). If the parent
-// is itself too large it is split the same way.
+// order, into parts that each fit. A parent tree with `continuation = true`
+// then holds only DIR-type entries named `\0cont\0<n>` (n in decimal ASCII
+// from 0, no leading zeros) whose `subtree` is the part. Parts are read in
+// numeric order of n, not in the parent's byte order ("10" sorts before "2").
+// Every continuation tree is numbered locally from 0. If the parent is itself
+// too large it is split the same way. Only the flag marks a split tree, so a
+// real entry may have any name.
 
-/// Name prefix of continuation entries. Real Linux names cannot contain NUL.
+/// Name prefix of continuation entries (meaningful only in flagged trees).
 pub const CONT_PREFIX: &[u8] = b"\0cont\0";
 /// Deepest nesting of continuation trees a reader follows.
 pub const MAX_SPLIT_DEPTH: usize = 8;
@@ -275,7 +339,10 @@ fn cont_tree(parts: &[ChunkId]) -> Result<Tree, Error> {
         .map(|(n, id)| cont_entry(n, *id))
         .collect();
     sort_entries(&mut entries)?;
-    Ok(Tree { entries })
+    Ok(Tree {
+        entries,
+        continuation: true,
+    })
 }
 
 type Fetch<'a> = dyn FnMut(&ChunkId) -> Result<Vec<u8>, Error> + 'a;
@@ -293,11 +360,6 @@ impl KeyRing {
         limit: usize,
     ) -> Result<SealedDir, Error> {
         sort_entries(&mut entries)?;
-        if entries.iter().any(|e| e.name.starts_with(CONT_PREFIX)) {
-            return Err(Error::InvalidCatalogue(
-                "entry name uses the reserved continuation prefix",
-            ));
-        }
         let mut chunks = Vec::new();
         let root = self.seal_level(entries, limit, &mut chunks, 0)?;
         Ok(SealedDir { root, chunks })
@@ -321,7 +383,10 @@ impl KeyRing {
         chunks: &mut Vec<Sealed>,
         depth: usize,
     ) -> Result<ChunkId, Error> {
-        let tree = Tree { entries };
+        let tree = Tree {
+            entries,
+            continuation: false,
+        };
         validate_tree(&tree)?;
         let len = tree.encoded_len();
         if len <= limit {
@@ -332,7 +397,13 @@ impl KeyRing {
         }
         let mut parts = Vec::new();
         for part in pack(tree.entries, limit)? {
-            parts.push(self.seal_one(&Tree { entries: part }, chunks)?);
+            parts.push(self.seal_one(
+                &Tree {
+                    entries: part,
+                    continuation: false,
+                },
+                chunks,
+            )?);
         }
         self.seal_parent(&parts, limit, chunks, depth + 1)
     }
@@ -386,12 +457,7 @@ impl KeyRing {
     }
 
     fn fetch_tree(&self, id: &ChunkId, fetch: &mut Fetch<'_>) -> Result<Tree, Error> {
-        use subtle::ConstantTimeEq;
-        let framed = fetch(id)?;
-        let header = crate::format::parse_framed(&framed)?;
-        if !bool::from(header.chunk_id.as_bytes().ct_eq(id.as_bytes())) {
-            return Err(Error::ChunkIdMismatch);
-        }
+        let framed = self.fetch_checked(id, fetch)?;
         self.open_tree(&framed)
     }
 
@@ -407,10 +473,9 @@ impl KeyRing {
                 "continuation trees nested too deep",
             ));
         }
+        // open_tree has validated the tree, including its continuation layout
         let tree = self.fetch_tree(id, fetch)?;
-        let conts: Vec<_> = tree.entries.iter().map(|e| parse_cont(&e.name)).collect();
-
-        if conts.iter().all(Option::is_none) {
+        if !tree.continuation {
             if let (Some(last), Some(first)) = (out.last(), tree.entries.first())
                 && first.name <= last.name
             {
@@ -419,32 +484,7 @@ impl KeyRing {
             out.extend(tree.entries);
             return Ok(());
         }
-        if conts.iter().any(Option::is_none) {
-            return Err(Error::InvalidCatalogue(
-                "continuation entries mixed with real entries",
-            ));
-        }
-
-        let mut parts = Vec::with_capacity(tree.entries.len());
-        for (e, n) in tree.entries.iter().zip(conts) {
-            let n = n.ok_or(Error::InvalidCatalogue("continuation"))??;
-            let sub = match (&e.subtree, Type::try_from(e.r#type)) {
-                (Some(sub), Ok(Type::Dir)) => ChunkId::try_from(sub)?,
-                _ => {
-                    return Err(Error::InvalidCatalogue(
-                        "continuation entry must be a DIR with a subtree",
-                    ));
-                }
-            };
-            parts.push((n, sub));
-        }
-        parts.sort_by_key(|(n, _)| *n);
-        if parts.iter().enumerate().any(|(i, (n, _))| *n != i as u64) {
-            return Err(Error::InvalidCatalogue(
-                "continuation numbers must run 0..n without gaps",
-            ));
-        }
-        for (_, sub) in parts {
+        for sub in validate_continuation(&tree)? {
             let before = out.len();
             self.expand(&sub, fetch, depth + 1, out)?;
             if out.len() == before {
@@ -452,6 +492,119 @@ impl KeyRing {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunk lists for large files.
+//
+// A file with more than CHUNK_LIST_REFS references stores them in ChunkList
+// chunks of exactly CHUNK_LIST_REFS refs (the last may be shorter). With
+// fixed-size chunking ref i is always at offset i MiB, so a change inside one
+// 64 GiB range changes only that range's list and the rest deduplicate.
+
+/// References per chunk list, and the most a file may hold inline.
+pub const CHUNK_LIST_REFS: usize = 65_536;
+
+/// A file's content ready for its catalogue entry: either `content` or
+/// `content_lists` is set, and `chunks` holds the sealed lists to upload.
+#[derive(Clone, Debug, Default)]
+pub struct PackedContent {
+    pub content: Vec<ChunkRef>,
+    pub content_lists: Vec<pb::ChunkId>,
+    pub chunks: Vec<Sealed>,
+}
+
+pub fn encode_chunk_list(list: &ChunkList) -> Vec<u8> {
+    list.encode_to_vec()
+}
+
+/// Decodes and validates one chunk list (1..=CHUNK_LIST_REFS valid refs).
+pub fn decode_chunk_list(bytes: &[u8]) -> Result<ChunkList, Error> {
+    if bytes.len() > MAX_PLAIN_LEN {
+        return Err(Error::TreeTooLarge(bytes.len()));
+    }
+    let list =
+        ChunkList::decode(bytes).map_err(|_| Error::InvalidCatalogue("malformed chunk list"))?;
+    if list.refs.is_empty() || list.refs.len() > CHUNK_LIST_REFS {
+        return Err(Error::InvalidCatalogue(
+            "chunk list must hold 1..=65536 references",
+        ));
+    }
+    check_refs(&list.refs)?;
+    Ok(list)
+}
+
+impl KeyRing {
+    /// Fetches the framed chunk for `id` and checks it really is that chunk.
+    fn fetch_checked(&self, id: &ChunkId, fetch: &mut Fetch<'_>) -> Result<Vec<u8>, Error> {
+        use subtle::ConstantTimeEq;
+        let framed = fetch(id)?;
+        let header = crate::format::parse_framed(&framed)?;
+        if !bool::from(header.chunk_id.as_bytes().ct_eq(id.as_bytes())) {
+            return Err(Error::ChunkIdMismatch);
+        }
+        Ok(framed)
+    }
+
+    /// Lays out a file's chunk references: inline when there are at most
+    /// [`CHUNK_LIST_REFS`], otherwise in sealed chunk lists.
+    pub fn pack_content(&self, refs: Vec<ChunkRef>) -> Result<PackedContent, Error> {
+        check_refs(&refs)?;
+        if refs.len() <= CHUNK_LIST_REFS {
+            return Ok(PackedContent {
+                content: refs,
+                ..Default::default()
+            });
+        }
+        let mut packed = PackedContent::default();
+        for block in refs.chunks(CHUNK_LIST_REFS) {
+            let list = ChunkList {
+                refs: block.to_vec(),
+            };
+            let s = self.seal(
+                Kind::Catalogue,
+                &encode_chunk_list(&list),
+                CompressionMode::Auto,
+            )?;
+            packed.content_lists.push(s.chunk_id.into());
+            packed.chunks.push(s);
+        }
+        Ok(packed)
+    }
+
+    pub fn open_chunk_list(&self, framed: &[u8]) -> Result<ChunkList, Error> {
+        decode_chunk_list(&self.open_catalogue(framed)?)
+    }
+
+    /// Returns a file's full ordered reference list, fetching its chunk
+    /// lists if it has them.
+    pub fn read_content<F>(
+        &self,
+        content: &[ChunkRef],
+        content_lists: &[pb::ChunkId],
+        mut fetch: F,
+    ) -> Result<Vec<ChunkRef>, Error>
+    where
+        F: FnMut(&ChunkId) -> Result<Vec<u8>, Error>,
+    {
+        check_content(content, content_lists)?;
+        if content_lists.is_empty() {
+            return Ok(content.to_vec());
+        }
+        let mut out = Vec::new();
+        let last = content_lists.len() - 1;
+        for (i, id) in content_lists.iter().enumerate() {
+            let framed = self.fetch_checked(&ChunkId::try_from(id)?, &mut fetch)?;
+            let list = self.open_chunk_list(&framed)?;
+            if i < last && list.refs.len() != CHUNK_LIST_REFS {
+                return Err(Error::InvalidCatalogue(
+                    "every chunk list but the last must be full",
+                ));
+            }
+            out.extend(list.refs);
+        }
+        Ok(out)
     }
 }
 
@@ -510,6 +663,7 @@ mod tests {
         let leaf = ring
             .seal_tree(&Tree {
                 entries: vec![entry(1)],
+                continuation: false,
             })
             .unwrap();
         let mut top = leaf.chunk_id;
@@ -523,6 +677,7 @@ mod tests {
                         subtree: Some(top.into()),
                         ..Default::default()
                     }],
+                    continuation: true,
                 })
                 .unwrap();
             top = p.chunk_id;

@@ -41,6 +41,7 @@ fn file(name: &[u8], id: u8, len: u32) -> Entry {
 fn field_numbers_are_locked() {
     // Entry{name "a", type DIR, mode 0755}: 0a 01 61 | 10 01 | 18 ed 03
     let t = Tree {
+        continuation: false,
         entries: vec![Entry {
             name: b"a".to_vec(),
             r#type: Type::Dir as i32,
@@ -55,6 +56,7 @@ fn field_numbers_are_locked() {
 
     // Entry{name "f", FILE (default, omitted), size 5 (#11), content (#12) [ChunkRef{id aa.., plain_len 5}]}
     let t = Tree {
+        continuation: false,
         entries: vec![file(b"f", 0xaa, 5)],
     };
     // ChunkRef = id (#1, ChunkId{id #1: 32 bytes}) + plain_len (#2)
@@ -129,7 +131,10 @@ fn round_trip_all_entry_kinds() {
         },
     ];
     catalogue::sort_entries(&mut entries).unwrap();
-    let tree = Tree { entries };
+    let tree = Tree {
+        entries,
+        continuation: false,
+    };
     let bytes = catalogue::encode_tree(&tree).unwrap();
     assert_eq!(catalogue::decode_tree(&bytes).unwrap(), tree);
     assert_eq!(
@@ -153,7 +158,10 @@ fn sort_entries_orders_by_raw_bytes_and_rejects_duplicates() {
 #[test]
 fn invalid_trees_are_rejected() {
     let reject = |entries: Vec<Entry>| {
-        let t = Tree { entries };
+        let t = Tree {
+            entries,
+            continuation: false,
+        };
         assert!(catalogue::encode_tree(&t).is_err(), "encode accepted {t:?}");
         let bytes = catalogue::encode_tree_unchecked(&t);
         assert!(
@@ -194,7 +202,10 @@ fn oversized_tree_is_rejected() {
     let entries: Vec<Entry> = (0..80_000u32)
         .map(|i| file(format!("{i:08}").as_bytes(), (i % 251) as u8, i))
         .collect();
-    let t = Tree { entries };
+    let t = Tree {
+        entries,
+        continuation: false,
+    };
     assert!(catalogue::encode_tree_unchecked(&t).len() > format::MAX_PLAIN_LEN);
     assert!(matches!(
         catalogue::encode_tree(&t),
@@ -206,6 +217,7 @@ fn oversized_tree_is_rejected() {
 fn trees_and_records_seal_as_catalogue_chunks() {
     let r = ring();
     let tree = Tree {
+        continuation: false,
         entries: vec![dir(b"etc"), file(b"f", 1, 5)],
     };
     let sealed = r.seal_tree(&tree).unwrap();
@@ -236,6 +248,7 @@ fn trees_and_records_seal_as_catalogue_chunks() {
 fn data_chunk_is_not_accepted_as_tree() {
     let r = ring();
     let bytes = catalogue::encode_tree(&Tree {
+        continuation: false,
         entries: vec![dir(b"a")],
     })
     .unwrap();

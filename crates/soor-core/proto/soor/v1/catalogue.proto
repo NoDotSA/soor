@@ -7,7 +7,15 @@ import "soor/v1/common.proto";
 // any data chunk with kind = catalogue. Field numbers are part of the storage
 // format and never change. Fields are declared in tag order.
 
-message Tree { repeated Entry entries = 1; }   // sorted by name bytes, unique names
+// A directory listing, entries sorted by name bytes with unique names.
+// continuation = true marks a split tree: every entry is a DIR reference to
+// one part, named "\0cont\0<n>" (decimal, from 0, no leading zeros); parts are
+// read in numeric order of n. Real entries never carry this meaning, whatever
+// their names.
+message Tree {
+  repeated Entry entries = 1;
+  bool continuation = 2;
+}
 
 message Entry {
   bytes name = 1;                 // raw bytes (Linux) or UTF-16LE (Windows), never normalised
@@ -33,12 +41,19 @@ message Entry {
   repeated AltStream ads = 20;    // NTFS alternate data streams
   bool possibly_inconsistent = 21;
   bool sparse = 22;
+  // Files with more than 65,536 chunk references keep them in ChunkList
+  // chunks instead of `content`: every list holds exactly 65,536 refs except
+  // the last. `content` and `content_lists` are never both set.
+  repeated ChunkId content_lists = 23;
 }
 
 // A sparse hole is ChunkRef{hole = true, plain_len} with no id.
 message ChunkRef { ChunkId id = 1; uint32 plain_len = 2; uint64 offset = 3; bool hole = 4; }
 message Xattr { bytes name = 1; bytes value = 2; }
-message AltStream { bytes name = 1; repeated ChunkRef content = 2; }
+message AltStream { bytes name = 1; repeated ChunkRef content = 2; repeated ChunkId content_lists = 3; }
+
+// One block of a large file's chunk references, sealed as a catalogue chunk.
+message ChunkList { repeated ChunkRef refs = 1; }
 
 // Sealed as a catalogue chunk. A DR stores it encrypted and keeps only
 // {snapshot_id, agent, priority, committed_at, partial, root, logical_bytes}

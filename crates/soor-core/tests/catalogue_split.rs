@@ -7,7 +7,7 @@ use soor_core::catalogue::{
     self,
     pb::{ChunkRef, Entry, Tree, entry::Type},
 };
-use soor_core::{ChunkId, Error, KeyRing, MasterKey, format};
+use soor_core::{ChunkId, Error, KeyRing, Kind, MasterKey, format, seal::CompressionMode};
 use std::collections::HashMap;
 
 fn ring() -> KeyRing {
@@ -74,7 +74,8 @@ fn large_directory_splits_and_reassembles() {
     let entries: Vec<Entry> = (0..90_000).map(file).collect(); // ~6.5 MiB encoded
     assert!(
         catalogue::encode_tree_unchecked(&Tree {
-            entries: entries.clone()
+            entries: entries.clone(),
+            continuation: false,
         })
         .len()
             > format::MAX_PLAIN_LEN
@@ -88,6 +89,10 @@ fn large_directory_splits_and_reassembles() {
 
     let m = store(&sealed);
     let root = r.open_tree(&m[&sealed.root]).unwrap();
+    assert!(
+        root.continuation,
+        "root of a split directory is a continuation tree"
+    );
     assert!(
         root.entries
             .iter()
@@ -125,10 +130,19 @@ fn splitting_is_deterministic() {
 }
 
 #[test]
-fn real_names_with_continuation_prefix_are_refused() {
+fn real_names_that_look_like_continuations_are_ordinary_entries() {
+    // Only the tree's `continuation` flag marks a split tree, so a real name
+    // such as a UTF-16LE Windows name decoding to these bytes is safe.
+    let r = ring();
     let mut e = file(1);
     e.name = b"\0cont\x000".to_vec();
-    assert!(ring().seal_dir(vec![e]).is_err());
+    let sealed = r.seal_dir(vec![e.clone(), file(2)]).unwrap();
+    let m = store(&sealed);
+    assert!(!r.open_tree(&m[&sealed.root]).unwrap().continuation);
+    assert_eq!(
+        r.read_dir(&sealed.root, fetcher(&m)).unwrap(),
+        vec![e, file(2)]
+    );
 }
 
 #[test]
@@ -158,71 +172,82 @@ fn cont(name: &[u8], target: ChunkId) -> Entry {
     }
 }
 
-/// Seals a hand-made parent tree pointing at `part` and reads it back.
-fn read_parent(parent_entries: Vec<Entry>, part: &soor_core::Sealed) -> Result<Vec<Entry>, Error> {
-    let r = ring();
-    let parent = r
-        .seal_tree(&Tree {
-            entries: parent_entries,
-        })
-        .unwrap();
+/// Seals a tree without validation, as a hostile writer could.
+fn seal_raw(tree: &Tree) -> soor_core::Sealed {
+    ring()
+        .seal(
+            Kind::Catalogue,
+            &catalogue::encode_tree_unchecked(tree),
+            CompressionMode::Auto,
+        )
+        .unwrap()
+}
+
+fn cont_tree(entries: Vec<Entry>) -> Tree {
+    Tree {
+        entries,
+        continuation: true,
+    }
+}
+
+/// Seals a hand-made continuation tree pointing at `part` and reads it back.
+fn read_parent(parent: Tree, part: &soor_core::Sealed) -> Result<Vec<Entry>, Error> {
+    let parent = seal_raw(&parent);
     let mut m = HashMap::new();
     m.insert(parent.chunk_id, parent.framed.clone());
     m.insert(part.chunk_id, part.framed.clone());
-    r.read_dir(&parent.chunk_id, fetcher(&m))
+    ring().read_dir(&parent.chunk_id, fetcher(&m))
 }
 
 #[test]
 fn malformed_split_trees_are_rejected() {
-    let r = ring();
-    let part = r
-        .seal_tree(&Tree {
-            entries: vec![file(1)],
-        })
-        .unwrap();
+    let part = seal_raw(&Tree {
+        entries: vec![file(1)],
+        continuation: false,
+    });
     let p = part.chunk_id;
+    let one = |e: Entry| cont_tree(vec![e]);
 
     // well-formed control case
-    assert!(read_parent(vec![cont(b"\0cont\x000", p)], &part).is_ok());
+    assert!(read_parent(one(cont(b"\0cont\x000", p)), &part).is_ok());
     // numbering must start at 0 and have no gaps
-    assert!(read_parent(vec![cont(b"\0cont\x001", p)], &part).is_err());
+    assert!(read_parent(one(cont(b"\0cont\x001", p)), &part).is_err());
     // leading zeros are not canonical
-    assert!(read_parent(vec![cont(b"\0cont\x0000", p)], &part).is_err());
-    // non-digits
-    assert!(read_parent(vec![cont(b"\0cont\x00x", p)], &part).is_err());
-    // continuation entries cannot be mixed with real entries
-    assert!(read_parent(vec![cont(b"\0cont\x000", p), file(9)], &part).is_err());
-    // continuation entries must be DIR
+    assert!(read_parent(one(cont(b"\0cont\x0000", p)), &part).is_err());
+    // non-digits, or no continuation name at all
+    assert!(read_parent(one(cont(b"\0cont\x00x", p)), &part).is_err());
+    assert!(read_parent(one(cont(b"plain", p)), &part).is_err());
+    // a flagged tree holds only part references
+    assert!(read_parent(cont_tree(vec![cont(b"\0cont\x000", p), file(9)]), &part).is_err());
+    // continuation entries must be DIR with a subtree
     let mut not_dir = cont(b"\0cont\x000", p);
     not_dir.r#type = Type::File as i32;
-    assert!(read_parent(vec![not_dir], &part).is_err());
+    assert!(read_parent(one(not_dir), &part).is_err());
+    let mut no_sub = cont(b"\0cont\x000", p);
+    no_sub.subtree = None;
+    assert!(read_parent(one(no_sub), &part).is_err());
+    // an empty flagged tree is not a valid split
+    assert!(read_parent(cont_tree(vec![]), &part).is_err());
 }
 
 #[test]
 fn parts_must_join_in_sorted_order() {
     // two parts whose entries overlap in name order
-    let r = ring();
-    let p0 = r
-        .seal_tree(&Tree {
-            entries: vec![file(5)],
-        })
-        .unwrap();
-    let p1 = r
-        .seal_tree(&Tree {
-            entries: vec![file(3)],
-        })
-        .unwrap();
-    let parent = r
-        .seal_tree(&Tree {
-            entries: vec![
-                cont(b"\0cont\x000", p0.chunk_id),
-                cont(b"\0cont\x001", p1.chunk_id),
-            ],
-        })
-        .unwrap();
+    let p0 = seal_raw(&Tree {
+        entries: vec![file(5)],
+        continuation: false,
+    });
+    let p1 = seal_raw(&Tree {
+        entries: vec![file(3)],
+        continuation: false,
+    });
+    let parent = seal_raw(&cont_tree(vec![
+        cont(b"\0cont\x000", p0.chunk_id),
+        cont(b"\0cont\x001", p1.chunk_id),
+    ]));
     let m: HashMap<_, _> = [&p0, &p1, &parent]
         .iter()
         .map(|s| (s.chunk_id, s.framed.clone()))
         .collect();
-    assert!(r.read_dir(&parent.chunk_id, fetcher(&m)).is_err());
+    assert!(ring().read_dir(&parent.chunk_id, fetcher(&m)).is_err());
 }
