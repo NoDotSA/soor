@@ -1,11 +1,15 @@
-//! The DR chunk store: one data directory with pack segments and a `redb`
-//! index of chunks, segments, upload sessions and committed snapshots.
+//! The DR chunk store: segments erasure coded over the DR's data disks, and
+//! a `redb` index of chunks, segments, disks, upload sessions and committed
+//! snapshots.
 //!
-//! Durability rule: a chunk is acknowledged only after its segment bytes are
-//! fsynced and its index entry is committed. Index entries are committed
-//! before a segment is sealed, so a crash at any point is recovered on open.
+//! Durability rule: a chunk is acknowledged only after it is fsynced in
+//! every copy of its segment's buffer (on as many disks as the sealed
+//! segment may lose, plus one) and its index entry is committed. Sealing
+//! writes every shard before the index marks the segment sealed, and only
+//! then deletes the buffer copies, so a crash at any point is recovered on
+//! open.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use prost::Message;
@@ -14,8 +18,10 @@ use soor_core::{ChunkId, ChunkPtr};
 use soor_log::hlc::{Clock, Hlc};
 
 pub use crate::Error;
-use crate::pb::{ClockState, SessionRecord, SnapshotMeta as PbSnapshotMeta};
-use crate::segment::{self, Entry, SegmentId, SegmentWriter};
+use crate::disk::{self, Candidate, DiskConfig, DiskId, DiskSet, LocalDisk, ShardStore};
+use crate::ec::{self, Layout, ShardInfo};
+use crate::pb::{ClockState, SegmentRecord, SessionRecord, SnapshotMeta as PbSnapshotMeta};
+use crate::segment::{self, BufferWriter, Entry, SegmentId};
 
 /// Backup and stream sessions: 24 h, renewed by every message.
 pub const BACKUP_SESSION_MS: u64 = 24 * 60 * 60 * 1000;
@@ -24,11 +30,17 @@ pub const SEED_SESSION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Concurrent backup sessions per agent (one per priority group).
 pub const MAX_BACKUP_SESSIONS: usize = 3;
 pub const PRIORITIES: usize = 3;
+/// File holding the DR's placement seed (32 random bytes).
+pub const PLACEMENT_SEED: &str = "placement.seed";
+/// Shard indexes checked for leftovers of an interrupted seal.
+const MAX_WIDTH: u8 = 32;
 
 /// (chunk ID, storage hash) -> location: every stored copy, so several
 /// copies of one ID can coexist and each is found only by its exact bytes.
 const CHUNKS: TableDefinition<[u8; 64], [u8; LOC_LEN]> = TableDefinition::new("chunk_copies");
-const SEGMENTS: TableDefinition<[u8; 16], [u8; 10]> = TableDefinition::new("segments");
+const SEGMENTS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("segment_records");
+/// disk ID -> missing since (ms), so the dead-disk timeout spans restarts.
+const MISSING: TableDefinition<[u8; 16], u64> = TableDefinition::new("missing_disks");
 const SESSIONS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("sessions");
 /// Keys of the pins, staged and manifest tables: 16-byte owner (session
 /// or snapshot) || chunk ID || storage hash.
@@ -42,18 +54,23 @@ const MANIFESTS: TableDefinition<[u8; REF_KEY], ()> = TableDefinition::new("mani
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const META_CLOCK: &str = "clock";
 
-const SEG_OPEN: u8 = 0;
-const SEG_SEALED: u8 = 1;
+const SEG_OPEN: u32 = 0;
+const SEG_SEALED: u32 = 1;
+const SEG_LOST: u32 = 2;
 
 /// segment id 16 | offset 8 | framed_len 4 | storage_hash 32 | first_seen 8 | priority 1
 const LOC_LEN: usize = 69;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreConfig {
     /// Seal a segment once it holds this many bytes.
     pub segment_max_bytes: u64,
     /// Seal a non-empty segment this long after it was opened.
     pub segment_max_age_ms: u64,
+    /// Data disks. Empty: the data directory itself is the only disk.
+    pub disks: Vec<DiskConfig>,
+    /// Total headroom reserve in bytes; `None` uses [`reserve_bytes`].
+    pub reserve: Option<u64>,
 }
 
 impl Default for StoreConfig {
@@ -61,6 +78,8 @@ impl Default for StoreConfig {
         Self {
             segment_max_bytes: 64 * 1024 * 1024,
             segment_max_age_ms: 30_000,
+            disks: Vec::new(),
+            reserve: None,
         }
     }
 }
@@ -139,17 +158,44 @@ pub struct Stats {
     pub snapshots: u64,
 }
 
+/// Health of one sealed segment's shards.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SegmentHealth {
+    /// Shard indexes that are missing or fail their checksum.
+    pub bad_shards: Vec<u8>,
+    /// Whether the segment can be read (enough good shards, valid content).
+    pub readable: bool,
+}
+
+/// An open segment: its buffer copies, one per disk.
 struct OpenSeg {
-    writer: SegmentWriter,
+    id: SegmentId,
+    copies: Vec<(DiskId, BufferWriter)>,
     opened_ms: u64,
 }
 
+impl OpenSeg {
+    fn len(&self) -> u64 {
+        self.copies.first().map_or(0, |(_, w)| w.len())
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn entries(&self) -> Vec<Entry> {
+        self.copies
+            .first()
+            .map(|(_, w)| w.entries().to_vec())
+            .unwrap_or_default()
+    }
+}
+
 pub struct Store {
-    shards: PathBuf,
     db: Database,
     cfg: StoreConfig,
     open: [Option<OpenSeg>; PRIORITIES],
     clock: Clock,
+    disks: DiskSet,
+    seed: [u8; 32],
 }
 
 // ---- encoding helpers --------------------------------------------------------
@@ -200,12 +246,12 @@ fn loc_segment(b: &[u8; LOC_LEN]) -> SegmentId {
     SegmentId(arr(b, 0))
 }
 
-fn seg_record(state: u8, priority: u8, opened_ms: u64) -> [u8; 10] {
-    let mut b = [0u8; 10];
-    b[0] = state;
-    b[1] = priority;
-    b[2..].copy_from_slice(&opened_ms.to_le_bytes());
-    b
+fn disk_ids(v: &[Vec<u8>]) -> Vec<DiskId> {
+    v.iter().map(|b| DiskId(arr(b, 0))).collect()
+}
+
+fn decode_record(b: &[u8]) -> Result<SegmentRecord, Error> {
+    SegmentRecord::decode(b).map_err(|_| Error::Corrupt("malformed segment record"))
 }
 
 /// `(16-byte prefix, chunk)` key used by the pins, staged and manifest
@@ -279,6 +325,34 @@ fn to_meta(p: &PbSnapshotMeta) -> Result<SnapshotMeta, Error> {
     })
 }
 
+/// Reads the placement seed, creating it on first use.
+fn placement_seed(dir: &Path) -> Result<[u8; 32], Error> {
+    let path = dir.join(PLACEMENT_SEED);
+    if !path.exists() {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|_| Error::Random)?;
+        soor_core::secret_file::create(&path, &seed)?;
+    }
+    Ok(*soor_core::secret_file::read(&path)?)
+}
+
+/// Headroom kept free for rebuilds and cleanup. With 3 or more disks: the
+/// larger of 10 % of all capacity and the largest disk (so one disk's
+/// rebuild fits), at most 30 %. With 1 or 2 disks nothing is rebuilt onto
+/// other disks, so 10 %.
+pub fn reserve_bytes(capacities: &[u64]) -> u64 {
+    let total: u64 = capacities.iter().sum();
+    if capacities.len() <= 2 {
+        return total / 10;
+    }
+    let largest = capacities.iter().copied().max().unwrap_or(0);
+    (total / 10).max(largest).min(total / 10 * 3)
+}
+
+fn shards_dir(root: &Path) -> PathBuf {
+    root.join("soor").join("shards")
+}
+
 // ---- the store ---------------------------------------------------------------
 
 impl Store {
@@ -291,19 +365,19 @@ impl Store {
         self.open.get(slot).and_then(Option::as_ref)
     }
 
-    /// Opens (or creates) the store in `dir`: `dir/index.redb` and
-    /// `dir/shards/`. Recovers open segments left by a crash.
+    /// Opens (or creates) the store in `dir` (`dir/index.redb`, the placement
+    /// seed, and the data disks of `cfg`; with none configured, `dir` itself
+    /// is the only disk). Recovers open segments left by a crash.
     pub fn open(dir: &Path, node: [u8; 32], cfg: StoreConfig, now_ms: u64) -> Result<Self, Error> {
-        let shards = dir.join("shards");
-        std::fs::create_dir_all(&shards)?;
+        std::fs::create_dir_all(dir)?;
         let db = Database::create(dir.join("index.redb"))?;
-        let clock_state = {
+        let (clock_state, missing) = {
             let tx = db.begin_write()?;
-            for t in [SESSIONS, SNAPSHOTS] {
+            for t in [SESSIONS, SNAPSHOTS, SEGMENTS] {
                 tx.open_table(t)?;
             }
             tx.open_table(CHUNKS)?;
-            tx.open_table(SEGMENTS)?;
+            tx.open_table(MISSING)?;
             for t in [PINS, STAGED, MANIFESTS] {
                 tx.open_table(t)?;
             }
@@ -314,8 +388,17 @@ impl Store {
                     .transpose()
                     .map_err(|_| Error::Corrupt("malformed clock state"))?
             };
+            let missing: HashMap<DiskId, u64> = {
+                let t = tx.open_table(MISSING)?;
+                let mut m = HashMap::new();
+                for row in t.iter()? {
+                    let (k, v) = row?;
+                    m.insert(DiskId(k.value()), v.value());
+                }
+                m
+            };
             tx.commit()?;
-            state
+            (state, missing)
         };
         let clock = match clock_state {
             Some(c) => Clock::restore(
@@ -328,67 +411,193 @@ impl Store {
             ),
             None => Clock::new(node),
         };
+        let seed = placement_seed(dir)?;
+        let configs = if cfg.disks.is_empty() {
+            // The data directory is the DR's own: label it on first use.
+            let own = LocalDisk::new(dir);
+            if own.read_label()?.is_none() {
+                DiskSet::open(node, &[], &HashMap::new(), now_ms)
+                    .add(dir, None, dir, true, now_ms)?;
+            }
+            vec![DiskConfig {
+                path: dir.to_path_buf(),
+                enclosure: None,
+            }]
+        } else {
+            cfg.disks.clone()
+        };
+        let disks = DiskSet::open(node, &configs, &missing, now_ms);
         let mut store = Self {
-            shards,
             db,
             cfg,
             open: [None, None, None],
             clock,
+            disks,
+            seed,
         };
         store.recover(now_ms)?;
         Ok(store)
     }
 
-    /// Reconciles segments marked open in the index with what is on disk.
+    pub fn disks(&self) -> &DiskSet {
+        &self.disks
+    }
+
+    /// Re-checks the disks (missing, returned, dead) and persists missing
+    /// times. Returns the disks whose state changed.
+    pub fn refresh_disks(&mut self, now_ms: u64) -> Result<Vec<(usize, disk::DiskState)>, Error> {
+        let changed = self.disks.refresh(now_ms);
+        let missing = self.disks.missing_since();
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(MISSING)?;
+            t.retain(|_, _| false)?;
+            for (id, since) in missing {
+                t.insert(id.0, since)?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// An admin declares a disk dead.
+    pub fn mark_disk_dead(&mut self, id: &DiskId) {
+        self.disks.mark_dead(id);
+    }
+
+    fn disk_root(&self, id: &DiskId) -> Option<PathBuf> {
+        self.disks
+            .get(id)
+            .filter(|d| d.is_healthy())
+            .map(|d| d.config.path.clone())
+    }
+
+    /// Healthy disks with their placement weight (free space above their
+    /// share of the reserve).
+    fn candidates(&mut self, now_ms: u64) -> Vec<Candidate> {
+        let mut seen: Vec<(DiskId, Option<String>, disk::Space)> = Vec::new();
+        let mut failed = Vec::new();
+        for d in self.disks.healthy() {
+            let Some(id) = d.id else { continue };
+            match d.store.space() {
+                Ok(s) => seen.push((id, d.config.enclosure.clone(), s)),
+                Err(_) => failed.push(id),
+            }
+        }
+        for id in failed {
+            self.disks.note_io_error(&id, now_ms);
+        }
+        let caps: Vec<u64> = seen.iter().map(|(_, _, s)| s.total).collect();
+        let total: u64 = caps.iter().sum();
+        let reserve = self.cfg.reserve.unwrap_or_else(|| reserve_bytes(&caps));
+        seen.into_iter()
+            .map(|(id, enclosure, s)| {
+                let share = if total == 0 {
+                    0
+                } else {
+                    (u128::from(reserve) * u128::from(s.total) / u128::from(total)) as u64
+                };
+                Candidate {
+                    id,
+                    weight: s.available.saturating_sub(share),
+                    enclosure,
+                }
+            })
+            .collect()
+    }
+
+    fn save_record(&self, id: SegmentId, r: &SegmentRecord) -> Result<(), Error> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(SEGMENTS)?
+            .insert(id.0, r.encode_to_vec().as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn record(&self, id: SegmentId) -> Result<Option<SegmentRecord>, Error> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(SEGMENTS)?;
+        t.get(id.0)?.map(|v| decode_record(v.value())).transpose()
+    }
+
+    /// Reconciles segments marked open in the index with their buffer copies.
     fn recover(&mut self, now_ms: u64) -> Result<(), Error> {
-        let open_segments: Vec<(SegmentId, u8, u64)> = {
+        let open_segments: Vec<(SegmentId, SegmentRecord)> = {
             let tx = self.db.begin_read()?;
             let t = tx.open_table(SEGMENTS)?;
             let mut v = Vec::new();
             for row in t.iter()? {
                 let (k, rec) = row?;
-                let rec = rec.value();
-                if rec[0] == SEG_OPEN {
-                    v.push((
-                        SegmentId(k.value()),
-                        rec[1],
-                        u64::from_le_bytes(arr(&rec, 2)),
-                    ));
+                let rec = decode_record(rec.value())?;
+                if rec.state == SEG_OPEN {
+                    v.push((SegmentId(k.value()), rec));
                 }
             }
             v
         };
-        let mut by_priority: Vec<(SegmentId, u8, u64)> = open_segments;
-        by_priority.sort_by_key(|(_, p, opened)| (*p, *opened));
-        for (seg, priority, opened_ms) in by_priority {
-            if segment::open_path(&self.shards, seg).exists() {
-                let writer = SegmentWriter::recover(&self.shards, seg)?;
-                self.index_entries(seg, writer.entries(), priority, now_ms)?;
-                let slot = check_priority(priority)?;
-                if let Some(older) = self.slot(slot)?.take() {
-                    self.seal_segment(older, priority)?;
+        let mut by_priority = open_segments;
+        by_priority.sort_by_key(|(_, r)| (r.priority, r.opened_ms));
+        for (seg, rec) in by_priority {
+            let priority = u8::try_from(rec.priority).map_err(|_| Error::InvalidPriority)?;
+            let mut copies: Vec<(DiskId, BufferWriter)> = Vec::new();
+            for disk in disk_ids(&rec.buffer_disks) {
+                let Some(root) = self.disk_root(&disk) else {
+                    continue;
+                };
+                if let Ok(w) = BufferWriter::recover(&shards_dir(&root), seg) {
+                    copies.push((disk, w));
                 }
-                *self.slot(slot)? = Some(OpenSeg { writer, opened_ms });
-            } else if segment::sealed_path(&self.shards, seg).exists() {
-                // crash between the rename and the index update
-                let index = segment::verify_sealed(&self.shards, seg)?;
-                let entries: Vec<Entry> = index
-                    .entries
-                    .iter()
-                    .filter_map(|e| {
-                        Some(Entry {
-                            chunk_id: ChunkId::try_from(e.id.as_ref()?).ok()?,
-                            offset: e.offset,
-                            framed_len: e.framed_len,
-                            storage_hash: e.storage_hash.as_slice().try_into().ok()?,
-                        })
-                    })
-                    .collect();
-                self.index_entries(seg, &entries, priority, now_ms)?;
-                self.mark_sealed(seg, priority, opened_ms)?;
-            } else {
-                return Err(Error::Corrupt("an open segment's file is missing"));
             }
+            // Acknowledged chunks are in every copy; the longest copy also
+            // holds anything written but not yet acknowledged.
+            copies.sort_by_key(|(_, w)| std::cmp::Reverse(w.len()));
+            if copies.is_empty() {
+                let mut lost = rec.clone();
+                lost.state = SEG_LOST;
+                self.save_record(seg, &lost)?;
+                continue;
+            }
+            let primary_len = copies.first().map_or(0, |(_, w)| w.len());
+            let mut primary = copies.remove(0);
+            let bytes = primary.1.bytes()?;
+            let mut fixed = vec![primary];
+            for (disk, w) in copies {
+                if w.len() == primary_len {
+                    fixed.push((disk, w));
+                    continue;
+                }
+                w.remove()?;
+                if let Some(root) = self.disk_root(&disk) {
+                    let mut fresh = BufferWriter::create(&shards_dir(&root), seg)?;
+                    let (entries, _) = segment::scan_frames(&bytes);
+                    for e in entries {
+                        let start = e.offset as usize;
+                        let end = start + e.framed_len as usize;
+                        if let Some(frame) = bytes.get(start..end) {
+                            fresh.append(frame)?;
+                        }
+                    }
+                    fresh.sync()?;
+                    fixed.push((disk, fresh));
+                }
+            }
+            let entries = fixed
+                .first()
+                .map(|(_, w)| w.entries().to_vec())
+                .unwrap_or_default();
+            self.index_entries(seg, &entries, priority, now_ms)?;
+            let mut rec = rec;
+            rec.buffer_disks = fixed.iter().map(|(d, _)| d.0.to_vec()).collect();
+            self.save_record(seg, &rec)?;
+            let slot = check_priority(priority)?;
+            if self.slot_ref(slot).is_some() {
+                self.seal_slot(slot, priority, now_ms)?;
+            }
+            *self.slot(slot)? = Some(OpenSeg {
+                id: seg,
+                copies: fixed,
+                opened_ms: rec.opened_ms,
+            });
         }
         Ok(())
     }
@@ -429,22 +638,91 @@ impl Store {
         Ok(())
     }
 
-    fn mark_sealed(&self, seg: SegmentId, priority: u8, opened_ms: u64) -> Result<(), Error> {
-        let tx = self.db.begin_write()?;
-        tx.open_table(SEGMENTS)?
-            .insert(seg.0, seg_record(SEG_SEALED, priority, opened_ms))?;
-        tx.commit()?;
+    /// Seals the open segment of `slot`: erasure codes it onto disks chosen
+    /// by placement, records it sealed, then deletes its buffer copies. On
+    /// failure the segment stays open.
+    fn seal_slot(&mut self, slot: usize, priority: u8, now_ms: u64) -> Result<(), Error> {
+        let Some(seg) = self.slot(slot)?.as_mut() else {
+            return Ok(());
+        };
+        if seg.is_empty() {
+            return Ok(());
+        }
+        let id = seg.id;
+        let opened_ms = seg.opened_ms;
+        let entries = seg.entries();
+        let mut chunks = None;
+        for (_, w) in &mut seg.copies {
+            if let Ok(b) = w.bytes() {
+                chunks = Some(b);
+                break;
+            }
+        }
+        let chunks = chunks.ok_or(Error::Corrupt("no readable buffer copy"))?;
+        let logical = segment::logical_segment(id, &chunks, &entries)?;
+
+        let candidates = self.candidates(now_ms);
+        let layout = Layout::for_disks(candidates.iter().filter(|c| c.weight > 0).count())
+            .ok_or(Error::NoSpace("no disk can take a segment"))?;
+        let disks = disk::place(&self.seed, id, &candidates, layout.width())
+            .ok_or(Error::NoSpace("not enough disks with free space"))?;
+        // Leftovers of an earlier, interrupted seal of this segment.
+        for d in self.disks.healthy() {
+            for i in 0..MAX_WIDTH {
+                let name = disk::shard_name(id, i);
+                if d.store.exists(&name) {
+                    d.store.delete(&name)?;
+                }
+            }
+        }
+        let shards = ec::encode(layout, &logical)?;
+        let shard_size = u32::try_from(layout.shard_size(logical.len()))
+            .map_err(|_| Error::Corrupt("shard too large"))?;
+        for (i, (bytes, disk)) in shards.iter().zip(&disks).enumerate() {
+            let index = u8::try_from(i).map_err(|_| Error::Corrupt("too many shards"))?;
+            let file = ec::shard_file(
+                &ShardInfo {
+                    segment: id,
+                    layout,
+                    index,
+                    shard_size,
+                    logical_len: logical.len() as u64,
+                },
+                bytes,
+            )?;
+            let d = self
+                .disks
+                .get(disk)
+                .ok_or(Error::Corrupt("placement chose an unknown disk"))?;
+            if let Err(e) = d.store.put(&disk::shard_name(id, index), &file) {
+                self.disks.note_io_error(disk, now_ms);
+                return Err(e);
+            }
+        }
+        self.save_record(
+            id,
+            &SegmentRecord {
+                state: SEG_SEALED,
+                priority: u32::from(priority),
+                opened_ms,
+                buffer_disks: Vec::new(),
+                k: u32::from(layout.k),
+                m: u32::from(layout.m),
+                logical_len: logical.len() as u64,
+                shard_size,
+                shard_disks: disks.iter().map(|d| d.0.to_vec()).collect(),
+            },
+        )?;
+        if let Some(seg) = self.slot(slot)?.take() {
+            for (_, w) in seg.copies {
+                let _ = w.remove();
+            }
+        }
         Ok(())
     }
 
-    fn seal_segment(&self, seg: OpenSeg, priority: u8) -> Result<(), Error> {
-        let id = seg.writer.id();
-        let opened_ms = seg.opened_ms;
-        seg.writer.seal()?;
-        self.mark_sealed(id, priority, opened_ms)
-    }
-
-    /// The open segment for `priority`, created if needed.
+    /// The open segment for `priority`, created if needed: a buffer copy on
+    /// as many disks as a sealed segment may lose, plus one.
     fn writer_for(
         &mut self,
         slot: usize,
@@ -453,13 +731,42 @@ impl Store {
     ) -> Result<&mut OpenSeg, Error> {
         if self.slot_ref(slot).is_none() {
             let id = SegmentId(random16()?);
-            let writer = SegmentWriter::create(&self.shards, id)?;
-            let tx = self.db.begin_write()?;
-            tx.open_table(SEGMENTS)?
-                .insert(id.0, seg_record(SEG_OPEN, priority, now_ms))?;
-            tx.commit()?;
+            let candidates = self.candidates(now_ms);
+            let usable = candidates.iter().filter(|c| c.weight > 0).count();
+            let layout =
+                Layout::for_disks(usable).ok_or(Error::NoSpace("no disk can take new data"))?;
+            let copies = (usize::from(layout.m) + 1).min(usable);
+            let disks = disk::place(&self.seed, id, &candidates, copies)
+                .ok_or(Error::NoSpace("not enough disks with free space"))?;
+            let mut writers = Vec::with_capacity(disks.len());
+            for d in &disks {
+                let root = self
+                    .disk_root(d)
+                    .ok_or(Error::Corrupt("placement chose an unknown disk"))?;
+                match BufferWriter::create(&shards_dir(&root), id) {
+                    Ok(w) => writers.push((*d, w)),
+                    Err(e) => {
+                        self.disks.note_io_error(d, now_ms);
+                        for (_, w) in writers {
+                            let _ = w.remove();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            self.save_record(
+                id,
+                &SegmentRecord {
+                    state: SEG_OPEN,
+                    priority: u32::from(priority),
+                    opened_ms: now_ms,
+                    buffer_disks: disks.iter().map(|d| d.0.to_vec()).collect(),
+                    ..SegmentRecord::default()
+                },
+            )?;
             *self.slot(slot)? = Some(OpenSeg {
-                writer,
+                id,
+                copies: writers,
                 opened_ms: now_ms,
             });
         }
@@ -468,7 +775,7 @@ impl Store {
             .ok_or(Error::Corrupt("open segment vanished"))
     }
 
-    /// Syncs the open segment and commits pending index entries.
+    /// Syncs every buffer copy and commits pending index entries.
     fn flush(
         &mut self,
         slot: usize,
@@ -477,7 +784,9 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), Error> {
         if let Some(seg) = self.slot(slot)?.as_mut() {
-            seg.writer.sync()?;
+            for (_, w) in &mut seg.copies {
+                w.sync()?;
+            }
         }
         if pending.is_empty() {
             return Ok(());
@@ -540,16 +849,19 @@ impl Store {
             let max = self.cfg.segment_max_bytes;
             let full = self
                 .slot_ref(slot)
-                .is_some_and(|s| !s.writer.is_empty() && s.writer.len() + c.len() as u64 > max);
+                .is_some_and(|s| !s.is_empty() && s.len() + c.len() as u64 > max);
             if full {
                 self.flush(slot, &mut pending, priority, now_ms)?;
-                if let Some(seg) = self.slot(slot)?.take() {
-                    self.seal_segment(seg, priority)?;
-                }
+                self.seal_slot(slot, priority, now_ms)?;
             }
             let seg = self.writer_for(slot, priority, now_ms)?;
-            let entry = seg.writer.append(c)?;
-            pending.push((seg.writer.id(), entry));
+            let mut entry = None;
+            for (_, w) in &mut seg.copies {
+                entry = Some(w.append(c)?);
+            }
+            let id = seg.id;
+            let entry = entry.ok_or(Error::Corrupt("open segment without copies"))?;
+            pending.push((id, entry));
             results.push(PutResult::Stored(ptr));
         }
         self.flush(slot, &mut pending, priority, now_ms)?;
@@ -561,13 +873,13 @@ impl Store {
     pub fn maybe_seal(&mut self, now_ms: u64) -> Result<(), Error> {
         for slot in 0..PRIORITIES {
             let due = self.slot_ref(slot).is_some_and(|s| {
-                !s.writer.is_empty()
-                    && (s.writer.len() >= self.cfg.segment_max_bytes
+                !s.is_empty()
+                    && (s.len() >= self.cfg.segment_max_bytes
                         || now_ms.saturating_sub(s.opened_ms) >= self.cfg.segment_max_age_ms)
             });
-            if due && let Some(seg) = self.slot(slot)?.take() {
+            if due {
                 let priority = u8::try_from(slot).map_err(|_| Error::InvalidPriority)?;
-                self.seal_segment(seg, priority)?;
+                self.seal_slot(slot, priority, now_ms)?;
             }
         }
         Ok(())
@@ -608,18 +920,155 @@ impl Store {
                 None => return Ok(None),
             }
         };
-        segment::read_chunk(
-            &self.shards,
-            loc.segment,
-            loc.offset,
-            loc.framed_len,
-            &loc.storage_hash,
-        )
-        .map(Some)
+        let rec = self
+            .record(loc.segment)?
+            .ok_or(Error::Corrupt("chunk in an unknown segment"))?;
+        match rec.state {
+            SEG_OPEN => self.read_open(&rec, &loc).map(Some),
+            SEG_SEALED => self.read_sealed(loc.segment, &rec, &loc).map(Some),
+            _ => Err(Error::Corrupt("the chunk's segment is lost")),
+        }
+    }
+
+    fn read_open(&self, rec: &SegmentRecord, loc: &Loc) -> Result<Vec<u8>, Error> {
+        for disk in disk_ids(&rec.buffer_disks) {
+            let Some(root) = self.disk_root(&disk) else {
+                continue;
+            };
+            let path = segment::buffer_path(&shards_dir(&root), loc.segment);
+            let read = (|| -> Result<Vec<u8>, Error> {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(&path)?;
+                f.seek(SeekFrom::Start(loc.offset))?;
+                let mut buf = vec![0u8; loc.framed_len as usize];
+                f.read_exact(&mut buf)?;
+                segment::check_chunk(&buf, &loc.storage_hash)?;
+                Ok(buf)
+            })();
+            if let Ok(b) = read {
+                return Ok(b);
+            }
+        }
+        Err(Error::Corrupt("no buffer copy holds the chunk"))
+    }
+
+    /// Reads a chunk from the data shards covering it; if any of them is
+    /// missing or damaged, rebuilds the segment from any k shards.
+    fn read_sealed(&self, id: SegmentId, rec: &SegmentRecord, loc: &Loc) -> Result<Vec<u8>, Error> {
+        let size = u64::from(rec.shard_size);
+        let disks = disk_ids(&rec.shard_disks);
+        let end = loc.offset + u64::from(loc.framed_len);
+        if size == 0 || end > rec.logical_len {
+            return Err(Error::Corrupt("chunk outside its segment"));
+        }
+        let direct = (|| -> Result<Vec<u8>, Error> {
+            let mut out = Vec::with_capacity(loc.framed_len as usize);
+            let mut pos = loc.offset;
+            while pos < end {
+                let i = u8::try_from(pos / size).map_err(|_| Error::Corrupt("bad offset"))?;
+                let within = pos % size;
+                let n = (size - within).min(end - pos);
+                let disk = disks
+                    .get(usize::from(i))
+                    .ok_or(Error::Corrupt("no disk for shard"))?;
+                let d = self
+                    .disks
+                    .get(disk)
+                    .filter(|d| d.is_healthy())
+                    .ok_or(Error::Corrupt("shard disk unavailable"))?;
+                out.extend(
+                    d.store
+                        .read_range(&disk::shard_name(id, i), within, n as usize)?,
+                );
+                pos += n;
+            }
+            segment::check_chunk(&out, &loc.storage_hash)?;
+            Ok(out)
+        })();
+        if let Ok(b) = direct {
+            return Ok(b);
+        }
+        let logical = self.rebuild_logical(id, rec)?.0;
+        let start = loc.offset as usize;
+        let chunk = logical
+            .get(start..start + loc.framed_len as usize)
+            .ok_or(Error::Corrupt("chunk outside its segment"))?
+            .to_vec();
+        segment::check_chunk(&chunk, &loc.storage_hash)?;
+        Ok(chunk)
+    }
+
+    /// Reads every shard it can, verifies each, and rebuilds the logical
+    /// segment. Returns it with the indexes of shards that were bad.
+    fn rebuild_logical(
+        &self,
+        id: SegmentId,
+        rec: &SegmentRecord,
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let layout = Layout::new(
+            u8::try_from(rec.k).map_err(|_| Error::Corrupt("bad layout"))?,
+            u8::try_from(rec.m).map_err(|_| Error::Corrupt("bad layout"))?,
+        )?;
+        let disks = disk_ids(&rec.shard_disks);
+        let mut shards: Vec<Option<Vec<u8>>> = vec![None; layout.width()];
+        let mut bad = Vec::new();
+        for (i, slot) in shards.iter_mut().enumerate() {
+            let index = u8::try_from(i).map_err(|_| Error::Corrupt("bad layout"))?;
+            let got = disks.get(i).and_then(|disk| {
+                let d = self.disks.get(disk).filter(|d| d.is_healthy())?;
+                let file = d.store.read(&disk::shard_name(id, index)).ok()?;
+                let (info, bytes) = ec::open_shard(&file).ok()?;
+                (info.segment == id && info.index == index && info.layout == layout)
+                    .then(|| bytes.to_vec())
+            });
+            if got.is_none() {
+                bad.push(index);
+            }
+            *slot = got;
+        }
+        ec::reconstruct(layout, &mut shards)?;
+        let len = usize::try_from(rec.logical_len).map_err(|_| Error::Corrupt("bad length"))?;
+        Ok((ec::join(layout, &shards, len)?, bad))
+    }
+
+    /// Checks a sealed segment: every shard's checksum and footer, and that
+    /// the rebuilt segment is valid.
+    pub fn verify_segment(&self, id: SegmentId) -> Result<SegmentHealth, Error> {
+        let rec = self.record(id)?.ok_or(Error::NotFound)?;
+        if rec.state != SEG_SEALED {
+            return Err(Error::NotFound);
+        }
+        match self.rebuild_logical(id, &rec) {
+            Ok((logical, bad)) => Ok(SegmentHealth {
+                readable: segment::parse_logical(id, &logical).is_ok(),
+                bad_shards: bad,
+            }),
+            Err(Error::Unrecoverable) => Ok(SegmentHealth {
+                readable: false,
+                bad_shards: (0..u8::try_from(rec.k + rec.m).unwrap_or(0)).collect(),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Paths of an open segment's buffer copies (diagnostics and tests).
+    pub fn buffer_paths(&self, id: SegmentId) -> Result<Vec<PathBuf>, Error> {
+        let rec = self.record(id)?.ok_or(Error::NotFound)?;
+        Ok(disk_ids(&rec.buffer_disks)
+            .iter()
+            .filter_map(|d| self.disk_root(d))
+            .map(|root| segment::buffer_path(&shards_dir(&root), id))
+            .collect())
+    }
+
+    /// The disks holding a sealed segment's shards, by shard index.
+    pub fn shard_disks(&self, id: SegmentId) -> Result<Vec<DiskId>, Error> {
+        let rec = self.record(id)?.ok_or(Error::NotFound)?;
+        Ok(disk_ids(&rec.shard_disks))
     }
 
     pub fn open_segments(&self) -> [Option<SegmentId>; PRIORITIES] {
-        [0, 1, 2].map(|i| self.slot_ref(i).map(|s| s.writer.id()))
+        [0, 1, 2].map(|i| self.slot_ref(i).map(|s| s.id))
     }
 
     pub fn sealed_segments(&self) -> Result<Vec<SegmentId>, Error> {
@@ -628,7 +1077,7 @@ impl Store {
         let mut v = Vec::new();
         for row in t.iter()? {
             let (k, rec) = row?;
-            if rec.value()[0] == SEG_SEALED {
+            if decode_record(rec.value())?.state == SEG_SEALED {
                 v.push(SegmentId(k.value()));
             }
         }

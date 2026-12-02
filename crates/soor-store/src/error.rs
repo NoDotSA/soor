@@ -12,6 +12,8 @@ pub enum Error {
     NotFound,
     #[error("too many shards of the segment are lost to rebuild it")]
     Unrecoverable,
+    #[error("out of space: {0}")]
+    NoSpace(&'static str),
     #[error("disk refused: {0}")]
     DiskRefused(&'static str),
     #[error("index database error: {0}")]

@@ -44,7 +44,15 @@ impl TestDr {
         if !soor_dr::NodeKey::path(dir.path()).exists() {
             soor_dr::init(dir.path(), now()).unwrap();
         }
-        let (dr, _) = soor_dr::open(dir.path(), StoreConfig::default(), now).unwrap();
+        let (dr, _) = soor_dr::open(
+            dir.path(),
+            StoreConfig {
+                reserve: Some(0), // independent of the host disk's fill
+                ..StoreConfig::default()
+            },
+            now,
+        )
+        .unwrap();
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {

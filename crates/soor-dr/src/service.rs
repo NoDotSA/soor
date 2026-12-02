@@ -101,6 +101,15 @@ impl Dr {
     /// Seals due segments and drops expired sessions.
     pub async fn maintain(&self, expire: bool) -> Result<(), Status> {
         self.with_store(move |s, now| {
+            for (i, state) in s.refresh_disks(now).map_err(store_status)? {
+                let path = s
+                    .disks()
+                    .disks()
+                    .get(i)
+                    .map(|d| d.config.path.display().to_string())
+                    .unwrap_or_default();
+                tracing::warn!(disk = %path, ?state, "disk state changed");
+            }
             s.maybe_seal(now).map_err(store_status)?;
             if expire {
                 s.expire_sessions(now).map_err(store_status)?;

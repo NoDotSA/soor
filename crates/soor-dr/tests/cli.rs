@@ -1,5 +1,5 @@
 //! `soor-dr init` / `serve` behaviour that does not need a running server.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use soor_dr::{Error, NodeKey};
 use soor_store::store::StoreConfig;
@@ -78,4 +78,82 @@ fn only_loopback_without_insecure_dev() {
         soor_dr::run_with(["soor-dr", "serve", "--data", arg, "--listen", "0.0.0.0:0"]),
         1
     );
+}
+
+#[test]
+fn disks_are_added_explicitly_and_used() {
+    use soor_store::disk::DiskState;
+    let data = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    soor_dr::init(data.path(), 0).unwrap();
+    let d = data.path().to_str().unwrap();
+    let p = disk.path().to_str().unwrap();
+
+    // Same filesystem as the data directory: refused without --force.
+    assert_eq!(
+        soor_dr::run_with(["soor-dr", "disk", "add", "--data", d, p]),
+        1
+    );
+    assert!(!data.path().join("disks.toml").exists());
+    assert_eq!(
+        soor_dr::run_with([
+            "soor-dr",
+            "disk",
+            "add",
+            "--data",
+            d,
+            p,
+            "--force",
+            "--enclosure",
+            "shelf-a"
+        ]),
+        0
+    );
+    // Adding it twice is refused.
+    assert_eq!(
+        soor_dr::run_with(["soor-dr", "disk", "add", "--data", d, p, "--force"]),
+        1
+    );
+
+    // The data directory, which already held the store, stays a disk.
+    let disks = soor_dr::disks::list(data.path(), 0).unwrap();
+    assert_eq!(disks.len(), 2);
+    assert_eq!(disks[0].0.path, data.path());
+    assert_eq!(disks[1].0.path, disk.path());
+    assert_eq!(disks[1].0.enclosure.as_deref(), Some("shelf-a"));
+    assert!(
+        disks
+            .iter()
+            .all(|(_, id, s)| id.is_some() && *s == DiskState::Healthy)
+    );
+    assert_eq!(
+        soor_dr::run_with(["soor-dr", "disk", "list", "--data", d]),
+        0
+    );
+
+    // The DR now writes buffer copies to both (mirror layout).
+    let cfg = StoreConfig {
+        reserve: Some(0),
+        ..StoreConfig::default()
+    };
+    let (dr, _) = soor_dr::open(data.path(), cfg, soor_dr::system_now()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        dr.with_store(|s, now| {
+            let framed = soor_core::KeyRing::new(soor_core::MasterKey::from_bytes([1; 32]))
+                .seal(
+                    soor_core::Kind::Data,
+                    b"two disks",
+                    soor_core::seal::CompressionMode::Never,
+                )
+                .unwrap()
+                .framed;
+            s.put_batch(&[&framed], 1, now).unwrap();
+            let seg = s.open_segments()[1].unwrap();
+            assert_eq!(s.buffer_paths(seg).unwrap().len(), 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
 }

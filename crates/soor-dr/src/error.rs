@@ -6,6 +6,8 @@ use std::path::PathBuf;
 pub enum Error {
     #[error("{0}: {1}")]
     Io(PathBuf, #[source] std::io::Error),
+    #[error("{0}: {1}")]
+    Config(PathBuf, String),
     #[error("{0} is not a valid node key file")]
     BadKeyFile(PathBuf),
     #[error("{0} is already initialized")]

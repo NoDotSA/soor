@@ -7,7 +7,6 @@
 )]
 
 use soor_core::{ChunkPtr, KeyRing, Kind, MasterKey, seal::CompressionMode};
-use soor_store::segment;
 use soor_store::store::{
     BACKUP_SESSION_MS, CommitInput, Error, PutResult, SEED_SESSION_MS, SessionKind, Store,
     StoreConfig,
@@ -34,14 +33,22 @@ fn chunk(n: u32) -> (ChunkPtr, Vec<u8>) {
     (s.ptr(), s.framed)
 }
 
+/// Tests never depend on how full the host's disk is.
+fn cfg() -> StoreConfig {
+    StoreConfig {
+        reserve: Some(0),
+        ..StoreConfig::default()
+    }
+}
+
 fn open(dir: &Path) -> Store {
-    Store::open(dir, DR, StoreConfig::default(), T0).unwrap()
+    Store::open(dir, DR, cfg(), T0).unwrap()
 }
 
 fn small_segments(dir: &Path) -> Store {
     let cfg = StoreConfig {
         segment_max_bytes: 4_000,
-        ..StoreConfig::default()
+        ..cfg()
     };
     Store::open(dir, DR, cfg, T0).unwrap()
 }
@@ -109,7 +116,10 @@ fn chunk_on_disk_but_not_yet_indexed_is_recovered() {
         s.put_batch(&[&fa], 1, T0).unwrap();
         s.open_segments()[1].unwrap()
     };
-    let path = segment::open_path(&dir.path().join("shards"), seg);
+    let path = {
+        let s = open(dir.path());
+        s.buffer_paths(seg).unwrap().remove(0)
+    };
     let mut bytes = std::fs::read(&path).unwrap();
     bytes.extend_from_slice(&fb);
     bytes.extend_from_slice(&fb[..10]); // and a torn tail
@@ -140,9 +150,9 @@ fn segments_seal_by_size_and_by_age() {
     assert_eq!(s.open_segments()[2], open_before, "not yet 30 s old");
     s.maybe_seal(T0 + 30_000).unwrap();
     assert!(s.open_segments()[2].is_none(), "sealed by age");
-    let root = dir.path().join("shards");
     for seg in s.sealed_segments().unwrap() {
-        segment::verify_sealed(&root, seg).unwrap();
+        let h = s.verify_segment(seg).unwrap();
+        assert!(h.readable && h.bad_shards.is_empty(), "{h:?}");
     }
 }
 

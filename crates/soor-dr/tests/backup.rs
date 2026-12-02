@@ -50,7 +50,15 @@ impl Server {
         if !soor_dr::NodeKey::path(dir).exists() {
             soor_dr::init(dir, now()).unwrap();
         }
-        let (dr, _) = soor_dr::open(dir, StoreConfig::default(), now).unwrap();
+        let (dr, _) = soor_dr::open(
+            dir,
+            StoreConfig {
+                reserve: Some(0), // independent of the host disk's fill
+                ..StoreConfig::default()
+            },
+            now,
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = oneshot::channel();

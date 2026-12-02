@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 clap = { version = "=4.6.10", features = ["derive"] }
 hex = "=0.4.3"
+serde = { version = "=1.0.229", features = ["derive"] }
 soor-core = { version = "0.1.0", path = "../soor-core" }
 soor-log = { version = "0.1.0", path = "../soor-log" }
 soor-proto = { version = "0.1.0", path = "../soor-proto" }
@@ -22,6 +23,7 @@ thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-stream = { version = "=0.1.19", features = ["net"] }
 tonic = "=0.14.9"
+toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde", "display"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 

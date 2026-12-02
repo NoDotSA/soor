@@ -56,3 +56,16 @@ message DiskLabel {
   uint64 created_ms = 3;
   string enclosure = 4;           // failure domain above the disk; empty = none
 }
+
+// What the index knows about one segment.
+message SegmentRecord {
+  uint32 state = 1;               // 0 open, 1 sealed, 2 lost
+  uint32 priority = 2;
+  uint64 opened_ms = 3;
+  repeated bytes buffer_disks = 4; // open: disks holding a buffer copy (16-byte disk IDs)
+  uint32 k = 5;                   // sealed: layout
+  uint32 m = 6;
+  uint64 logical_len = 7;
+  uint32 shard_size = 8;
+  repeated bytes shard_disks = 9; // sealed: disk of shard i
+}

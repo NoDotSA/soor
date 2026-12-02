@@ -3,6 +3,7 @@
 //! A DR data directory holds `node.key` (the node's Ed25519 key) and the
 //! chunk store (`index.redb`, `shards/`).
 
+pub mod disks;
 mod error;
 pub mod identity;
 pub mod service;
@@ -43,12 +44,16 @@ pub fn init(data: &Path, now_ms: u64) -> Result<[u8; 32], Error> {
     Ok(key.node_id())
 }
 
-/// Opens an initialized data directory.
-pub fn open(data: &Path, cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]), Error> {
+/// Opens an initialized data directory. Disks come from `cfg`, or else
+/// from the data directory's disk list.
+pub fn open(data: &Path, mut cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]), Error> {
     if !NodeKey::path(data).exists() {
         return Err(Error::NotInitialized(data.to_path_buf()));
     }
     let key = NodeKey::load(data)?;
+    if cfg.disks.is_empty() {
+        cfg.disks = disks::load(data)?;
+    }
     let store = Store::open(data, key.node_id(), cfg, now())?;
     Ok((Dr::new(store, now), key.node_id()))
 }
@@ -123,6 +128,33 @@ enum Cmd {
         #[arg(long)]
         insecure_dev: bool,
     },
+    /// Manage data disks.
+    Disk {
+        #[command(subcommand)]
+        cmd: DiskCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DiskCmd {
+    /// Label a new or wiped disk for this DR and start using it.
+    Add {
+        #[arg(long)]
+        data: PathBuf,
+        /// The disk's mount point (or directory).
+        path: PathBuf,
+        /// Failure domain above the disk (shelf, enclosure).
+        #[arg(long)]
+        enclosure: Option<String>,
+        /// Allow a path on the same filesystem as the data directory or `/`.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List the configured disks and their state.
+    List {
+        #[arg(long)]
+        data: PathBuf,
+    },
 }
 
 /// Runs the `soor-dr` command line.
@@ -165,6 +197,35 @@ fn exec(cli: Cli) -> Result<(), Error> {
             let id = init(&data, now())?;
             println!("initialized {}", data.display());
             println!("node id {}", hex::encode(id));
+            Ok(())
+        }
+        Cmd::Disk {
+            cmd:
+                DiskCmd::Add {
+                    data,
+                    path,
+                    enclosure,
+                    force,
+                },
+        } => {
+            let id = disks::add(&data, &path, enclosure, force, now())?;
+            println!("added disk {} at {}", id.hex(), path.display());
+            Ok(())
+        }
+        Cmd::Disk {
+            cmd: DiskCmd::List { data },
+        } => {
+            for (c, id, state) in disks::list(&data, now())? {
+                println!(
+                    "{}  {}  {:?}{}",
+                    id.map_or_else(|| "-".repeat(32), |i| i.hex()),
+                    c.path.display(),
+                    state,
+                    c.enclosure
+                        .map(|e| format!("  enclosure {e}"))
+                        .unwrap_or_default()
+                );
+            }
             Ok(())
         }
         Cmd::Serve {

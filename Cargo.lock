@@ -1548,6 +1548,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "hex",
+ "serde",
  "soor-core",
  "soor-log",
  "soor-proto",
@@ -1556,6 +1557,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-stream",
+ "toml",
  "tonic",
  "tracing",
  "tracing-subscriber",
