@@ -1,0 +1,5 @@
+[advisories]
+# chrono (unmaintained) appears in Cargo.lock only as an optional dependency of
+# croner; we enable croner's jiff backend, so chrono is never compiled.
+# `cargo deny check`, which resolves features, does not see it.
+ignore = ["RUSTSEC-2026-0543"]
