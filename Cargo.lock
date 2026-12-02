@@ -2082,10 +2082,14 @@ dependencies = [
 name = "soor-log"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
+ "ed25519-dalek",
  "prost",
  "prost-build",
  "protox",
+ "sha2",
+ "soor-auth",
  "soor-core",
  "thiserror",
 ]

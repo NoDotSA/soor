@@ -225,6 +225,9 @@ impl OpenSeg {
     }
 }
 
+/// (control entries count, last control entry key, the fold).
+type ClusterCache = (u64, Option<[u8; 52]>, soor_log::cluster::Cluster);
+
 pub struct Store {
     db: Database,
     cfg: StoreConfig,
@@ -241,6 +244,8 @@ pub struct Store {
     probe: Option<space::SpaceProbe>,
     node: [u8; 32],
     signer: Option<std::sync::Arc<soor_core::NodeKey>>,
+    /// The cluster fold, and the control entries it was folded from.
+    cluster_cache: std::sync::Mutex<Option<ClusterCache>>,
 }
 
 // ---- encoding helpers --------------------------------------------------------
@@ -519,6 +524,7 @@ impl Store {
             probe: None,
             node,
             signer: None,
+            cluster_cache: std::sync::Mutex::new(None),
         };
         if store.index_lost()? {
             store.restore_index(now_ms)?;

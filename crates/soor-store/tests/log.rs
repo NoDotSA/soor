@@ -141,6 +141,7 @@ fn peer_entry(k: &NodeKey, seq: u64, wall: u64, payload: &[u8]) -> Vec<u8> {
         },
         kind: "Test".into(),
         payload: payload.to_vec(),
+        admin_sigs: Vec::new(),
     }
     .seal(k)
     .unwrap()

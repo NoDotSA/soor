@@ -100,6 +100,7 @@ fn other_entries_announce_nothing() {
         },
         kind: "GcCompleted".into(),
         payload: vec![],
+        admin_sigs: Vec::new(),
     };
     assert_eq!(announced(&e).unwrap(), None);
 }

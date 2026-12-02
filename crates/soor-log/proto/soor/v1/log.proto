@@ -35,6 +35,33 @@ message DrJoined {
   bytes placement_seed_hash = 5;  // BLAKE3 of the new DR's placement seed
 }
 
+// The cluster's first admin and its recovery admin key. Written once by a
+// member DR, signed by the first admin (admin_sigs).
+message AdminsInitialized {
+  bytes first_admin_public_key = 1; // Ed25519, 32 bytes; admin ID = BLAKE3 of it
+  string first_admin_name = 2;
+  bytes recovery_public_key = 3;    // Ed25519, 32 bytes
+  bytes root_ca_certificate = 4;    // DER; empty until the cluster has a CA
+}
+
+// An admin added (signed by a current admin), or the payload of
+// RecoveryKeyUsed (signed by the recovery admin key).
+message AdminAdded {
+  bytes admin_id = 1;               // 32 bytes
+  bytes public_key = 2;             // Ed25519 admin key; empty for passkey-only admins
+  repeated bytes passkeys = 3;      // encoded WebAuthnCredential
+  string name = 4;
+}
+
+message AdminRemoved {
+  bytes admin_id = 1;
+  string reason = 2;
+}
+
+message RecoveryKeyRotated {
+  bytes public_key = 1;             // the new recovery admin key
+}
+
 message DrRemoved {
   NodeId node = 1;
   string reason = 2;

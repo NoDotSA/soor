@@ -21,10 +21,25 @@ pub mod types {
     pub const GC_COMPLETED: &str = "GcCompleted";
     pub const INDEX_SNAPSHOT: &str = "IndexSnapshot";
     pub const EXPORT_COMPLETED: &str = "ExportCompleted";
+    pub const ADMINS_INITIALIZED: &str = "AdminsInitialized";
+    pub const ADMIN_ADDED: &str = "AdminAdded";
+    pub const ADMIN_REMOVED: &str = "AdminRemoved";
+    pub const RECOVERY_KEY_USED: &str = "RecoveryKeyUsed";
+    pub const RECOVERY_KEY_ROTATED: &str = "RecoveryKeyRotated";
 
-    /// Types that change who is in the cluster.
+    /// Types that change who is in the cluster or who administers it.
     pub fn is_membership(t: &str) -> bool {
-        matches!(t, CLUSTER_GENESIS | DR_JOINED | DR_REMOVED)
+        matches!(
+            t,
+            CLUSTER_GENESIS
+                | DR_JOINED
+                | DR_REMOVED
+                | ADMINS_INITIALIZED
+                | ADMIN_ADDED
+                | ADMIN_REMOVED
+                | RECOVERY_KEY_USED
+                | RECOVERY_KEY_ROTATED
+        )
     }
 }
 
@@ -48,6 +63,8 @@ pub struct Entry {
     pub hlc: Hlc,
     pub kind: String,
     pub payload: Vec<u8>,
+    /// Admin assertions (encoded `AdminAssertion`) authorising the entry.
+    pub admin_sigs: Vec<Vec<u8>>,
 }
 
 impl Entry {
@@ -59,7 +76,7 @@ impl Entry {
             hlc_logical: self.hlc.logical,
             r#type: self.kind.clone(),
             payload: self.payload.clone(),
-            admin_sigs: Vec::new(),
+            admin_sigs: self.admin_sigs.clone(),
         }
     }
 
@@ -102,6 +119,7 @@ impl Entry {
                 },
                 kind: e.r#type,
                 payload: e.payload,
+                admin_sigs: e.admin_sigs,
             },
             ptr,
         ))

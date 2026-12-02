@@ -152,6 +152,7 @@ impl Store {
             hlc,
             kind: kind.to_owned(),
             payload,
+            admin_sigs: Vec::new(),
         };
         let sealed = e
             .seal(&key)
@@ -266,7 +267,26 @@ impl Store {
 
     /// The cluster as the logs held describe it.
     pub fn cluster(&self) -> Result<Cluster, Error> {
-        Ok(Cluster::from_entries(&self.membership_entries()?))
+        // Refolded only when the control entries change.
+        let (count, last) = {
+            let tx = self.db.begin_read()?;
+            let t = tx.open_table(LOG_MEMBERSHIP)?;
+            let count = redb::ReadableTableMetadata::len(&t)?;
+            let last = t.last()?.map(|(k, _)| k.value());
+            (count, last)
+        };
+        if let Ok(cache) = self.cluster_cache.lock()
+            && let Some((c, l, cluster)) = cache.as_ref()
+            && *c == count
+            && *l == last
+        {
+            return Ok(cluster.clone());
+        }
+        let cluster = Cluster::from_entries(&self.membership_entries()?);
+        if let Ok(mut cache) = self.cluster_cache.lock() {
+            *cache = Some((count, last, cluster.clone()));
+        }
+        Ok(cluster)
     }
 
     /// Every log held: its owner and highest sequence number.

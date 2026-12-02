@@ -24,6 +24,7 @@ fn entry(k: &NodeKey, seq: u64, wall: u64, kind: &str, payload: Vec<u8>) -> Entr
         },
         kind: kind.to_owned(),
         payload,
+        admin_sigs: Vec::new(),
     }
 }
 
