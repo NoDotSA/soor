@@ -1024,6 +1024,9 @@ version = "0.1.0"
 [[package]]
 name = "soor-log"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "soor-mgmt"
