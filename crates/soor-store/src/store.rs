@@ -196,6 +196,9 @@ pub struct Store {
     clock: Clock,
     disks: DiskSet,
     seed: [u8; 32],
+    /// Disks that segments refer to but that are not among the configured
+    /// disks (gone at startup, wiped, or removed), and since when.
+    absent: HashMap<DiskId, u64>,
 }
 
 // ---- encoding helpers --------------------------------------------------------
@@ -353,6 +356,9 @@ fn shards_dir(root: &Path) -> PathBuf {
     root.join("soor").join("shards")
 }
 
+mod rebuild;
+pub use rebuild::{RebuildReport, SweepReport};
+
 // ---- the store ---------------------------------------------------------------
 
 impl Store {
@@ -427,6 +433,10 @@ impl Store {
             cfg.disks.clone()
         };
         let disks = DiskSet::open(node, &configs, &missing, now_ms);
+        let absent = missing
+            .into_iter()
+            .filter(|(id, _)| disks.get(id).is_none())
+            .collect();
         let mut store = Self {
             db,
             cfg,
@@ -434,6 +444,7 @@ impl Store {
             clock,
             disks,
             seed,
+            absent,
         };
         store.recover(now_ms)?;
         Ok(store)
@@ -447,7 +458,16 @@ impl Store {
     /// times. Returns the disks whose state changed.
     pub fn refresh_disks(&mut self, now_ms: u64) -> Result<Vec<(usize, disk::DiskState)>, Error> {
         let changed = self.disks.refresh(now_ms);
-        let missing = self.disks.missing_since();
+        let disks = &self.disks;
+        self.absent.retain(|id, _| disks.get(id).is_none());
+        self.save_missing()?;
+        Ok(changed)
+    }
+
+    /// Persists when each missing or absent disk was last seen.
+    fn save_missing(&self) -> Result<(), Error> {
+        let mut missing = self.disks.missing_since();
+        missing.extend(self.absent.iter().map(|(k, v)| (*k, *v)));
         let tx = self.db.begin_write()?;
         {
             let mut t = tx.open_table(MISSING)?;
@@ -457,12 +477,19 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(changed)
+        Ok(())
     }
 
-    /// An admin declares a disk dead.
-    pub fn mark_disk_dead(&mut self, id: &DiskId) {
-        self.disks.mark_dead(id);
+    /// An admin declares a disk dead, including one no longer configured.
+    pub fn mark_disk_dead(&mut self, id: &DiskId) -> Result<(), Error> {
+        if self.disks.get(id).is_some() {
+            self.disks.mark_dead(id);
+        } else {
+            // Absent since the beginning of time: past any timeout.
+            self.absent.insert(*id, 0);
+            self.save_missing()?;
+        }
+        Ok(())
     }
 
     fn disk_root(&self, id: &DiskId) -> Option<PathBuf> {
@@ -472,9 +499,10 @@ impl Store {
             .map(|d| d.config.path.clone())
     }
 
-    /// Healthy disks with their placement weight (free space above their
-    /// share of the reserve).
-    fn candidates(&mut self, now_ms: u64) -> Vec<Candidate> {
+    /// Healthy disks with their placement weight: free space, less the
+    /// disk's share of the reserve unless `use_reserve` (rebuilds may use
+    /// it; new backups may not).
+    fn candidates(&mut self, now_ms: u64, use_reserve: bool) -> Vec<Candidate> {
         let mut seen: Vec<(DiskId, Option<String>, disk::Space)> = Vec::new();
         let mut failed = Vec::new();
         for d in self.disks.healthy() {
@@ -489,7 +517,11 @@ impl Store {
         }
         let caps: Vec<u64> = seen.iter().map(|(_, _, s)| s.total).collect();
         let total: u64 = caps.iter().sum();
-        let reserve = self.cfg.reserve.unwrap_or_else(|| reserve_bytes(&caps));
+        let reserve = if use_reserve {
+            0
+        } else {
+            self.cfg.reserve.unwrap_or_else(|| reserve_bytes(&caps))
+        };
         seen.into_iter()
             .map(|(id, enclosure, s)| {
                 let share = if total == 0 {
@@ -661,7 +693,7 @@ impl Store {
         let chunks = chunks.ok_or(Error::Corrupt("no readable buffer copy"))?;
         let logical = segment::logical_segment(id, &chunks, &entries)?;
 
-        let candidates = self.candidates(now_ms);
+        let candidates = self.candidates(now_ms, false);
         let layout = Layout::for_disks(candidates.iter().filter(|c| c.weight > 0).count())
             .ok_or(Error::NoSpace("no disk can take a segment"))?;
         let disks = disk::place(&self.seed, id, &candidates, layout.width())
@@ -731,7 +763,7 @@ impl Store {
     ) -> Result<&mut OpenSeg, Error> {
         if self.slot_ref(slot).is_none() {
             let id = SegmentId(random16()?);
-            let candidates = self.candidates(now_ms);
+            let candidates = self.candidates(now_ms, false);
             let usable = candidates.iter().filter(|c| c.weight > 0).count();
             let layout =
                 Layout::for_disks(usable).ok_or(Error::NoSpace("no disk can take new data"))?;
@@ -1350,14 +1382,21 @@ impl Store {
             for c in &input.all_chunks {
                 staged.insert(pin_key(&input.session, c), ())?;
             }
-            let chunks = tx.open_table(CHUNKS)?;
+            let mut chunks = tx.open_table(CHUNKS)?;
             let mut manifest = tx.open_table(MANIFESTS)?;
             let (mut missing, mut has_record, mut has_root) = (0usize, false, false);
             for row in staged.range(prefix_range(&input.session))? {
                 let id = chunk_of(&row?.0.value());
-                if chunks.get(&id.key())?.is_none() {
+                let Some(loc) = chunks.get(&id.key())?.map(|v| v.value()) else {
                     missing += 1;
                     continue;
+                };
+                // A shared chunk takes the highest priority (lowest number)
+                // of anything referencing it.
+                if loc[LOC_LEN - 1] > meta.priority {
+                    let mut loc = loc;
+                    loc[LOC_LEN - 1] = meta.priority;
+                    chunks.insert(&id.key(), loc)?;
                 }
                 has_record |= id == input.snapshot_record;
                 has_root |= id == input.root;

@@ -2,89 +2,13 @@
 //! through lost and damaged shards.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::HashSet;
 
-use soor_core::{ChunkPtr, KeyRing, Kind, MasterKey, seal::CompressionMode};
-use soor_store::disk::{DiskConfig, DiskId, DiskSet, ShardStore, shard_name};
+use soor_store::disk::{ShardStore, shard_name};
 use soor_store::ec;
-use soor_store::store::{Store, StoreConfig};
 
-const DR: [u8; 32] = [0xd1; 32];
-const T0: u64 = 1_700_000_000_000;
-
-/// `n` labelled disks plus a data directory.
-struct Rig {
-    data: tempfile::TempDir,
-    disks: Vec<tempfile::TempDir>,
-    ids: Vec<DiskId>,
-}
-
-impl Rig {
-    fn new(n: usize) -> Self {
-        let data = tempfile::tempdir().unwrap();
-        let disks: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
-        let mut set = DiskSet::open(DR, &[], &HashMap::new(), T0);
-        let ids = disks
-            .iter()
-            .map(|d| set.add(d.path(), None, data.path(), true, T0).unwrap())
-            .collect();
-        Self { data, disks, ids }
-    }
-
-    fn cfg(&self, segment_max_bytes: u64) -> StoreConfig {
-        StoreConfig {
-            segment_max_bytes,
-            reserve: Some(0),
-            disks: self
-                .disks
-                .iter()
-                .map(|d| DiskConfig {
-                    path: d.path().to_path_buf(),
-                    enclosure: None,
-                })
-                .collect(),
-            ..StoreConfig::default()
-        }
-    }
-
-    fn open(&self, segment_max_bytes: u64) -> Store {
-        Store::open(self.data.path(), DR, self.cfg(segment_max_bytes), T0).unwrap()
-    }
-
-    fn path_of(&self, id: &DiskId) -> &Path {
-        let i = self.ids.iter().position(|x| x == id).unwrap();
-        self.disks[i].path()
-    }
-
-    /// Destroys a disk: everything on it, label included, is gone.
-    fn destroy(&self, id: &DiskId) {
-        let p = self.path_of(id);
-        std::fs::remove_dir_all(p).unwrap();
-        std::fs::create_dir(p).unwrap();
-    }
-}
-
-fn chunk(n: u32) -> (ChunkPtr, Vec<u8>) {
-    let s = KeyRing::new(MasterKey::from_bytes([4; 32]))
-        .seal(
-            Kind::Data,
-            &n.to_le_bytes().repeat(2_000 + (n as usize % 7) * 300),
-            CompressionMode::Never,
-        )
-        .unwrap();
-    (s.ptr(), s.framed)
-}
-
-fn fill(s: &mut Store, n: u32) -> Vec<(ChunkPtr, Vec<u8>)> {
-    let chunks: Vec<_> = (0..n).map(chunk).collect();
-    for c in chunks.chunks(10) {
-        let refs: Vec<&[u8]> = c.iter().map(|(_, f)| f.as_slice()).collect();
-        s.put_batch(&refs, 1, T0).unwrap();
-    }
-    s.maybe_seal(T0 + 60_000).unwrap();
-    chunks
-}
+mod common;
+use common::*;
 
 #[test]
 fn open_buffers_have_m_plus_one_copies() {
@@ -156,23 +80,6 @@ fn sealed_segments_spread_over_eleven_disks() {
     }
 }
 
-fn walk(p: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut stack = vec![p.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            for e in rd.flatten() {
-                if e.path().is_dir() {
-                    stack.push(e.path());
-                } else {
-                    out.push(e.path().to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    out
-}
-
 #[test]
 fn any_three_lost_disks_lose_nothing_four_do() {
     let rig = Rig::new(11);
@@ -215,25 +122,6 @@ fn any_three_lost_disks_lose_nothing_four_do() {
         .filter(|seg| !s.verify_segment(*seg).unwrap().readable)
         .count();
     assert!(unreadable > 0);
-}
-
-fn copy_dir(p: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-    walk(p)
-        .into_iter()
-        .map(|f| {
-            let f = std::path::PathBuf::from(f);
-            let b = std::fs::read(&f).unwrap();
-            (f.strip_prefix(p).unwrap().to_path_buf(), b)
-        })
-        .collect()
-}
-
-fn restore_dir(p: &Path, files: Vec<(std::path::PathBuf, Vec<u8>)>) {
-    for (rel, b) in files {
-        let f = p.join(rel);
-        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        std::fs::write(f, b).unwrap();
-    }
 }
 
 #[test]

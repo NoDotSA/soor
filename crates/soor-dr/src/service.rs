@@ -5,6 +5,7 @@
 //! on loopback unless told otherwise.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,7 @@ use soor_proto::v1::{
     SnapshotInfo,
 };
 use soor_proto::{MAX_FRAMED_ON_WIRE, MAX_HAVE_IDS, PROTOCOL_MAX, PROTOCOL_MIN, errors};
+use soor_store::disk::DiskState;
 use soor_store::store::{CommitInput, PutResult, SessionKind, SnapshotMeta, Store};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -33,6 +35,9 @@ pub const NODE_ID_METADATA: &str = "soor-node-id";
 /// acknowledged together (one fsync per batch).
 const PUT_BATCH_CHUNKS: usize = 64;
 const PUT_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// How often the rebuild queue is checked when nothing changed.
+const REBUILD_CHECK_MS: u64 = 5 * 60 * 1000;
 
 /// Milliseconds since the Unix epoch.
 pub type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -56,6 +61,8 @@ pub struct Dr {
     /// Last clock verdict per agent; agents whose clock is refused cannot
     /// open sessions until a handshake within limits.
     skew: Arc<Mutex<HashMap<Agent, SkewVerdict>>>,
+    /// When the rebuild queue is checked next (0: on the first tick).
+    rebuild_at: Arc<AtomicU64>,
 }
 
 impl Dr {
@@ -64,6 +71,7 @@ impl Dr {
             store: Arc::new(Mutex::new(Some(store))),
             now,
             skew: Arc::new(Mutex::new(HashMap::new())),
+            rebuild_at: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -98,17 +106,60 @@ impl Dr {
         }
     }
 
-    /// Seals due segments and drops expired sessions.
+    /// Checks the disks, rebuilds what lost shards, seals due segments and
+    /// drops expired sessions.
     pub async fn maintain(&self, expire: bool) -> Result<(), Status> {
+        let rebuild_at = Arc::clone(&self.rebuild_at);
         self.with_store(move |s, now| {
-            for (i, state) in s.refresh_disks(now).map_err(store_status)? {
+            let changed = s.refresh_disks(now).map_err(store_status)?;
+            for (i, state) in &changed {
                 let path = s
                     .disks()
                     .disks()
-                    .get(i)
+                    .get(*i)
                     .map(|d| d.config.path.display().to_string())
                     .unwrap_or_default();
                 tracing::warn!(disk = %path, ?state, "disk state changed");
+            }
+            let first = rebuild_at.load(Ordering::Relaxed) == 0;
+            if first || changed.iter().any(|(_, st)| *st == DiskState::Healthy) {
+                // A disk came back: shards rebuilt elsewhere meanwhile are
+                // now duplicates on it.
+                let r = s.sweep_orphans().map_err(store_status)?;
+                if r.removed > 0 || r.unknown > 0 {
+                    tracing::info!(
+                        removed = r.removed,
+                        unknown = r.unknown,
+                        "swept shard files"
+                    );
+                }
+            }
+            if !changed.is_empty() || now >= rebuild_at.load(Ordering::Relaxed) {
+                let r = s.rebuild(now).map_err(store_status)?;
+                let progress = !r.rebuilt.is_empty() || !r.reencoded.is_empty();
+                if progress {
+                    tracing::info!(
+                        rebuilt = r.rebuilt.len(),
+                        reencoded = r.reencoded.len(),
+                        remaining = r.remaining,
+                        "rebuilt segments"
+                    );
+                }
+                if !r.waiting.is_empty() {
+                    tracing::warn!(
+                        segments = r.waiting.len(),
+                        "segments cannot be rebuilt: too few disks or no space"
+                    );
+                }
+                if !r.unreadable.is_empty() {
+                    tracing::error!(segments = r.unreadable.len(), "segments are unreadable");
+                }
+                let next = if progress && r.remaining > 0 {
+                    now
+                } else {
+                    now + REBUILD_CHECK_MS
+                };
+                rebuild_at.store(next.max(1), Ordering::Relaxed);
             }
             s.maybe_seal(now).map_err(store_status)?;
             if expire {
