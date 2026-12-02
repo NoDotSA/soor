@@ -64,7 +64,9 @@ jobs:
           tool: cargo-deny,cargo-audit
 
       - name: Format
-        run: cargo fmt --all --check
+        run: |
+          cargo fmt --all --check
+          rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked

@@ -10,7 +10,11 @@ fuzz_target!(|data: &[u8]| {
         let bytes = catalogue::encode_tree(&tree).expect("valid tree must re-encode");
         let again = catalogue::decode_tree(&bytes).expect("re-encoded tree must decode");
         assert_eq!(tree, again);
-        assert_eq!(catalogue::encode_tree(&again).ok(), Some(bytes), "canonical");
+        assert_eq!(
+            catalogue::encode_tree(&again).ok(),
+            Some(bytes),
+            "canonical"
+        );
     }
     let _ = catalogue::decode_snapshot_record(data);
     let _ = catalogue::decode_chunk_list(data);

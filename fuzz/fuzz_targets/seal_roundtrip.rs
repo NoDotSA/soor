@@ -10,7 +10,11 @@ fuzz_target!(|input: (bool, Vec<u8>)| {
     if data.len() > format::MAX_PLAIN_LEN {
         return;
     }
-    let mode = if compress { CompressionMode::Auto } else { CompressionMode::Never };
+    let mode = if compress {
+        CompressionMode::Auto
+    } else {
+        CompressionMode::Never
+    };
     let ring = KeyRing::new(MasterKey::from_bytes([7; 32]));
     let a = ring.seal(Kind::Data, &data, mode).expect("seal");
     let b = ring.seal(Kind::Data, &data, mode).expect("seal");
