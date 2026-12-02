@@ -12,6 +12,8 @@ pub enum Error {
     NotFound,
     #[error("too many shards of the segment are lost to rebuild it")]
     Unrecoverable,
+    #[error("disk refused: {0}")]
+    DiskRefused(&'static str),
     #[error("index database error: {0}")]
     Db(#[from] redb::Error),
     #[error("priority must be 0, 1 or 2")]

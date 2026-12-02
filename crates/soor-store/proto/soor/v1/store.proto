@@ -47,3 +47,12 @@ message SnapshotMeta {
 
 // Last HLC timestamp issued, so the clock never runs backwards on restart.
 message ClockState { uint64 wall_ms = 1; uint32 logical = 2; }
+
+// The label file `<disk>/soor/label` that identifies a data disk: this
+// protobuf followed by the BLAKE3 of its bytes.
+message DiskLabel {
+  bytes disk_id = 1;              // 16 random bytes
+  bytes node_id = 2;              // the DR that owns the disk
+  uint64 created_ms = 3;
+  string enclosure = 4;           // failure domain above the disk; empty = none
+}
