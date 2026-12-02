@@ -116,6 +116,10 @@ pub async fn serve_all(
         let _ = rx.wait_for(|v| *v).await;
     };
     let maint = tokio::spawn(maintenance(dr.clone()));
+    let pull = l
+        .peers
+        .is_some()
+        .then(|| tokio::spawn(replicate::replication(dr.clone())));
     let peers = l.peers.map(|p| {
         let (dr, rx) = (dr.clone(), stop_rx.clone());
         tokio::spawn(async move { peer::serve_peers(dr, p, stopped(rx)).await })
@@ -145,6 +149,10 @@ pub async fn serve_all(
     maint.abort();
     // Wait until the task is gone so it no longer holds the store.
     let _ = maint.await;
+    if let Some(p) = pull {
+        p.abort();
+        let _ = p.await;
+    }
     dr.close();
     Ok(res?)
 }

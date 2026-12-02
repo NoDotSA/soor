@@ -405,6 +405,7 @@ mod gc;
 mod index_snapshot;
 mod log;
 mod rebuild;
+mod replica;
 mod retention;
 mod scrub;
 mod space;
@@ -412,6 +413,7 @@ pub use gc::{CompactReport, GcReport};
 pub use index_snapshot::{IndexSnapshotReport, RestoreReport};
 pub use log::PeerEntry;
 pub use rebuild::{RebuildReport, SweepReport};
+pub use replica::{Announced, announced};
 pub use retention::{Candidate as RetentionCandidate, kept_snapshots};
 pub use scrub::ScrubReport;
 pub use space::{ALERT_AT_PERCENT, Fill, PAUSE_AT_PERCENT, SpaceProbe};
@@ -446,6 +448,7 @@ impl Store {
             tx.open_table(SERIES)?;
             tx.open_table(log::LOG)?;
             tx.open_table(log::LOG_MEMBERSHIP)?;
+            tx.open_table(replica::CURSORS)?;
             for t in [PINS, STAGED, MANIFESTS] {
                 tx.open_table(t)?;
             }

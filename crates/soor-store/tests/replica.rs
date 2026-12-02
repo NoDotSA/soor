@@ -1,0 +1,105 @@
+//! Snapshots replicated from a peer's log.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::sync::Arc;
+
+use soor_core::{ChunkPtr, NodeKey};
+use soor_log::entry::Entry;
+use soor_store::Error;
+use soor_store::store::{CommitInput, SessionKind, Store, announced};
+
+mod common;
+use common::*;
+
+const AGENT: [u8; 32] = [0xad; 32];
+const DAY: u64 = 24 * 3_600_000;
+
+/// A DR that committed one snapshot of `ptrs`; returns its log entry.
+fn origin(chunks: &[(ChunkPtr, Vec<u8>)]) -> (Rig, Entry) {
+    let key = Arc::new(NodeKey::from_seed(&[0x61; 32]));
+    let rig = Rig::for_node(1, key.node_id());
+    let mut s = rig.open(40_000);
+    s.set_signer(Arc::clone(&key));
+    let frames: Vec<&[u8]> = chunks.iter().map(|(_, f)| f.as_slice()).collect();
+    s.put_batch(&frames, 1, T0).unwrap();
+    let ptrs: Vec<ChunkPtr> = chunks.iter().map(|(p, _)| *p).collect();
+    let sess = s
+        .open_session(AGENT, SessionKind::Backup, 1, &[], None, T0)
+        .unwrap();
+    s.pin(AGENT, &sess.id, &ptrs, T0).unwrap();
+    s.commit(
+        AGENT,
+        CommitInput {
+            session: sess.id,
+            snapshot_id: [0x42; 16],
+            snapshot_record: ptrs[0],
+            root: ptrs[0],
+            all_chunks: ptrs,
+            partial: false,
+            series_id: [0x5e; 16],
+            retention: None,
+            logical_bytes: 9,
+        },
+        T0,
+    )
+    .unwrap();
+    let framed = s.log_entries(&key.node_id(), 0, 10).unwrap();
+    let e = Entry::open(&framed[0]).unwrap().0;
+    drop(s);
+    (rig, e)
+}
+
+fn replica() -> (Rig, Store) {
+    let rig = Rig::new(1);
+    let s = rig.open(40_000);
+    (rig, s)
+}
+
+#[test]
+fn a_replicated_snapshot_is_recorded_once_its_chunks_are_here() {
+    let chunks: Vec<_> = (0..8).map(chunk).collect();
+    let (_o, e) = origin(&chunks);
+    let a = announced(&e).unwrap().unwrap();
+    assert_eq!(a.meta.snapshot_id, [0x42; 16]);
+    assert_eq!(a.manifest_chunks, 8);
+    let ptrs: Vec<ChunkPtr> = chunks.iter().map(|(p, _)| *p).collect();
+
+    let (_r, mut s) = replica();
+    // Chunks missing: refused.
+    assert!(matches!(
+        s.import_snapshot(&a, &ptrs, T0),
+        Err(Error::ChunksMissing(8))
+    ));
+    // A list that is not the announced one: refused.
+    let frames: Vec<&[u8]> = chunks.iter().map(|(_, f)| f.as_slice()).collect();
+    s.put_batch(&frames, 1, T0).unwrap();
+    assert!(s.import_snapshot(&a, &ptrs[..7], T0).is_err());
+    let mut other = ptrs.clone();
+    other[3] = chunk(99).0;
+    assert!(s.import_snapshot(&a, &other, T0).is_err());
+
+    s.import_snapshot(&a, &ptrs, T0).unwrap();
+    assert!(s.has_snapshot(&[0x42; 16]).unwrap());
+    let listed = s.list_snapshots(None).unwrap();
+    assert_eq!(listed, std::slice::from_ref(&a.meta));
+    // Its manifest protects its chunks from collection.
+    assert_eq!(s.collect_garbage(T0 + 30 * DAY).unwrap().deleted_count, 0);
+    // Importing again is harmless.
+    s.import_snapshot(&a, &ptrs, T0).unwrap();
+}
+
+#[test]
+fn other_entries_announce_nothing() {
+    let e = Entry {
+        dr_id: [1; 32],
+        seq: 1,
+        hlc: soor_log::hlc::Hlc {
+            wall_ms: 1,
+            logical: 0,
+            node: [1; 32],
+        },
+        kind: "GcCompleted".into(),
+        payload: vec![],
+    };
+    assert_eq!(announced(&e).unwrap(), None);
+}

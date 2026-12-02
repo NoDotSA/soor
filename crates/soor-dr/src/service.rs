@@ -703,6 +703,7 @@ impl Backup for Dr {
         let meta = self
             .with_store(move |s, now| s.commit(agent, input, now).map_err(store_status))
             .await?;
+        self.announce();
         Ok(Response::new(CommitResp {
             snapshot_id: meta.snapshot_id.to_vec(),
             committed_at: Some(pb_hlc(meta.committed_at)),

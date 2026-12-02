@@ -154,3 +154,299 @@ impl Dr {
         Ok(sync)
     }
 }
+
+/// How often a DR pulls from every peer when no hint arrives.
+pub const PULL_PERIOD: std::time::Duration = std::time::Duration::from_secs(120);
+/// Chunks asked for per GetChunks call.
+const PULL_BATCH: usize = 1_000;
+
+/// What one snapshot replication pass did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotSync {
+    pub snapshots: u64,
+    pub chunks: u64,
+    /// Snapshots the peer could not supply yet (tried again later).
+    pub waiting: u64,
+    /// Copies the peer sent that were not the copy asked for.
+    pub rejected: u64,
+}
+
+enum Pulled {
+    Done,
+    /// The peer lacks the manifest or a chunk: try again (or elsewhere).
+    NotThere,
+}
+
+impl Dr {
+    /// Replicates the snapshots announced in every peer's log held here,
+    /// pulling manifests and chunks from `client`.
+    pub async fn replicate_snapshots(
+        &self,
+        client: &mut ClusterClient<Channel>,
+    ) -> Result<SnapshotSync, Error> {
+        let me = self.key.node_id();
+        let cluster = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await
+            .map_err(peer_err)?;
+        let mut sync = SnapshotSync::default();
+        for m in cluster.members.values().filter(|m| m.node != me) {
+            let owner = m.node;
+            let removed_at = m.removed;
+            let mut blocked = false;
+            while !blocked {
+                let (cursor, frames) = self
+                    .with_store(move |s, _| {
+                        let c = s.replication_cursor(&owner).map_err(store_status)?;
+                        Ok((c, s.log_entries(&owner, c, 100).map_err(store_status)?))
+                    })
+                    .await
+                    .map_err(peer_err)?;
+                if frames.is_empty() {
+                    break;
+                }
+                let mut done = cursor;
+                for framed in frames {
+                    let (e, _) = Entry::open(&framed)
+                        .map_err(|_| Error::Cluster("a stored log entry does not verify"))?;
+                    let after_removal = removed_at.is_some_and(|r| e.hlc > r);
+                    let announced = if after_removal {
+                        None
+                    } else {
+                        soor_store::store::announced(&e).map_err(Error::Store)?
+                    };
+                    if let Some(a) = announced {
+                        match self.pull_snapshot(client, &a, &mut sync).await? {
+                            Pulled::Done => sync.snapshots += 1,
+                            Pulled::NotThere => {
+                                sync.waiting += 1;
+                                blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    done = e.seq;
+                }
+                self.set_cursor(owner, done).await?;
+            }
+        }
+        Ok(sync)
+    }
+
+    async fn set_cursor(&self, owner: [u8; 32], seq: u64) -> Result<(), Error> {
+        self.with_store(move |s, _| s.set_replication_cursor(&owner, seq).map_err(store_status))
+            .await
+            .map_err(peer_err)
+    }
+
+    async fn pull_snapshot(
+        &self,
+        client: &mut ClusterClient<Channel>,
+        a: &soor_store::store::Announced,
+        sync: &mut SnapshotSync,
+    ) -> Result<Pulled, Error> {
+        let id = a.meta.snapshot_id;
+        if self
+            .with_store(move |s, _| s.has_snapshot(&id).map_err(store_status))
+            .await
+            .map_err(peer_err)?
+        {
+            return Ok(Pulled::Done);
+        }
+        // The chunk list, checked against the signed entry before use.
+        let mut stream = match client
+            .get_manifest(soor_proto::v1::GetManifestReq {
+                snapshot_id: id.to_vec(),
+            })
+            .await
+        {
+            Ok(s) => s.into_inner(),
+            Err(s) if s.code() == tonic::Code::NotFound => return Ok(Pulled::NotThere),
+            Err(s) => return Err(peer_err(s)),
+        };
+        let mut chunks = Vec::new();
+        while let Some(part) = stream.message().await.map_err(peer_err)? {
+            for c in &part.chunks {
+                chunks.push(
+                    soor_core::ChunkPtr::try_from(c)
+                        .map_err(|_| Error::Cluster("malformed manifest from peer"))?,
+                );
+            }
+        }
+        let mut keys: Vec<[u8; 64]> = chunks.iter().map(soor_core::ChunkPtr::key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() as u64 != a.manifest_chunks
+            || soor_log::entry::manifest_hash(&keys) != a.manifest_hash
+        {
+            tracing::error!(snapshot = %hex::encode(id), "alert: a peer sent a manifest that does not match its log entry");
+            sync.rejected += 1;
+            return Ok(Pulled::NotThere);
+        }
+        // Pull what is missing here, checking every copy.
+        let want = chunks.clone();
+        let have = self
+            .with_store(move |s, _| s.has(&want).map_err(store_status))
+            .await
+            .map_err(peer_err)?;
+        let missing: Vec<soor_core::ChunkPtr> = chunks
+            .iter()
+            .zip(&have)
+            .filter(|(_, h)| !**h)
+            .map(|(c, _)| *c)
+            .collect();
+        let priority = a.meta.priority;
+        for batch in missing.chunks(PULL_BATCH) {
+            let mut stream = client
+                .get_chunks(soor_proto::v1::GetChunksReq {
+                    chunks: batch.iter().map(|c| (*c).into()).collect(),
+                })
+                .await
+                .map_err(peer_err)?
+                .into_inner();
+            let mut frames = Vec::new();
+            while let Some(got) = stream.message().await.map_err(peer_err)? {
+                let asked = got
+                    .chunk
+                    .as_ref()
+                    .and_then(|c| soor_core::ChunkPtr::try_from(c).ok());
+                if got.missing {
+                    return Ok(Pulled::NotThere);
+                }
+                if asked.is_none() || soor_core::ChunkPtr::of_framed(&got.framed).ok() != asked {
+                    tracing::error!("alert: a peer sent a chunk copy other than the one asked for");
+                    sync.rejected += 1;
+                    return Ok(Pulled::NotThere);
+                }
+                frames.push(got.framed);
+            }
+            sync.chunks += frames.len() as u64;
+            self.with_store(move |s, now| {
+                for f in frames.chunks(64) {
+                    let refs: Vec<&[u8]> = f.iter().map(Vec::as_slice).collect();
+                    s.put_batch(&refs, priority, now).map_err(store_status)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(peer_err)?;
+        }
+        let a = a.clone();
+        self.with_store(move |s, now| s.import_snapshot(&a, &chunks, now).map_err(store_status))
+            .await
+            .map_err(peer_err)?;
+        Ok(Pulled::Done)
+    }
+
+    /// Pulls logs, then snapshots, from every current peer.
+    pub async fn pull_all(&self) {
+        let me = self.key.node_id();
+        let state = self
+            .with_store(|s, _| {
+                Ok((
+                    s.cluster().map_err(store_status)?,
+                    s.removal().map_err(store_status)?.is_some(),
+                ))
+            })
+            .await;
+        let Ok((cluster, removed)) = state else {
+            return;
+        };
+        let Some(cluster_id) = cluster.cluster_id else {
+            return;
+        };
+        if removed || !cluster.is_member(&me) {
+            return;
+        }
+        for m in cluster.current().filter(|m| m.node != me) {
+            let peer = hex::encode(m.node);
+            match self.pull_from(&m.address, m.node, cluster_id).await {
+                Ok((logs, snaps)) => {
+                    if logs.stored > 0 || snaps.snapshots > 0 {
+                        tracing::info!(
+                            %peer,
+                            entries = logs.stored,
+                            snapshots = snaps.snapshots,
+                            chunks = snaps.chunks,
+                            "pulled from peer"
+                        );
+                    }
+                    if logs.removed {
+                        tracing::error!(
+                            "alert: this DR was removed from the cluster; it stops serving peers"
+                        );
+                        return;
+                    }
+                }
+                Err(e) => tracing::warn!(%peer, error = %e, "pull failed"),
+            }
+        }
+    }
+
+    async fn pull_from(
+        &self,
+        address: &str,
+        node: [u8; 32],
+        cluster_id: [u8; 16],
+    ) -> Result<(LogSync, SnapshotSync), Error> {
+        let addr = tokio::net::lookup_host(address)
+            .await
+            .map_err(|e| Error::Peer(address.to_owned(), e.to_string()))?
+            .next()
+            .ok_or_else(|| Error::Peer(address.to_owned(), "no address".into()))?;
+        let mut client = crate::peer::connect(&self.key, addr, node).await?;
+        let logs = self.sync_logs(&mut client, cluster_id).await?;
+        if logs.removed {
+            return Ok((logs, SnapshotSync::default()));
+        }
+        let snaps = self.replicate_snapshots(&mut client).await?;
+        Ok((logs, snaps))
+    }
+
+    /// Tells every current peer that this DR's log has new entries.
+    pub fn announce(&self) {
+        let dr = self.clone();
+        tokio::spawn(async move {
+            let me = dr.key.node_id();
+            let Ok((cluster, head)) = dr
+                .with_store(move |s, _| {
+                    Ok((
+                        s.cluster().map_err(store_status)?,
+                        s.log_head(&me).map_err(store_status)?,
+                    ))
+                })
+                .await
+            else {
+                return;
+            };
+            for m in cluster.current().filter(|m| m.node != me) {
+                let Ok(Some(addr)) = tokio::net::lookup_host(m.address.as_str())
+                    .await
+                    .map(|mut a| a.next())
+                else {
+                    continue;
+                };
+                if let Ok(mut c) = crate::peer::connect(&dr.key, addr, m.node).await {
+                    let _ = c
+                        .notify(soor_proto::v1::Hint {
+                            from: Some(PbNodeId { id: me.to_vec() }),
+                            log_owner: Some(PbNodeId { id: me.to_vec() }),
+                            latest_seq: head,
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+}
+
+/// Pulls from peers every [`PULL_PERIOD`], or at once when hinted.
+pub async fn replication(dr: Dr) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(PULL_PERIOD) => {}
+            () = dr.pull_now.notified() => {}
+        }
+        dr.pull_all().await;
+    }
+}

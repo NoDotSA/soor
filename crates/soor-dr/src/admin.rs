@@ -151,6 +151,7 @@ impl Admin for AdminService {
             })
             .await?;
         tracing::warn!(node = %hex::encode(p.node), address = %p.address, "DR joined the cluster");
+        self.dr.announce();
         Ok(Response::new(ApproveJoinResp {
             node: Some(node(&p.node)),
             address: p.address,
@@ -184,6 +185,7 @@ impl Admin for AdminService {
             })
             .await?;
         tracing::warn!(node = %hex::encode(who), "DR removed from the cluster");
+        self.dr.announce();
         Ok(Response::new(Ack {}))
     }
 

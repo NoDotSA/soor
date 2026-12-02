@@ -25,6 +25,7 @@ struct Node {
     admin_addr: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    dr: soor_dr::Dr,
 }
 
 impl Node {
@@ -44,6 +45,7 @@ impl Node {
             ..StoreConfig::default()
         };
         let (dr, _) = soor_dr::open(data.path(), cfg, soor_dr::system_now()).unwrap();
+        let handle = dr.clone();
         let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let admin_addr = admin.local_addr().unwrap();
@@ -70,6 +72,7 @@ impl Node {
             admin_addr,
             stop: Some(tx),
             task: Some(task),
+            dr: handle,
         }
     }
 
@@ -242,6 +245,96 @@ async fn a_removed_dr_learns_it_was_removed() {
     let (e, _) = soor_log::entry::Entry::open(&reply.removal).unwrap();
     assert_eq!(e.kind, soor_log::entry::types::DR_REMOVED);
     assert!(reply.heads.is_empty(), "nothing else is shared");
+    dr2.stop().await;
+    dr1.stop().await;
+}
+
+fn chunk(n: u32) -> (soor_core::ChunkPtr, Vec<u8>) {
+    let s = soor_core::KeyRing::new(soor_core::MasterKey::from_bytes([3; 32]))
+        .seal(
+            soor_core::Kind::Data,
+            &n.to_le_bytes().repeat(500 + n as usize),
+            soor_core::seal::CompressionMode::Never,
+        )
+        .unwrap();
+    (s.ptr(), s.framed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_committed_on_one_dr_reaches_the_other() {
+    use soor_store::store::{CommitInput, SessionKind};
+    let dr1 = founder().await;
+    let (r, data2, peers2) = join(&dr1, &[None]).await;
+    r.unwrap();
+    let dr2 = Node::start(data2, peers2).await;
+
+    // An agent backs up to DR1.
+    let chunks: Vec<_> = (0..40).map(chunk).collect();
+    let ptrs: Vec<_> = chunks.iter().map(|(p, _)| *p).collect();
+    let frames: Vec<Vec<u8>> = chunks.iter().map(|(_, f)| f.clone()).collect();
+    let agent = [0xa9; 32];
+    let p2 = ptrs.clone();
+    dr1.dr
+        .with_store(move |s, now| {
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            s.put_batch(&refs, 1, now).unwrap();
+            let sess = s
+                .open_session(agent, SessionKind::Backup, 1, &[], None, now)
+                .unwrap();
+            s.pin(agent, &sess.id, &p2, now).unwrap();
+            s.commit(
+                agent,
+                CommitInput {
+                    session: sess.id,
+                    snapshot_id: [0x77; 16],
+                    snapshot_record: p2[0],
+                    root: p2[1],
+                    all_chunks: p2.clone(),
+                    partial: false,
+                    series_id: [0x5e; 16],
+                    retention: None,
+                    logical_bytes: 1,
+                },
+                now,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    dr1.dr.announce();
+
+    // DR2 pulls it on the hint.
+    let mut got = None;
+    for _ in 0..100 {
+        let snaps = dr2
+            .dr
+            .with_store(|s, _| Ok(s.list_snapshots(None).unwrap()))
+            .await
+            .unwrap();
+        if !snaps.is_empty() {
+            got = Some(snaps);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let snaps = got.expect("DR2 converged");
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].snapshot_id, [0x77; 16]);
+    assert_eq!(snaps[0].agent, agent);
+    let (manifest, copies) = dr2
+        .dr
+        .with_store(move |s, _| {
+            let m = s.manifest(&[0x77; 16]).unwrap().unwrap();
+            let c: Vec<Vec<u8>> = ptrs.iter().map(|p| s.get(p).unwrap().unwrap()).collect();
+            Ok((m, c))
+        })
+        .await
+        .unwrap();
+    assert_eq!(manifest.len(), 40);
+    for ((_, f), c) in chunks.iter().zip(&copies) {
+        assert_eq!(f, c, "byte-identical copies");
+    }
     dr2.stop().await;
     dr1.stop().await;
 }
