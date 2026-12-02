@@ -1,0 +1,389 @@
+//! Cluster acceptance, end to end on loopback: three DRs, two joined with
+//! the code flow. An agent backs up to DR1 and the others converge; DR3 is
+//! cut off and removed meanwhile, and on reconnect it is excluded before
+//! it pulls anything; a chunk corrupted on DR2 is repaired from DR1.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use common::write_config;
+use soor_dr::admin::AdminConn;
+use soor_dr::{Listeners, cluster};
+use soor_store::store::StoreConfig;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+/// A DR serving agents, peers and admin on loopback.
+struct Node {
+    data: tempfile::TempDir,
+    peer_addr: SocketAddr,
+    agent_addr: SocketAddr,
+    admin_addr: SocketAddr,
+    dr: soor_dr::Dr,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn cfg(scrub_interval_ms: u64) -> StoreConfig {
+    StoreConfig {
+        reserve: Some(0),
+        pause_at_percent: [u64::MAX; 3],
+        cleanup: false,
+        segment_max_age_ms: 0,
+        scrub_interval_ms,
+        ..StoreConfig::default()
+    }
+}
+
+impl Node {
+    async fn start(data: tempfile::TempDir, peers: TcpListener, cfg: StoreConfig) -> Self {
+        let peer_addr = peers.local_addr().unwrap();
+        let (dr, _) = soor_dr::open(data.path(), cfg, soor_dr::system_now()).unwrap();
+        let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (agent_addr, admin_addr) = (backup.local_addr().unwrap(), admin.local_addr().unwrap());
+        let (tx, rx) = oneshot::channel::<()>();
+        let path = data.path().to_path_buf();
+        let handle = dr.clone();
+        let task = tokio::spawn(async move {
+            soor_dr::serve_all(
+                dr,
+                Listeners {
+                    backup,
+                    peers: Some(peers),
+                    admin: Some((admin, path)),
+                },
+                async {
+                    let _ = rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+        Self {
+            data,
+            peer_addr,
+            agent_addr,
+            admin_addr,
+            dr: handle,
+            stop: Some(tx),
+            task: Some(task),
+        }
+    }
+
+    async fn admin(&self) -> AdminConn {
+        AdminConn::connect(self.data.path(), self.admin_addr)
+            .await
+            .unwrap()
+    }
+
+    /// Stops serving; returns the data directory and the peer port, bound
+    /// again for a restart on the same address.
+    async fn stop(mut self) -> (tempfile::TempDir, SocketAddr) {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        if let Some(t) = self.task.take() {
+            t.await.unwrap();
+        }
+        let dir = std::mem::replace(&mut self.data, tempfile::tempdir().unwrap());
+        (dir, self.peer_addr)
+    }
+
+    async fn snapshots(&self) -> usize {
+        self.dr
+            .with_store(|s, _| Ok(s.list_snapshots(None).unwrap().len()))
+            .await
+            .unwrap()
+    }
+}
+
+async fn fresh() -> (tempfile::TempDir, TcpListener) {
+    let data = tempfile::tempdir().unwrap();
+    soor_dr::init(data.path(), soor_dr::system_now()()).unwrap();
+    (data, TcpListener::bind("127.0.0.1:0").await.unwrap())
+}
+
+/// Joins a new DR through `member` with the code it shows.
+async fn join(member: &Node) -> (tempfile::TempDir, TcpListener) {
+    let (data, peers) = fresh().await;
+    let addr = peers.local_addr().unwrap().to_string();
+    let token = member.admin().await.create_token().await.unwrap().token;
+    let (code_tx, code_rx) = oneshot::channel::<String>();
+    let path = data.path().to_path_buf();
+    let joining = tokio::spawn(async move {
+        cluster::join(&path, &token, &addr, soor_dr::system_now(), move |c| {
+            let _ = code_tx.send(c.to_owned());
+        })
+        .await
+    });
+    let code = code_rx.await.unwrap();
+    member.admin().await.approve(&code, false).await.unwrap();
+    joining.await.unwrap().unwrap();
+    (data, peers)
+}
+
+async fn eventually(what: &str, mut f: impl AsyncFnMut() -> bool) {
+    for _ in 0..200 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Where `source` lands under a `--target` directory.
+fn under(target: &Path, source: &Path) -> PathBuf {
+    let rel: PathBuf = source
+        .components()
+        .filter_map(|c| match c {
+            Component::Prefix(p) => Some(
+                p.as_os_str()
+                    .to_string_lossy()
+                    .trim_end_matches(':')
+                    .to_owned()
+                    .into(),
+            ),
+            Component::Normal(n) => Some(n.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    target.join(rel)
+}
+
+/// Runs the agent CLI on its own thread (it starts its own runtime).
+fn soor(args: &[&str], input: &str) -> (i32, String) {
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let input = input.to_owned();
+    std::thread::spawn(move || {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        common::soor(&refs, &input)
+    })
+    .join()
+    .unwrap()
+}
+
+/// An agent whose state is shared by one config per DR.
+struct Agent {
+    dir: tempfile::TempDir,
+}
+
+impl Agent {
+    fn new(drs: &[SocketAddr]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let a = Self { dir };
+        for (i, dr) in drs.iter().enumerate() {
+            let sub = a.dir.path().join(format!("cfg{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let cfg = write_config(
+                &sub,
+                &[&dr.to_string()],
+                &format!("[[folder]]\npath = {}\n", common::lit(&data)),
+            );
+            // Every config shares one state directory.
+            let text = std::fs::read_to_string(&cfg).unwrap().replace(
+                &common::lit(&sub.join("state")),
+                &common::lit(&a.dir.path().join("state")),
+            );
+            std::fs::write(&cfg, text).unwrap();
+        }
+        assert_eq!(soor(&["init", "--config", &a.cfg(0), "--silent"], "").0, 0);
+        assert_eq!(soor(&["key", "init", "--config", &a.cfg(0)], "").0, 0);
+        a
+    }
+
+    fn cfg(&self, dr: usize) -> String {
+        self.dir
+            .path()
+            .join(format!("cfg{dr}"))
+            .join("agent.toml")
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    fn write(&self, rel: &str, bytes: &[u8]) {
+        let p = self.data().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    fn backup(&self, dr: usize) {
+        let (code, out) = soor(&["backup", "--config", &self.cfg(dr)], "");
+        assert_eq!(code, 0, "{out}");
+    }
+
+    /// Restores the latest snapshot from DR `dr` and compares it.
+    fn restores_from(&self, dr: usize) {
+        let out = tempfile::tempdir().unwrap();
+        let t = out.path().to_str().unwrap();
+        let (code, msg) = soor(
+            &[
+                "restore",
+                "--snapshot",
+                "latest",
+                "--target",
+                t,
+                "--config",
+                &self.cfg(dr),
+            ],
+            "",
+        );
+        assert_eq!(code, 0, "{msg}");
+        assert_eq!(tree(&under(out.path(), &self.data())), tree(&self.data()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_drs_converge_exclude_a_removed_one_and_repair_from_each_other() {
+    // DR1 founds the cluster; DR2 and DR3 join with the code flow.
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let (data2, peers2) = join(&dr1).await;
+    let (data3, peers3) = join(&dr1).await;
+    let dr2 = Node::start(data2, peers2, cfg(1_000)).await;
+    let dr3 = Node::start(data3, peers3, cfg(30 * 24 * 3_600_000)).await;
+    let status = dr1.admin().await.status().await.unwrap();
+    assert_eq!(status.members.len(), 3);
+
+    // Back up to DR1; DR2 and DR3 converge.
+    let agent = Agent::new(&[dr1.agent_addr, dr2.agent_addr, dr3.agent_addr]);
+    agent.write("docs/a.txt", b"alpha");
+    agent.write("bin/big.bin", &noise(600_000, 1));
+    agent.backup(0);
+    eventually("DR2 and DR3 to converge", async || {
+        dr2.snapshots().await == 1 && dr3.snapshots().await == 1
+    })
+    .await;
+    agent.restores_from(1);
+    agent.restores_from(2);
+
+    // DR3 is cut off; meanwhile DR1 removes it and the agent backs up again.
+    let dr3_id = soor_dr::NodeKey::load(dr3.data.path()).unwrap().node_id();
+    let (data3, addr3) = dr3.stop().await;
+    dr1.admin().await.remove(dr3_id, "cut off").await.unwrap();
+    agent.write("docs/b.txt", b"beta");
+    agent.backup(0);
+    eventually("DR2 to get the new snapshot", async || {
+        dr2.snapshots().await == 2
+    })
+    .await;
+
+    // On reconnect DR3 learns it was removed before pulling anything.
+    let peers3 = TcpListener::bind(addr3).await.unwrap();
+    let dr3 = Node::start(data3, peers3, cfg(30 * 24 * 3_600_000)).await;
+    dr3.dr.pull_all().await;
+    let (removed, snaps) = dr3
+        .dr
+        .with_store(|s, _| {
+            Ok((
+                s.removal().unwrap().is_some(),
+                s.list_snapshots(None).unwrap().len(),
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(removed, "DR3 knows it was removed");
+    assert_eq!(snaps, 1, "and pulled nothing after the removal");
+    dr3.stop().await;
+
+    // A chunk rots on DR2 (one disk, no parity): its scrubber finds the
+    // damage and the copies come back from DR1.
+    let (seg, ptrs) = dr2
+        .dr
+        .with_store(|s, now| {
+            s.maybe_seal(now + 60_000).unwrap();
+            let seg = s
+                .sealed_segments()
+                .unwrap()
+                .into_iter()
+                .max_by_key(|g| s.chunks_in(*g).unwrap().len())
+                .unwrap();
+            Ok((seg, s.chunks_in(seg).unwrap()))
+        })
+        .await
+        .unwrap();
+    let shard = dr2
+        .data
+        .path()
+        .join("soor/shards")
+        .join(format!("{:02x}", seg.0[0]))
+        .join(format!("{}.0", seg.hex()));
+    let mut bytes = std::fs::read(&shard).unwrap();
+    let mid = bytes.len() / 3;
+    bytes[mid] ^= 0x5a;
+    let _ = soor_store::disk::set_immutable(&shard, false);
+    std::fs::write(&shard, &bytes).unwrap();
+    eventually("DR2 to repair the segment from DR1", async || {
+        let p = ptrs.clone();
+        dr2.dr
+            .with_store(move |s, _| {
+                Ok(p.iter()
+                    .all(|c| s.segment_of(c).unwrap().is_some_and(|g| g != seg))
+                    && p.iter().all(|c| s.get(c).is_ok_and(|g| g.is_some())))
+            })
+            .await
+            .unwrap()
+    })
+    .await;
+    agent.restores_from(1);
+
+    dr2.stop().await;
+    dr1.stop().await;
+}
