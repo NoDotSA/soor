@@ -153,8 +153,16 @@ jobs:
           [ -n "$targets" ] || { echo "::error::no fuzz targets found"; exit 1; }
           failed=""
           for t in $targets; do
-            corpus="$HOME/.cache/soor-ci/fuzz-corpus/$t"   # kept between runs
+            # The corpus is kept between runs in the cache, but fuzzed and
+            # minimised in a working copy under fuzz/: cmin builds its result
+            # in a temporary directory there and renames it into place, which
+            # fails across filesystems.
+            cache="$HOME/.cache/soor-ci/fuzz-corpus/$t"
+            corpus="corpus/$t"
+            mkdir -p "$cache"
+            rm -rf "$corpus"
             mkdir -p "$corpus"
+            cp -a "$cache/." "$corpus/"
             case "$t" in chunking|seal_roundtrip) max_len=1048576 ;; *) max_len=65536 ;; esac
             echo "::group::$t"
             if ! cargo fuzz run -O --target "$TARGET" "$t" "$corpus" -- -max_total_time=30 -max_len="$max_len"; then
@@ -169,7 +177,12 @@ jobs:
                 echo "::warning::$t corpus is ${size_kb} KiB after cmin; trimming the largest inputs"
                 ls -S "$corpus" | head -n "$(( $(ls "$corpus" | wc -l) / 2 ))" | sed "s|^|$corpus/|" | xargs rm -f
               fi
+              # Save the minimised corpus for the next run.
+              rm -rf "$cache"
+              mkdir -p "$cache"
+              cp -a "$corpus/." "$cache/"
             fi
+            rm -rf "$corpus"
             echo "::endgroup::"
           done
           [ -z "$failed" ] || { echo "::error::failed fuzz targets:$failed"; exit 1; }
