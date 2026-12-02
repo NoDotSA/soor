@@ -53,6 +53,7 @@ const STAGED: TableDefinition<[u8; REF_KEY], ()> = TableDefinition::new("staged_
 const MANIFESTS: TableDefinition<[u8; REF_KEY], ()> = TableDefinition::new("manifest_copies");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const META_CLOCK: &str = "clock";
+const META_SCRUB: &str = "scrub";
 
 const SEG_OPEN: u32 = 0;
 const SEG_SEALED: u32 = 1;
@@ -71,6 +72,10 @@ pub struct StoreConfig {
     pub disks: Vec<DiskConfig>,
     /// Total headroom reserve in bytes; `None` uses [`reserve_bytes`].
     pub reserve: Option<u64>,
+    /// The scrubber checks every sealed segment once per this period.
+    pub scrub_interval_ms: u64,
+    /// Most bytes per second the scrubber reads, per healthy disk.
+    pub scrub_rate_per_disk: u64,
 }
 
 impl Default for StoreConfig {
@@ -80,6 +85,8 @@ impl Default for StoreConfig {
             segment_max_age_ms: 30_000,
             disks: Vec::new(),
             reserve: None,
+            scrub_interval_ms: 30 * 24 * 60 * 60 * 1000,
+            scrub_rate_per_disk: 50_000_000,
         }
     }
 }
@@ -199,6 +206,7 @@ pub struct Store {
     /// Disks that segments refer to but that are not among the configured
     /// disks (gone at startup, wiped, or removed), and since when.
     absent: HashMap<DiskId, u64>,
+    scrub: scrub::Pacer,
 }
 
 // ---- encoding helpers --------------------------------------------------------
@@ -357,7 +365,9 @@ fn shards_dir(root: &Path) -> PathBuf {
 }
 
 mod rebuild;
+mod scrub;
 pub use rebuild::{RebuildReport, SweepReport};
+pub use scrub::ScrubReport;
 
 // ---- the store ---------------------------------------------------------------
 
@@ -445,6 +455,7 @@ impl Store {
             disks,
             seed,
             absent,
+            scrub: scrub::Pacer::default(),
         };
         store.recover(now_ms)?;
         Ok(store)

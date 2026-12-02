@@ -48,6 +48,16 @@ message SnapshotMeta {
 // Last HLC timestamp issued, so the clock never runs backwards on restart.
 message ClockState { uint64 wall_ms = 1; uint32 logical = 2; }
 
+// Progress of the scrubber's current pass over the sealed segments, in
+// segment ID order.
+message ScrubState {
+  uint64 pass_started_ms = 1;     // 0: no pass yet
+  bytes cursor = 2;               // last segment checked; empty: none yet
+  uint64 pass_bytes = 3;          // shard bytes of all sealed segments at pass start
+  uint64 done_bytes = 4;          // shard bytes checked so far in this pass
+  uint64 finished_ms = 5;         // 0 while the pass runs
+}
+
 // The label file `<disk>/soor/label` that identifies a data disk: this
 // protobuf followed by the BLAKE3 of its bytes.
 message DiskLabel {

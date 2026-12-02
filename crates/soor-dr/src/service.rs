@@ -106,8 +106,8 @@ impl Dr {
         }
     }
 
-    /// Checks the disks, rebuilds what lost shards, seals due segments and
-    /// drops expired sessions.
+    /// Checks the disks, rebuilds what lost shards, scrubs, seals due
+    /// segments and drops expired sessions.
     pub async fn maintain(&self, expire: bool) -> Result<(), Status> {
         let rebuild_at = Arc::clone(&self.rebuild_at);
         self.with_store(move |s, now| {
@@ -160,6 +160,19 @@ impl Dr {
                     now + REBUILD_CHECK_MS
                 };
                 rebuild_at.store(next.max(1), Ordering::Relaxed);
+            }
+            let r = s.scrub(now).map_err(store_status)?;
+            if !r.repaired.is_empty() {
+                tracing::warn!(segments = r.repaired.len(), "scrub repaired damaged shards");
+            }
+            if !r.unreadable.is_empty() {
+                tracing::error!(
+                    segments = r.unreadable.len(),
+                    "scrub found unreadable segments"
+                );
+            }
+            if r.pass_finished {
+                tracing::info!("scrub pass finished");
             }
             s.maybe_seal(now).map_err(store_status)?;
             if expire {
