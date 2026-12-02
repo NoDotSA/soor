@@ -129,16 +129,27 @@ jobs:
 
       - name: Fuzz every target
         working-directory: fuzz
+        env:
+          # The prebuilt cargo-fuzz is a musl binary and would default to its
+          # own target; ASan needs the dynamically linked glibc target.
+          TARGET: x86_64-unknown-linux-gnu
         run: |
-          set -e
-          for t in $(cargo fuzz list); do
+          targets=$(cargo fuzz list)
+          [ -n "$targets" ] || { echo "::error::no fuzz targets found"; exit 1; }
+          failed=""
+          for t in $targets; do
             corpus="$HOME/.cache/soor-ci/fuzz-corpus/$t"   # kept between runs
             mkdir -p "$corpus"
             case "$t" in chunking|seal_roundtrip) max_len=1048576 ;; *) max_len=65536 ;; esac
             echo "::group::$t"
-            cargo fuzz run -O "$t" "$corpus" -- -max_total_time=30 -max_len="$max_len"
+            if ! cargo fuzz run -O --target "$TARGET" "$t" "$corpus" -- -max_total_time=30 -max_len="$max_len"; then
+              failed="$failed $t"
+              echo "::error::fuzz target $t failed"
+            fi
             echo "::endgroup::"
           done
+          [ -z "$failed" ] || { echo "::error::failed fuzz targets:$failed"; exit 1; }
+          echo "all fuzz targets passed: $(echo $targets)"
 
       - name: Keep crash inputs
         if: failure()
