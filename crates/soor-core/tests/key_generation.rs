@@ -15,7 +15,9 @@ fn generated_keys_differ() {
 #[test]
 fn generated_key_seals_and_opens() {
     let ring = KeyRing::new(MasterKey::generate().unwrap());
-    let s = ring.seal(Kind::Data, b"hello", CompressionMode::Auto).unwrap();
+    let s = ring
+        .seal(Kind::Data, b"hello", CompressionMode::Auto)
+        .unwrap();
     assert_eq!(ring.open(&s.framed).unwrap().plaintext, b"hello");
 }
 
