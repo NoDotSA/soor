@@ -13,4 +13,3 @@ workspace = true
 
 [dependencies]
 soor-dr = { path = "../soor-dr" }
-soor-mgmt = { path = "../soor-mgmt" }

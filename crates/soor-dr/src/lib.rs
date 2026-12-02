@@ -1,7 +1,196 @@
 //! Library half of `soor-dr`, shared with the all-in-one `soor-server` build.
+//!
+//! A DR data directory holds `node.key` (the node's Ed25519 key) and the
+//! chunk store (`index.redb`, `shards/`).
 
-/// Runs the dr service. Placeholder until the service exists.
+mod error;
+pub mod identity;
+pub mod service;
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use soor_proto::MAX_GRPC_MESSAGE;
+use soor_proto::v1::backup_server::BackupServer;
+use soor_store::store::{Store, StoreConfig};
+use tokio::net::TcpListener;
+use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
+
+pub use error::Error;
+pub use identity::NodeKey;
+pub use service::{Dr, Now, system_now};
+
+/// Default control-lane address in development mode.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:7443";
+/// How often open segments are checked for sealing.
+pub const SEAL_TICK: Duration = Duration::from_secs(1);
+/// How often expired sessions are dropped.
+pub const EXPIRE_TICK: Duration = Duration::from_secs(60);
+
+/// Creates a DR data directory: a new node key and an empty store.
+/// Returns the node ID.
+pub fn init(data: &Path, now_ms: u64) -> Result<[u8; 32], Error> {
+    std::fs::create_dir_all(data).map_err(|e| Error::Io(data.to_path_buf(), e))?;
+    if NodeKey::path(data).exists() {
+        return Err(Error::AlreadyInitialized(data.to_path_buf()));
+    }
+    let key = NodeKey::generate(data)?;
+    Store::open(data, key.node_id(), StoreConfig::default(), now_ms)?;
+    Ok(key.node_id())
+}
+
+/// Opens an initialized data directory.
+pub fn open(data: &Path, cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]), Error> {
+    if !NodeKey::path(data).exists() {
+        return Err(Error::NotInitialized(data.to_path_buf()));
+    }
+    let key = NodeKey::load(data)?;
+    let store = Store::open(data, key.node_id(), cfg, now())?;
+    Ok((Dr::new(store, now), key.node_id()))
+}
+
+/// Refuses non-loopback addresses unless `insecure_dev` is set.
+pub fn check_listen(addr: SocketAddr, insecure_dev: bool) -> Result<(), Error> {
+    if addr.ip().is_loopback() || insecure_dev {
+        Ok(())
+    } else {
+        Err(Error::NotLoopback(addr))
+    }
+}
+
+/// Serves the Backup service on `listener` until `shutdown` resolves, and
+/// runs segment sealing and session expiry in the background.
+pub async fn serve(
+    dr: Dr,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<(), Error> {
+    let maint = tokio::spawn(maintenance(dr.clone()));
+    let svc = BackupServer::new(dr.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE);
+    let res = Server::builder()
+        .add_service(svc)
+        .serve_with_incoming_shutdown(TcpIncoming::from(listener), shutdown)
+        .await;
+    maint.abort();
+    // Wait until the task is gone so it no longer holds the store.
+    let _ = maint.await;
+    dr.close();
+    Ok(res?)
+}
+
+async fn maintenance(dr: Dr) {
+    let mut tick = tokio::time::interval(SEAL_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let every = (EXPIRE_TICK.as_secs() / SEAL_TICK.as_secs()).max(1);
+    let mut n = 0u64;
+    loop {
+        tick.tick().await;
+        n += 1;
+        if let Err(e) = dr.maintain(n.is_multiple_of(every)).await {
+            tracing::error!(error = %e.message(), "maintenance failed");
+        }
+    }
+}
+
+#[derive(Parser)]
+#[command(name = "soor-dr", version, about = "SOOR DR node")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a data directory with a new node key and an empty store.
+    Init {
+        #[arg(long)]
+        data: PathBuf,
+    },
+    /// Serve agents.
+    Serve {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long, default_value = DEFAULT_LISTEN)]
+        listen: SocketAddr,
+        /// Allow listening on non-loopback addresses without certificates.
+        /// Anyone who can reach the port can act as any agent.
+        #[arg(long)]
+        insecure_dev: bool,
+    },
+}
+
+/// Runs the `soor-dr` command line.
 pub fn run() -> i32 {
-    println!("soor-dr {}", env!("CARGO_PKG_VERSION"));
-    0
+    run_with(std::env::args_os())
+}
+
+pub fn run_with<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = e.exit_code();
+            let _ = e.print();
+            return code;
+        }
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+    match exec(cli) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("soor-dr: {e}");
+            1
+        }
+    }
+}
+
+fn exec(cli: Cli) -> Result<(), Error> {
+    let now = system_now();
+    match cli.cmd {
+        Cmd::Init { data } => {
+            let id = init(&data, now())?;
+            println!("initialized {}", data.display());
+            println!("node id {}", hex::encode(id));
+            Ok(())
+        }
+        Cmd::Serve {
+            data,
+            listen,
+            insecure_dev,
+        } => {
+            check_listen(listen, insecure_dev)?;
+            let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.clone(), e))?;
+            rt.block_on(async {
+                let (dr, id) = open(&data, StoreConfig::default(), now)?;
+                let listener = TcpListener::bind(listen)
+                    .await
+                    .map_err(|e| Error::Io(data.clone(), e))?;
+                if !listen.ip().is_loopback() {
+                    tracing::warn!(
+                        %listen,
+                        "insecure development mode: plaintext gRPC, caller identities are not verified"
+                    );
+                }
+                tracing::info!(node = %hex::encode(id), %listen, "serving");
+                serve(dr, listener, async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+            })
+        }
+    }
 }

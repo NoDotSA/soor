@@ -1,0 +1,539 @@
+//! The `Backup` gRPC service on top of the chunk store.
+//!
+//! Until certificates exist the caller's node ID is taken from the
+//! `soor-node-id` metadata (64 hex characters) as is; the server only listens
+//! on loopback unless told otherwise.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use soor_core::ChunkId;
+use soor_core::catalogue::pb::{ChunkId as PbChunkId, NodeId as PbNodeId};
+use soor_proto::v1::backup_server::Backup;
+use soor_proto::v1::hello::Role;
+use soor_proto::v1::hello_reply::SkewVerdict;
+use soor_proto::v1::{
+    Ack, CommitReq, CommitResp, GetChunksReq, GotChunk, HaveChunksReq, HaveChunksResp, Hello,
+    HelloReply, Hlc as PbHlc, ListSnapshotsReq, ListSnapshotsResp, OpenSessionReq, OpenSessionResp,
+    PutChunk, PutChunksResp, RestorePrepareReq, RestoreStatus, SessionRef, SnapshotInfo,
+};
+use soor_proto::{MAX_FRAMED_ON_WIRE, MAX_HAVE_IDS, PROTOCOL_MAX, PROTOCOL_MIN, errors};
+use soor_store::store::{CommitInput, PutResult, SessionKind, SnapshotMeta, Store};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::{MetadataMap, MetadataValue};
+use tonic::{Code, Request, Response, Status, Streaming};
+
+/// Metadata key carrying the caller's node ID (development mode).
+pub const NODE_ID_METADATA: &str = "soor-node-id";
+
+/// Chunks gathered from a `PutChunks` stream before they are written and
+/// acknowledged together (one fsync per batch).
+const PUT_BATCH_CHUNKS: usize = 64;
+const PUT_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Milliseconds since the Unix epoch.
+pub type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub fn system_now() -> Now {
+    Arc::new(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    })
+}
+
+type Agent = [u8; 32];
+
+/// Shared state of one DR node.
+#[derive(Clone)]
+pub struct Dr {
+    /// `None` once closed.
+    store: Arc<Mutex<Option<Store>>>,
+    now: Now,
+    /// Last clock verdict per agent; agents whose clock is refused cannot
+    /// open sessions until a handshake within limits.
+    skew: Arc<Mutex<HashMap<Agent, SkewVerdict>>>,
+}
+
+impl Dr {
+    pub fn new(store: Store, now: Now) -> Self {
+        Self {
+            store: Arc::new(Mutex::new(Some(store))),
+            now,
+            skew: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        (self.now)()
+    }
+
+    /// Runs `f` on the store on a blocking thread.
+    pub async fn with_store<T, F>(&self, f: F) -> Result<T, Status>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store, u64) -> Result<T, Status> + Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        let now = self.now_ms();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = store
+                .lock()
+                .map_err(|_| Status::internal("store lock poisoned"))?;
+            let s = guard.as_mut().ok_or_else(closed)?;
+            f(s, now)
+        })
+        .await
+        .map_err(|_| Status::internal("store task failed"))?
+    }
+
+    /// Closes the store; later requests fail with `UNAVAILABLE`. Handlers
+    /// still running after the server stopped cannot keep it open.
+    pub fn close(&self) {
+        if let Ok(mut g) = self.store.lock() {
+            g.take();
+        }
+    }
+
+    /// Seals due segments and drops expired sessions.
+    pub async fn maintain(&self, expire: bool) -> Result<(), Status> {
+        self.with_store(move |s, now| {
+            s.maybe_seal(now).map_err(store_status)?;
+            if expire {
+                s.expire_sessions(now).map_err(store_status)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    fn skew_refused(&self, agent: &Agent) -> Result<bool, Status> {
+        let m = self
+            .skew
+            .lock()
+            .map_err(|_| Status::internal("lock poisoned"))?;
+        Ok(m.get(agent) == Some(&SkewVerdict::Refuse))
+    }
+}
+
+fn closed() -> Status {
+    Status::unavailable("the DR is shutting down")
+}
+
+/// A status with the machine-readable error string in `soor-error`.
+fn coded(code: Code, soor: &'static str, msg: impl Into<String>) -> Status {
+    let mut md = MetadataMap::new();
+    md.insert(errors::METADATA_KEY, MetadataValue::from_static(soor));
+    Status::with_metadata(code, msg, md)
+}
+
+fn store_status(e: soor_store::Error) -> Status {
+    use soor_store::Error as E;
+    match e {
+        E::SessionUnknown | E::SessionExpired => {
+            coded(Code::NotFound, errors::SESSION_UNKNOWN, e.to_string())
+        }
+        E::SessionLimit => coded(
+            Code::ResourceExhausted,
+            errors::SESSION_LIMIT,
+            e.to_string(),
+        ),
+        E::ChunksMissing(_) => coded(
+            Code::FailedPrecondition,
+            errors::CHUNKS_MISSING,
+            e.to_string(),
+        ),
+        E::Chunk(_) => coded(Code::InvalidArgument, errors::CHUNK_INVALID, e.to_string()),
+        E::InvalidPriority | E::InvalidSession(_) | E::InvalidCommit(_) => {
+            Status::invalid_argument(e.to_string())
+        }
+        E::SnapshotExists => Status::already_exists(e.to_string()),
+        E::Unsupported(_) => Status::unimplemented(e.to_string()),
+        other => {
+            tracing::error!(error = %other, "storage failure");
+            Status::internal("storage failure")
+        }
+    }
+}
+
+fn agent_of(md: &MetadataMap) -> Result<Agent, Status> {
+    let v = md
+        .get(NODE_ID_METADATA)
+        .ok_or_else(|| Status::unauthenticated("missing soor-node-id"))?;
+    let s = v
+        .to_str()
+        .map_err(|_| Status::unauthenticated("malformed soor-node-id"))?;
+    let mut id = [0u8; 32];
+    hex::decode_to_slice(s, &mut id)
+        .map_err(|_| Status::unauthenticated("malformed soor-node-id"))?;
+    Ok(id)
+}
+
+fn id16(b: &[u8], what: &str) -> Result<[u8; 16], Status> {
+    b.try_into()
+        .map_err(|_| Status::invalid_argument(format!("{what} must be 16 bytes")))
+}
+
+fn no_session() -> Status {
+    coded(
+        Code::InvalidArgument,
+        errors::SESSION_UNKNOWN,
+        "a session is required",
+    )
+}
+
+fn session_of(b: &[u8]) -> Result<[u8; 16], Status> {
+    if b.is_empty() {
+        return Err(no_session());
+    }
+    id16(b, "session_id")
+}
+
+fn chunk_id(p: Option<&PbChunkId>, what: &str) -> Result<ChunkId, Status> {
+    p.and_then(|p| ChunkId::try_from(p).ok())
+        .ok_or_else(|| Status::invalid_argument(format!("{what} must be a 32-byte chunk ID")))
+}
+
+fn chunk_ids(ps: &[PbChunkId]) -> Result<Vec<ChunkId>, Status> {
+    ps.iter().map(|p| chunk_id(Some(p), "chunk ID")).collect()
+}
+
+fn check_count(n: usize) -> Result<(), Status> {
+    if n > MAX_HAVE_IDS {
+        return Err(coded(
+            Code::InvalidArgument,
+            errors::TOO_MANY_IDS,
+            format!("at most {MAX_HAVE_IDS} IDs per call"),
+        ));
+    }
+    Ok(())
+}
+
+/// The chunk ID a frame claims, read from its header without validating it.
+fn claimed_id(framed: &[u8]) -> Option<ChunkId> {
+    let b: [u8; 32] = framed.get(11..43)?.try_into().ok()?;
+    Some(ChunkId::from_bytes(b))
+}
+
+fn pb_hlc(h: soor_log::hlc::Hlc) -> PbHlc {
+    PbHlc {
+        wall_ms: h.wall_ms,
+        logical: h.logical,
+        node: Some(PbNodeId {
+            id: h.node.to_vec(),
+        }),
+    }
+}
+
+fn snapshot_info(m: SnapshotMeta) -> SnapshotInfo {
+    SnapshotInfo {
+        snapshot_id: m.snapshot_id.to_vec(),
+        agent: Some(PbNodeId {
+            id: m.agent.to_vec(),
+        }),
+        priority: u32::from(m.priority),
+        committed_at: Some(pb_hlc(m.committed_at)),
+        partial: m.partial,
+        root: Some(m.root.into()),
+        logical_bytes: m.logical_bytes,
+    }
+}
+
+/// Writes one batch of uploaded frames, pins what is now stored to the
+/// session, and returns (accepted, rejected IDs).
+fn store_batch(
+    s: &mut Store,
+    agent: Agent,
+    session: &[u8; 16],
+    frames: &[Vec<u8>],
+    now: u64,
+) -> Result<(u64, Vec<ChunkId>), Status> {
+    let info = s.touch_session(agent, session, now).map_err(store_status)?;
+    let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+    let results = s
+        .put_batch(&refs, info.priority, now)
+        .map_err(store_status)?;
+    let mut keep = Vec::new();
+    let mut rejected = Vec::new();
+    for (r, f) in results.into_iter().zip(frames) {
+        match r {
+            PutResult::Stored(id) | PutResult::Duplicate(id) => keep.push(id),
+            PutResult::Rejected(_) => match claimed_id(f) {
+                Some(id) => rejected.push(id),
+                None => {
+                    return Err(coded(
+                        Code::InvalidArgument,
+                        errors::CHUNK_INVALID,
+                        "frame shorter than a chunk header",
+                    ));
+                }
+            },
+        }
+    }
+    s.pin(agent, session, &keep, now).map_err(store_status)?;
+    Ok((keep.len() as u64, rejected))
+}
+
+#[tonic::async_trait]
+impl Backup for Dr {
+    async fn handshake(&self, req: Request<Hello>) -> Result<Response<HelloReply>, Status> {
+        let agent = agent_of(req.metadata())?;
+        let hello = req.into_inner();
+        if hello.role != Role::Agent as i32 {
+            return Err(Status::permission_denied(
+                "only agents are served on this port",
+            ));
+        }
+        if let Some(n) = &hello.node
+            && n.id != agent
+        {
+            return Err(Status::permission_denied(
+                "node ID does not match the caller",
+            ));
+        }
+        let version = soor_proto::negotiate(
+            (PROTOCOL_MIN, PROTOCOL_MAX),
+            (hello.min_version, hello.max_version),
+        )
+        .map_err(|e| {
+            coded(
+                Code::FailedPrecondition,
+                errors::VERSION_MISMATCH,
+                e.to_string(),
+            )
+        })?;
+        let now = self.now_ms();
+        let skew_ms =
+            i64::try_from(i128::from(now) - i128::from(hello.wall_clock_ms)).unwrap_or(i64::MAX);
+        let verdict = soor_proto::skew_verdict(skew_ms);
+        self.skew
+            .lock()
+            .map_err(|_| Status::internal("lock poisoned"))?
+            .insert(agent, verdict);
+        Ok(Response::new(HelloReply {
+            version,
+            wall_clock_ms: now,
+            skew_ms,
+            skew: verdict as i32,
+            log_lag: 0,
+        }))
+    }
+
+    async fn open_session(
+        &self,
+        req: Request<OpenSessionReq>,
+    ) -> Result<Response<OpenSessionResp>, Status> {
+        let agent = agent_of(req.metadata())?;
+        if self.skew_refused(&agent)? {
+            return Err(coded(
+                Code::FailedPrecondition,
+                errors::SKEW_REFUSED,
+                "the agent's clock differs from the DR's by more than 300 s",
+            ));
+        }
+        let r = req.into_inner();
+        let kind = SessionKind::from_wire(r.kind)
+            .ok_or_else(|| Status::invalid_argument("unknown session kind"))?;
+        let priority =
+            u8::try_from(r.priority).map_err(|_| Status::invalid_argument("bad priority"))?;
+        let resume = if r.resume_session_id.is_empty() {
+            None
+        } else {
+            Some(id16(&r.resume_session_id, "resume_session_id")?)
+        };
+        let info = self
+            .with_store(move |s, now| {
+                s.open_session(agent, kind, priority, &r.database_id, resume, now)
+                    .map_err(store_status)
+            })
+            .await?;
+        Ok(Response::new(OpenSessionResp {
+            session_id: info.id.to_vec(),
+            expires_ms: info.expires_ms,
+        }))
+    }
+
+    async fn abort_session(&self, req: Request<SessionRef>) -> Result<Response<Ack>, Status> {
+        let agent = agent_of(req.metadata())?;
+        let id = session_of(&req.into_inner().session_id)?;
+        self.with_store(move |s, _| s.abort_session(agent, &id).map_err(store_status))
+            .await?;
+        Ok(Response::new(Ack {}))
+    }
+
+    async fn have_chunks(
+        &self,
+        req: Request<HaveChunksReq>,
+    ) -> Result<Response<HaveChunksResp>, Status> {
+        let agent = agent_of(req.metadata())?;
+        let r = req.into_inner();
+        check_count(r.ids.len())?;
+        let session = session_of(&r.session_id)?;
+        let ids = chunk_ids(&r.ids)?;
+        let missing_idx = self
+            .with_store(move |s, now| {
+                s.touch_session(agent, &session, now)
+                    .map_err(store_status)?;
+                let present = s.has(&ids).map_err(store_status)?;
+                let mut pin = Vec::new();
+                let mut missing = Vec::new();
+                for (i, (id, p)) in ids.iter().zip(&present).enumerate() {
+                    if *p {
+                        pin.push(*id);
+                    } else {
+                        missing.push(u32::try_from(i).map_err(|_| Status::internal("index"))?);
+                    }
+                }
+                s.pin(agent, &session, &pin, now).map_err(store_status)?;
+                Ok(missing)
+            })
+            .await?;
+        Ok(Response::new(HaveChunksResp { missing_idx }))
+    }
+
+    async fn put_chunks(
+        &self,
+        req: Request<Streaming<PutChunk>>,
+    ) -> Result<Response<PutChunksResp>, Status> {
+        let agent = agent_of(req.metadata())?;
+        let mut stream = req.into_inner();
+        let mut session: Option<[u8; 16]> = None;
+        let mut accepted = 0u64;
+        let mut rejected: Vec<ChunkId> = Vec::new();
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        let mut batch_bytes = 0usize;
+
+        loop {
+            let next = stream.message().await?;
+            let done = next.is_none();
+            if let Some(m) = next {
+                let sid = if m.session_id.is_empty() {
+                    session.ok_or_else(no_session)?
+                } else {
+                    session_of(&m.session_id)?
+                };
+                if session.is_some_and(|s| s != sid) {
+                    return Err(Status::invalid_argument(
+                        "one PutChunks stream carries one session",
+                    ));
+                }
+                session = Some(sid);
+                if m.framed.len() > MAX_FRAMED_ON_WIRE {
+                    // Long enough to have a header, so it names a chunk.
+                    rejected.extend(claimed_id(&m.framed));
+                } else {
+                    batch_bytes += m.framed.len();
+                    batch.push(m.framed);
+                }
+            }
+            let flush = !batch.is_empty()
+                && (done || batch.len() >= PUT_BATCH_CHUNKS || batch_bytes >= PUT_BATCH_BYTES);
+            if flush && let Some(sid) = session {
+                let frames = std::mem::take(&mut batch);
+                batch_bytes = 0;
+                let (a, r) = self
+                    .with_store(move |s, now| store_batch(s, agent, &sid, &frames, now))
+                    .await?;
+                accepted += a;
+                rejected.extend(r);
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(Response::new(PutChunksResp {
+            accepted,
+            rejected: rejected.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    type GetChunksStream = ReceiverStream<Result<GotChunk, Status>>;
+
+    async fn get_chunks(
+        &self,
+        req: Request<GetChunksReq>,
+    ) -> Result<Response<Self::GetChunksStream>, Status> {
+        agent_of(req.metadata())?;
+        let r = req.into_inner();
+        check_count(r.ids.len())?;
+        let ids = chunk_ids(&r.ids)?;
+        let (tx, rx) = mpsc::channel(4);
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            for id in ids {
+                let got = store
+                    .lock()
+                    .map_err(|_| Status::internal("store lock poisoned"))
+                    .and_then(|g| match g.as_ref() {
+                        Some(s) => s.get(&id).map_err(store_status),
+                        None => Err(closed()),
+                    });
+                let msg = got.map(|framed| GotChunk {
+                    id: Some(id.into()),
+                    missing: framed.is_none(),
+                    framed: framed.unwrap_or_default(),
+                });
+                let failed = msg.is_err();
+                if tx.blocking_send(msg).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn commit_snapshot(
+        &self,
+        req: Request<CommitReq>,
+    ) -> Result<Response<CommitResp>, Status> {
+        let agent = agent_of(req.metadata())?;
+        let r = req.into_inner();
+        let input = CommitInput {
+            session: session_of(&r.session_id)?,
+            snapshot_id: id16(&r.snapshot_id, "snapshot_id")?,
+            snapshot_record: chunk_id(r.snapshot_record.as_ref(), "snapshot_record")?,
+            root: chunk_id(r.root.as_ref(), "root")?,
+            all_chunks: chunk_ids(&r.all_chunks)?,
+            partial: r.partial,
+            logical_bytes: r.logical_bytes,
+        };
+        let meta = self
+            .with_store(move |s, now| s.commit(agent, input, now).map_err(store_status))
+            .await?;
+        Ok(Response::new(CommitResp {
+            snapshot_id: meta.snapshot_id.to_vec(),
+            committed_at: Some(pb_hlc(meta.committed_at)),
+        }))
+    }
+
+    async fn list_snapshots(
+        &self,
+        req: Request<ListSnapshotsReq>,
+    ) -> Result<Response<ListSnapshotsResp>, Status> {
+        let agent = agent_of(req.metadata())?;
+        if let Some(a) = &req.get_ref().agent
+            && a.id != agent
+        {
+            return Err(Status::permission_denied(
+                "agents list only their own snapshots",
+            ));
+        }
+        let list = self
+            .with_store(move |s, _| s.list_snapshots(Some(agent)).map_err(store_status))
+            .await?;
+        Ok(Response::new(ListSnapshotsResp {
+            snapshots: list.into_iter().map(snapshot_info).collect(),
+        }))
+    }
+
+    type RestorePrepareStream = ReceiverStream<Result<RestoreStatus, Status>>;
+
+    async fn restore_prepare(
+        &self,
+        _req: Request<RestorePrepareReq>,
+    ) -> Result<Response<Self::RestorePrepareStream>, Status> {
+        Err(Status::unimplemented("restore preparation"))
+    }
+}
