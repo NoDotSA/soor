@@ -14,7 +14,9 @@ use soor_core::seal::CompressionMode;
 use soor_core::{ChunkId, KeyRing, Kind, Sealed};
 use soor_proto::MAX_HAVE_IDS;
 use soor_proto::v1::hello_reply::SkewVerdict;
-use soor_proto::v1::{CommitReq, HaveChunksReq, OpenSessionReq, PutChunk, SessionRef};
+use soor_proto::v1::{
+    CommitReq, HaveChunksReq, ManifestPart, OpenSessionReq, PutChunk, SessionRef,
+};
 use tokio::runtime::Handle;
 
 use crate::Error;
@@ -434,10 +436,25 @@ impl Run<'_> {
             Err(s) => return Err(dr.status(s)),
         }
 
+        // The chunk list goes in parts (it can be far larger than one
+        // message); the first part drops anything a crashed run staged.
+        let parts: Vec<ManifestPart> = all
+            .chunks(MAX_HAVE_IDS)
+            .enumerate()
+            .map(|(i, ids)| ManifestPart {
+                session_id: session.clone(),
+                ids: ids.iter().map(|c| (*c).into()).collect(),
+                reset: i == 0,
+            })
+            .collect();
+        if let Err(s) = dr.rpc.stage_manifest(tokio_stream::iter(parts)).await {
+            return Err(dr.status(s));
+        }
+
         let commit = CommitReq {
             snapshot_record: Some(record_id.into()),
             root: Some(scanned.root.into()),
-            all_chunks: all.iter().map(|c| (*c).into()).collect(),
+            all_chunks: vec![],
             session_id: session,
             snapshot_id: snapshot_id.to_vec(),
             partial,

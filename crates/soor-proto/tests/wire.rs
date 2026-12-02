@@ -4,7 +4,7 @@
 use prost::Message;
 use soor_core::ChunkId;
 use soor_proto::v1::{
-    CommitReq, HaveChunksReq, OpenSessionReq, PutChunk, hello_reply::SkewVerdict,
+    CommitReq, HaveChunksReq, ManifestPart, OpenSessionReq, PutChunk, hello_reply::SkewVerdict,
 };
 use soor_proto::{
     MAX_FRAMED_ON_WIRE, MAX_GRPC_MESSAGE, MAX_HAVE_IDS, PROTOCOL_MAX, PROTOCOL_MIN, negotiate,
@@ -73,6 +73,16 @@ fn session_and_chunk_messages_field_numbers() {
         session_id: vec![3],
     };
     assert_eq!(hex::encode(p.encode_to_vec()), "0a01ff10021a0103");
+
+    let m = ManifestPart {
+        session_id: vec![4],
+        ids: vec![id(0xbb)],
+        reset: true,
+    };
+    assert_eq!(
+        hex::encode(m.encode_to_vec()),
+        format!("0a010412220a20{}1801", "bb".repeat(32))
+    );
 }
 
 #[test]

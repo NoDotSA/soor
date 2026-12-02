@@ -15,8 +15,9 @@ use soor_proto::v1::hello::Role;
 use soor_proto::v1::hello_reply::SkewVerdict;
 use soor_proto::v1::{
     Ack, CommitReq, CommitResp, GetChunksReq, GotChunk, HaveChunksReq, HaveChunksResp, Hello,
-    HelloReply, Hlc as PbHlc, ListSnapshotsReq, ListSnapshotsResp, OpenSessionReq, OpenSessionResp,
-    PutChunk, PutChunksResp, RestorePrepareReq, RestoreStatus, SessionRef, SnapshotInfo,
+    HelloReply, Hlc as PbHlc, ListSnapshotsReq, ListSnapshotsResp, ManifestPart, OpenSessionReq,
+    OpenSessionResp, PutChunk, PutChunksResp, RestorePrepareReq, RestoreStatus, SessionRef,
+    SnapshotInfo,
 };
 use soor_proto::{MAX_FRAMED_ON_WIRE, MAX_HAVE_IDS, PROTOCOL_MAX, PROTOCOL_MIN, errors};
 use soor_store::store::{CommitInput, PutResult, SessionKind, SnapshotMeta, Store};
@@ -482,6 +483,37 @@ impl Backup for Dr {
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn stage_manifest(
+        &self,
+        req: Request<Streaming<ManifestPart>>,
+    ) -> Result<Response<Ack>, Status> {
+        let agent = agent_of(req.metadata())?;
+        let mut stream = req.into_inner();
+        let mut session: Option<[u8; 16]> = None;
+        while let Some(part) = stream.message().await? {
+            check_count(part.ids.len())?;
+            let sid = if part.session_id.is_empty() {
+                session.ok_or_else(no_session)?
+            } else {
+                session_of(&part.session_id)?
+            };
+            if session.is_some_and(|s| s != sid) {
+                return Err(Status::invalid_argument(
+                    "one StageManifest stream carries one session",
+                ));
+            }
+            session = Some(sid);
+            let ids = chunk_ids(&part.ids)?;
+            let reset = part.reset;
+            self.with_store(move |s, now| {
+                s.stage_manifest(agent, &sid, &ids, reset, now)
+                    .map_err(store_status)
+            })
+            .await?;
+        }
+        Ok(Response::new(Ack {}))
     }
 
     async fn commit_snapshot(

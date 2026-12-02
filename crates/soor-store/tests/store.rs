@@ -335,7 +335,9 @@ fn commit_records_the_snapshot_and_closes_the_session() {
         "session closed"
     );
     assert_eq!(s.stats().unwrap().pins, 0, "pins become the manifest");
-    assert_eq!(s.manifest(&[7; 16]).unwrap().unwrap(), ids);
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(s.manifest(&[7; 16]).unwrap().unwrap(), want);
 
     let list = s.list_snapshots(Some(AGENT)).unwrap();
     assert_eq!(list.len(), 1);
@@ -429,4 +431,125 @@ fn commit_timestamps_increase() {
         c.committed_at > b.committed_at,
         "the clock survives restarts"
     );
+}
+
+fn tiny(n: u32) -> (ChunkId, Vec<u8>) {
+    let s = ring()
+        .seal(Kind::Data, &n.to_le_bytes(), CompressionMode::Never)
+        .unwrap();
+    (s.chunk_id, s.framed)
+}
+
+#[test]
+fn manifests_are_staged_in_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let sess = s
+        .open_session(AGENT, SessionKind::Backup, 1, &[], None, T0)
+        .unwrap();
+    let frames: Vec<_> = (0..30).map(tiny).collect();
+    let refs: Vec<&[u8]> = frames.iter().map(|(_, f)| f.as_slice()).collect();
+    s.put_batch(&refs, 1, T0).unwrap();
+    let ids: Vec<ChunkId> = frames.iter().map(|(id, _)| *id).collect();
+
+    // A crashed run staged junk; the new run resets and stages in parts,
+    // with repeats.
+    s.stage_manifest(AGENT, &sess.id, &ids[25..], false, T0)
+        .unwrap();
+    s.stage_manifest(AGENT, &sess.id, &ids[..10], true, T0)
+        .unwrap();
+    s.stage_manifest(AGENT, &sess.id, &ids[5..20], false, T0)
+        .unwrap();
+    let mut input = commit_input(&ids, sess.id, 3);
+    input.all_chunks = vec![ids[20]];
+    s.commit(AGENT, input, T0 + 1).unwrap();
+
+    let mut want = ids[..21].to_vec();
+    want.sort();
+    assert_eq!(s.manifest(&[3; 16]).unwrap().unwrap(), want);
+    assert_eq!(s.manifest(&[4; 16]).unwrap(), None);
+}
+
+#[test]
+fn a_failed_commit_keeps_the_staged_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let sess = s
+        .open_session(AGENT, SessionKind::Backup, 1, &[], None, T0)
+        .unwrap();
+    let (a, b, c) = (tiny(1), tiny(2), tiny(3));
+    s.put_batch(&[&a.1, &b.1], 1, T0).unwrap();
+    s.stage_manifest(AGENT, &sess.id, &[a.0, b.0, c.0], true, T0)
+        .unwrap();
+    let mut input = commit_input(&[a.0, b.0], sess.id, 9);
+    input.all_chunks = vec![];
+    assert!(matches!(
+        s.commit(AGENT, input.clone(), T0),
+        Err(Error::ChunksMissing(1))
+    ));
+    assert!(s.list_snapshots(None).unwrap().is_empty());
+
+    // Upload the missing chunk and commit again without re-staging.
+    s.put_batch(&[&c.1], 1, T0).unwrap();
+    s.commit(AGENT, input, T0).unwrap();
+    assert_eq!(s.manifest(&[9; 16]).unwrap().unwrap().len(), 3);
+
+    // The record and root must be in the manifest.
+    let sess = s
+        .open_session(AGENT, SessionKind::Backup, 1, &[], None, T0)
+        .unwrap();
+    s.stage_manifest(AGENT, &sess.id, &[a.0], true, T0).unwrap();
+    let mut input = commit_input(&[a.0, b.0], sess.id, 10);
+    input.all_chunks = vec![];
+    assert!(matches!(
+        s.commit(AGENT, input, T0),
+        Err(Error::InvalidCommit(_))
+    ));
+}
+
+#[test]
+fn staging_needs_the_owning_session_and_abort_clears_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let sess = s
+        .open_session(AGENT, SessionKind::Backup, 1, &[], None, T0)
+        .unwrap();
+    let a = tiny(1);
+    s.put_batch(&[&a.1], 1, T0).unwrap();
+    assert!(matches!(
+        s.stage_manifest(OTHER, &sess.id, &[a.0], false, T0),
+        Err(Error::SessionUnknown)
+    ));
+    s.stage_manifest(AGENT, &sess.id, &[a.0], false, T0)
+        .unwrap();
+    s.abort_session(AGENT, &sess.id).unwrap();
+    assert!(
+        s.stage_manifest(AGENT, &sess.id, &[a.0], false, T0)
+            .is_err()
+    );
+}
+
+#[test]
+fn large_manifests_commit() {
+    // More IDs than fit in one 8 MiB gRPC message (~240,000).
+    const N: u32 = 260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let sess = s
+        .open_session(AGENT, SessionKind::Backup, 1, &[], None, T0)
+        .unwrap();
+    let mut ids = Vec::with_capacity(N as usize);
+    for start in (0..N).step_by(10_000) {
+        let frames: Vec<_> = (start..(start + 10_000).min(N)).map(tiny).collect();
+        let refs: Vec<&[u8]> = frames.iter().map(|(_, f)| f.as_slice()).collect();
+        s.put_batch(&refs, 1, T0).unwrap();
+        let part: Vec<ChunkId> = frames.iter().map(|(id, _)| *id).collect();
+        s.stage_manifest(AGENT, &sess.id, &part, start == 0, T0)
+            .unwrap();
+        ids.extend(part);
+    }
+    let mut input = commit_input(&ids, sess.id, 5);
+    input.all_chunks = vec![];
+    s.commit(AGENT, input, T0).unwrap();
+    assert_eq!(s.manifest(&[5; 16]).unwrap().unwrap().len(), N as usize);
 }

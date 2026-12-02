@@ -27,3 +27,8 @@ todo = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Dependencies (crypto, hashing, the index) are optimized even in debug and
+# test builds; the workspace's own crates stay debuggable.
+[profile.dev.package."*"]
+opt-level = 2

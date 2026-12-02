@@ -30,7 +30,10 @@ const SEGMENTS: TableDefinition<[u8; 16], [u8; 10]> = TableDefinition::new("segm
 const SESSIONS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("sessions");
 const PINS: TableDefinition<[u8; 48], ()> = TableDefinition::new("pins");
 const SNAPSHOTS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("snapshots");
-const MANIFESTS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("manifests");
+/// (session, chunk): chunk IDs an agent staged for its next commit.
+const STAGED: TableDefinition<[u8; 48], ()> = TableDefinition::new("staged");
+/// (snapshot, chunk): every chunk a committed snapshot references.
+const MANIFESTS: TableDefinition<[u8; 48], ()> = TableDefinition::new("manifest_chunks");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const META_CLOCK: &str = "clock";
 
@@ -200,11 +203,28 @@ fn seg_record(state: u8, priority: u8, opened_ms: u64) -> [u8; 10] {
     b
 }
 
-fn pin_key(session: &[u8; 16], chunk: &ChunkId) -> [u8; 48] {
+/// `(16-byte prefix, chunk)` key used by the pins, staged and manifest
+/// tables.
+fn pin_key(prefix: &[u8; 16], chunk: &ChunkId) -> [u8; 48] {
     let mut k = [0u8; 48];
-    k[..16].copy_from_slice(session);
+    k[..16].copy_from_slice(prefix);
     k[16..].copy_from_slice(chunk.as_bytes());
     k
+}
+
+/// All keys starting with `prefix`.
+fn prefix_range(prefix: &[u8; 16]) -> std::ops::RangeInclusive<[u8; 48]> {
+    let mut lo = [0u8; 48];
+    lo[..16].copy_from_slice(prefix);
+    let mut hi = [0xffu8; 48];
+    hi[..16].copy_from_slice(prefix);
+    lo..=hi
+}
+
+fn chunk_of(key: &[u8; 48]) -> ChunkId {
+    let mut b = [0u8; 32];
+    b.copy_from_slice(key.get(16..).unwrap_or(&[0; 32]));
+    ChunkId::from_bytes(b)
 }
 
 fn random16() -> Result<[u8; 16], Error> {
@@ -269,12 +289,14 @@ impl Store {
         let db = Database::create(dir.join("index.redb"))?;
         let clock_state = {
             let tx = db.begin_write()?;
-            for t in [SESSIONS, SNAPSHOTS, MANIFESTS] {
+            for t in [SESSIONS, SNAPSHOTS] {
                 tx.open_table(t)?;
             }
             tx.open_table(CHUNKS)?;
             tx.open_table(SEGMENTS)?;
-            tx.open_table(PINS)?;
+            for t in [PINS, STAGED, MANIFESTS] {
+                tx.open_table(t)?;
+            }
             let state = {
                 let meta = tx.open_table(META)?;
                 meta.get(META_CLOCK)?
@@ -733,12 +755,36 @@ impl Store {
 
     fn drop_session(&self, tx: &redb::WriteTransaction, id: &[u8; 16]) -> Result<(), Error> {
         tx.open_table(SESSIONS)?.remove(id)?;
-        let mut pins = tx.open_table(PINS)?;
-        let mut lo = [0u8; 48];
-        lo[..16].copy_from_slice(id);
-        let mut hi = [0xffu8; 48];
-        hi[..16].copy_from_slice(id);
-        pins.retain_in(lo..=hi, |_, _| false)?;
+        tx.open_table(PINS)?
+            .retain_in(prefix_range(id), |_, _| false)?;
+        tx.open_table(STAGED)?
+            .retain_in(prefix_range(id), |_, _| false)?;
+        Ok(())
+    }
+
+    /// Adds chunk IDs to the manifest a session will commit; `reset` first
+    /// drops what was staged before (a run resumed after a crash starts its
+    /// manifest over). Large snapshots stage their IDs in many parts.
+    pub fn stage_manifest(
+        &mut self,
+        agent: [u8; 32],
+        session: &[u8; 16],
+        ids: &[ChunkId],
+        reset: bool,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        self.touch_session(agent, session, now_ms)?;
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(STAGED)?;
+            if reset {
+                t.retain_in(prefix_range(session), |_, _| false)?;
+            }
+            for c in ids {
+                t.insert(pin_key(session, c), ())?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -777,8 +823,10 @@ impl Store {
 
     // ---- commits ---------------------------------------------------------------
 
-    /// Commits a snapshot: every referenced chunk must be stored; the chunk
-    /// list becomes the snapshot's reference manifest and the session closes.
+    /// Commits a snapshot. Its manifest is every chunk ID staged in the
+    /// session plus `all_chunks`; each must be stored, and it must include
+    /// the snapshot record and root tree. The manifest becomes the
+    /// snapshot's reference list and the session closes.
     pub fn commit(
         &mut self,
         agent: [u8; 32],
@@ -789,25 +837,11 @@ impl Store {
         if session.kind == SessionKind::Stream {
             return Err(Error::Unsupported("committing database log segments"));
         }
-        if !input.all_chunks.contains(&input.snapshot_record) {
-            return Err(Error::InvalidCommit(
-                "all_chunks must include the snapshot record",
-            ));
-        }
-        if !input.all_chunks.contains(&input.root) {
-            return Err(Error::InvalidCommit(
-                "all_chunks must include the root tree",
-            ));
-        }
         {
             let tx = self.db.begin_read()?;
             if tx.open_table(SNAPSHOTS)?.get(&input.snapshot_id)?.is_some() {
                 return Err(Error::SnapshotExists);
             }
-        }
-        let missing = self.has(&input.all_chunks)?.iter().filter(|p| !**p).count();
-        if missing > 0 {
-            return Err(Error::ChunksMissing(missing));
         }
 
         let stamp = self.clock.tick(now_ms);
@@ -833,42 +867,61 @@ impl Store {
             logical_bytes: meta.logical_bytes,
             snapshot_record: Some(meta.snapshot_record.into()),
         };
-        let manifest: Vec<u8> = input
-            .all_chunks
-            .iter()
-            .flat_map(|c| c.as_bytes().iter().copied())
-            .collect();
-
+        // One transaction: anything wrong aborts it and leaves the staged
+        // manifest and the session as they were.
         let tx = self.db.begin_write()?;
+        {
+            let mut staged = tx.open_table(STAGED)?;
+            for c in &input.all_chunks {
+                staged.insert(pin_key(&input.session, c), ())?;
+            }
+            let chunks = tx.open_table(CHUNKS)?;
+            let mut manifest = tx.open_table(MANIFESTS)?;
+            let (mut missing, mut has_record, mut has_root) = (0usize, false, false);
+            for row in staged.range(prefix_range(&input.session))? {
+                let id = chunk_of(&row?.0.value());
+                if chunks.get(id.as_bytes())?.is_none() {
+                    missing += 1;
+                    continue;
+                }
+                has_record |= id == input.snapshot_record;
+                has_root |= id == input.root;
+                manifest.insert(pin_key(&meta.snapshot_id, &id), ())?;
+            }
+            if missing > 0 {
+                return Err(Error::ChunksMissing(missing));
+            }
+            if !has_record {
+                return Err(Error::InvalidCommit(
+                    "the manifest must include the snapshot record",
+                ));
+            }
+            if !has_root {
+                return Err(Error::InvalidCommit(
+                    "the manifest must include the root tree",
+                ));
+            }
+        }
         tx.open_table(SNAPSHOTS)?
             .insert(&meta.snapshot_id, pb.encode_to_vec().as_slice())?;
-        tx.open_table(MANIFESTS)?
-            .insert(&meta.snapshot_id, manifest.as_slice())?;
         self.drop_session(&tx, &input.session)?;
         self.save_clock(&tx)?;
         tx.commit()?;
         Ok(meta)
     }
 
-    /// The reference manifest (full chunk list) of a committed snapshot.
+    /// Every chunk a committed snapshot references, in ID order.
     pub fn manifest(&self, snapshot_id: &[u8; 16]) -> Result<Option<Vec<ChunkId>>, Error> {
         let tx = self.db.begin_read()?;
-        let t = tx.open_table(MANIFESTS)?;
-        let Some(v) = t.get(snapshot_id)? else {
+        if tx.open_table(SNAPSHOTS)?.get(snapshot_id)?.is_none() {
             return Ok(None);
-        };
-        let bytes = v.value();
-        if bytes.len() % 32 != 0 {
-            return Err(Error::Corrupt("malformed manifest"));
         }
-        Ok(Some(
-            bytes
-                .as_chunks::<32>()
-                .0
-                .iter()
-                .map(|c| ChunkId::from_bytes(*c))
-                .collect(),
-        ))
+        let t = tx.open_table(MANIFESTS)?;
+        let mut out = Vec::new();
+        for row in t.range(prefix_range(snapshot_id))? {
+            out.push(chunk_of(&row?.0.value()));
+        }
+        Ok(Some(out))
     }
 
     /// Committed snapshots, oldest first; all agents when `agent` is `None`.

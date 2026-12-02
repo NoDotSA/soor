@@ -18,8 +18,8 @@ use soor_proto::v1::backup_client::BackupClient;
 use soor_proto::v1::hello::Role;
 use soor_proto::v1::hello_reply::SkewVerdict;
 use soor_proto::v1::{
-    CommitReq, GetChunksReq, HaveChunksReq, Hello, ListSnapshotsReq, OpenSessionReq, PutChunk,
-    SessionRef,
+    CommitReq, GetChunksReq, HaveChunksReq, Hello, ListSnapshotsReq, ManifestPart, OpenSessionReq,
+    PutChunk, SessionRef,
 };
 use soor_proto::{MAX_GRPC_MESSAGE, errors};
 use soor_store::store::StoreConfig;
@@ -702,5 +702,87 @@ async fn one_stream_one_session_and_wire_size_limit() {
     let (accepted, rejected) = put(&mut c, &s1, vec![big, chunk(6).1]).await;
     assert_eq!(accepted, 1);
     assert_eq!(rejected, pb(&[big_id]));
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn manifests_are_staged_in_parts_before_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let clk = clock();
+    let srv = Server::start(dir.path(), &clk).await;
+    let mut c = client(srv.addr, Some(AGENT)).await;
+    let s = open(&mut c, 1).await;
+    let chunks: Vec<_> = (0..30).map(chunk).collect();
+    let ids: Vec<ChunkId> = chunks.iter().map(|c| c.0).collect();
+    put(&mut c, &s, chunks.iter().map(|c| c.1.clone()).collect()).await;
+
+    let part = |ids: &[ChunkId], reset: bool, session: &[u8]| ManifestPart {
+        session_id: session.to_vec(),
+        ids: pb(ids),
+        reset,
+    };
+    // Something staged by an earlier, crashed run is dropped by the reset.
+    c.stage_manifest(tokio_stream::iter(vec![part(&ids[25..], false, &s)]))
+        .await
+        .unwrap();
+    c.stage_manifest(tokio_stream::iter(vec![
+        part(&ids[..10], true, &s),
+        part(&ids[10..20], false, &[]),
+    ]))
+    .await
+    .unwrap();
+    let mut req = commit_req(&s, 4, &ids);
+    req.all_chunks = vec![];
+    c.commit_snapshot(req).await.unwrap();
+    let manifest = srv
+        .dr
+        .with_store(|st, _| Ok(st.manifest(&[4; 16]).unwrap().unwrap()))
+        .await
+        .unwrap();
+    let mut want = ids[..20].to_vec();
+    want.sort();
+    assert_eq!(manifest, want);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn staging_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let clk = clock();
+    let srv = Server::start(dir.path(), &clk).await;
+    let mut c = client(srv.addr, Some(AGENT)).await;
+    let s1 = open(&mut c, 0).await;
+    let s2 = open(&mut c, 1).await;
+    let part = |n: usize, session: &[u8]| ManifestPart {
+        session_id: session.to_vec(),
+        ids: pb(&vec![chunk(1).0; n]),
+        reset: false,
+    };
+
+    let e = c
+        .stage_manifest(tokio_stream::iter(vec![part(
+            soor_proto::MAX_HAVE_IDS + 1,
+            &s1,
+        )]))
+        .await
+        .unwrap_err();
+    assert_eq!(soor_error(&e), Some(errors::TOO_MANY_IDS));
+    let e = c
+        .stage_manifest(tokio_stream::iter(vec![part(1, &s1), part(1, &s2)]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+    let e = c
+        .stage_manifest(tokio_stream::iter(vec![part(1, &[])]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+
+    let mut o = client(srv.addr, Some(OTHER)).await;
+    let e = o
+        .stage_manifest(tokio_stream::iter(vec![part(1, &s1)]))
+        .await
+        .unwrap_err();
+    assert_eq!(soor_error(&e), Some(errors::SESSION_UNKNOWN));
     srv.stop().await;
 }
