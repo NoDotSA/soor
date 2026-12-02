@@ -37,6 +37,7 @@ fn chunk(n: u32) -> (ChunkPtr, Vec<u8>) {
 fn cfg() -> StoreConfig {
     StoreConfig {
         reserve: Some(0),
+        pause_at_percent: [u64::MAX; 3],
         ..StoreConfig::default()
     }
 }

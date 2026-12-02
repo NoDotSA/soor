@@ -152,6 +152,16 @@ async fn group_loop(
                     );
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                 }
+                Err(e) if e.is_dr_full() => {
+                    failures += 1;
+                    let wait = schedule::backoff_ms(sh.opts.retry_base_ms, failures);
+                    tracing::warn!(
+                        priority = priority.name(),
+                        retry_in_s = wait / 1000,
+                        "the DR is full; changes are picked up when it has room"
+                    );
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
                 Err(e) => {
                     tracing::error!(priority = priority.name(), error = %e, "backup failed");
                     break;

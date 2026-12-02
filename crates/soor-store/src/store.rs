@@ -85,6 +85,9 @@ pub struct StoreConfig {
     pub gc_grace_ms: u64,
     /// Most bytes per second compaction reads and writes.
     pub compaction_rate: u64,
+    /// Fill (percent of usable space) at which new uploads stop, by
+    /// priority: high, normal, low.
+    pub pause_at_percent: [u64; 3],
     /// The scrubber checks every sealed segment once per this period.
     pub scrub_interval_ms: u64,
     /// Most bytes per second the scrubber reads, per healthy disk.
@@ -102,6 +105,7 @@ impl Default for StoreConfig {
             cleanup: true,
             gc_grace_ms: 48 * 60 * 60 * 1000,
             compaction_rate: 100_000_000,
+            pause_at_percent: PAUSE_AT_PERCENT,
             scrub_interval_ms: 30 * 24 * 60 * 60 * 1000,
             scrub_rate_per_disk: 50_000_000,
         }
@@ -234,6 +238,7 @@ pub struct Store {
     scrub: scrub::Pacer,
     compaction: gc::Pacer,
     tz: jiff::tz::TimeZone,
+    probe: Option<space::SpaceProbe>,
 }
 
 // ---- encoding helpers --------------------------------------------------------
@@ -398,10 +403,12 @@ mod gc;
 mod rebuild;
 mod retention;
 mod scrub;
+mod space;
 pub use gc::{CompactReport, GcReport};
 pub use rebuild::{RebuildReport, SweepReport};
 pub use retention::{Candidate as RetentionCandidate, kept_snapshots};
 pub use scrub::ScrubReport;
+pub use space::{ALERT_AT_PERCENT, Fill, PAUSE_AT_PERCENT, SpaceProbe};
 
 // ---- the store ---------------------------------------------------------------
 
@@ -495,6 +502,7 @@ impl Store {
             scrub: scrub::Pacer::default(),
             compaction: gc::Pacer::default(),
             tz,
+            probe: None,
         };
         store.recover(now_ms)?;
         Ok(store)
@@ -557,7 +565,7 @@ impl Store {
         let mut failed = Vec::new();
         for d in self.disks.healthy() {
             let Some(id) = d.id else { continue };
-            match d.store.space() {
+            match self.space_of(d) {
                 Ok(s) => seen.push((id, d.config.enclosure.clone(), s)),
                 Err(_) => failed.push(id),
             }
@@ -913,6 +921,13 @@ impl Store {
             }
             s
         };
+        // Only new data needs room; duplicates are acknowledged when full.
+        if ptrs
+            .iter()
+            .any(|p| p.as_ref().is_ok_and(|p| !known.contains(p)))
+        {
+            self.check_room(priority)?;
+        }
         let mut seen = HashSet::new();
         let mut pending = Vec::new();
         let mut results = Vec::with_capacity(chunks.len());
@@ -1223,6 +1238,7 @@ impl Store {
         now_ms: u64,
     ) -> Result<SessionInfo, Error> {
         check_priority(priority)?;
+        self.check_room(priority)?;
         if kind == SessionKind::Stream && database_id.is_empty() {
             return Err(Error::InvalidSession("stream sessions need a database ID"));
         }

@@ -147,6 +147,7 @@ const SERIES: [u8; 16] = [0x5e; 16];
 fn open(dir: &std::path::Path, cleanup: bool) -> Store {
     let cfg = StoreConfig {
         reserve: Some(0),
+        pause_at_percent: [u64::MAX; 3],
         cleanup,
         ..StoreConfig::default()
     };

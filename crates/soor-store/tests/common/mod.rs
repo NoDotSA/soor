@@ -40,6 +40,7 @@ impl Rig {
         StoreConfig {
             segment_max_bytes,
             reserve: Some(0),
+            pause_at_percent: [u64::MAX; 3],
             disks: self
                 .disks
                 .iter()

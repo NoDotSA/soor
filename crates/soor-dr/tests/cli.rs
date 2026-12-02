@@ -134,6 +134,7 @@ fn disks_are_added_explicitly_and_used() {
     // The DR now writes buffer copies to both (mirror layout).
     let cfg = StoreConfig {
         reserve: Some(0),
+        pause_at_percent: [u64::MAX; 3],
         ..StoreConfig::default()
     };
     let (dr, _) = soor_dr::open(data.path(), cfg, soor_dr::system_now()).unwrap();

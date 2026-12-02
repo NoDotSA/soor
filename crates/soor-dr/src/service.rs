@@ -67,6 +67,8 @@ pub struct Dr {
     rebuild_at: Arc<AtomicU64>,
     /// When garbage is collected next (0: on the first tick).
     gc_at: Arc<AtomicU64>,
+    /// Last fill alert level logged (percent; 0 none).
+    fill_alert: Arc<AtomicU64>,
 }
 
 impl Dr {
@@ -77,6 +79,7 @@ impl Dr {
             skew: Arc::new(Mutex::new(HashMap::new())),
             rebuild_at: Arc::new(AtomicU64::new(0)),
             gc_at: Arc::new(AtomicU64::new(0)),
+            fill_alert: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -116,6 +119,7 @@ impl Dr {
     pub async fn maintain(&self, expire: bool) -> Result<(), Status> {
         let rebuild_at = Arc::clone(&self.rebuild_at);
         let gc_at = Arc::clone(&self.gc_at);
+        let fill_alert = Arc::clone(&self.fill_alert);
         self.with_store(move |s, now| {
             let changed = s.refresh_disks(now).map_err(store_status)?;
             for (i, state) in &changed {
@@ -166,6 +170,15 @@ impl Dr {
                     now + REBUILD_CHECK_MS
                 };
                 rebuild_at.store(next.max(1), Ordering::Relaxed);
+            }
+            if let Ok(fill) = s.fill() {
+                let level = fill.alert();
+                let before = fill_alert.swap(level, Ordering::Relaxed);
+                if level > before {
+                    tracing::warn!(percent = fill.percent, "alert: the DR is {level} % full");
+                } else if level < before {
+                    tracing::info!(percent = fill.percent, "DR fill back below {before} %");
+                }
             }
             if now >= gc_at.load(Ordering::Relaxed) {
                 gc_at.store(now + GC_INTERVAL_MS, Ordering::Relaxed);
@@ -249,6 +262,9 @@ fn store_status(e: soor_store::Error) -> Status {
             Status::invalid_argument(e.to_string())
         }
         E::SnapshotExists => Status::already_exists(e.to_string()),
+        E::Full | E::NoSpace(_) => {
+            coded(Code::ResourceExhausted, errors::QUOTA_FULL, e.to_string())
+        }
         E::Unsupported(_) => Status::unimplemented(e.to_string()),
         other => {
             tracing::error!(error = %other, "storage failure");

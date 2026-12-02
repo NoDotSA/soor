@@ -14,6 +14,8 @@ pub enum Error {
     Unrecoverable,
     #[error("out of space: {0}")]
     NoSpace(&'static str),
+    #[error("the DR is too full to accept new data of this priority")]
+    Full,
     #[error("disk refused: {0}")]
     DiskRefused(&'static str),
     #[error("index database error: {0}")]

@@ -44,3 +44,41 @@ pub enum Error {
     #[error("protocol error: {0}")]
     Protocol(&'static str),
 }
+
+impl Error {
+    /// The DR refused new data because it is full; retry later.
+    pub fn is_dr_full(&self) -> bool {
+        matches!(self, Self::Dr { status, .. }
+            if status.metadata().get(soor_proto::errors::METADATA_KEY)
+                .and_then(|v| v.to_str().ok()) == Some(soor_proto::errors::QUOTA_FULL))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_full_dr_is_recognised() {
+        let mut md = tonic::metadata::MetadataMap::new();
+        md.insert(
+            soor_proto::errors::METADATA_KEY,
+            "QUOTA_FULL".parse().unwrap(),
+        );
+        let full = Error::Dr {
+            addr: "a:1".into(),
+            status: Box::new(tonic::Status::with_metadata(
+                tonic::Code::ResourceExhausted,
+                "full",
+                md,
+            )),
+        };
+        assert!(full.is_dr_full());
+        let other = Error::Dr {
+            addr: "a:1".into(),
+            status: Box::new(tonic::Status::internal("x")),
+        };
+        assert!(!other.is_dr_full());
+    }
+}

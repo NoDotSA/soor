@@ -54,6 +54,7 @@ impl Server {
             dir,
             StoreConfig {
                 reserve: Some(0), // independent of the host disk's fill
+                pause_at_percent: [u64::MAX; 3],
                 ..StoreConfig::default()
             },
             now,

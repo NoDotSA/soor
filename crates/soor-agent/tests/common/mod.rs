@@ -59,6 +59,7 @@ impl TestDr {
             dir.path(),
             StoreConfig {
                 reserve: Some(0), // independent of the host disk's fill
+                pause_at_percent: [u64::MAX; 3],
                 cleanup,
                 ..StoreConfig::default()
             },
