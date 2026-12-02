@@ -218,9 +218,16 @@ pub fn parse_framed(framed: &[u8]) -> Result<Header, Error> {
         return Err(Error::LengthMismatch);
     }
     let body_len = cipher_len_us - TAG_LEN;
-    let consistent = match compression {
-        Compression::None => body_len == plain_len as usize,
-        Compression::Zstd => should_store_compressed(plain_len as usize, body_len),
+    let consistent = if key_id == crate::signed::SIGNED_KEY_ID {
+        // Signed DR chunk: payload, public key and signature, uncompressed.
+        matches!(kind, Kind::IndexSnapshot | Kind::Log)
+            && compression == Compression::None
+            && cipher_len_us == plain_len as usize + crate::signed::SIGNED_EXTRA
+    } else {
+        match compression {
+            Compression::None => body_len == plain_len as usize,
+            Compression::Zstd => should_store_compressed(plain_len as usize, body_len),
+        }
     };
     if !consistent {
         return Err(Error::LengthMismatch);

@@ -23,6 +23,10 @@ pub enum Error {
     InvalidKeyId(u32),
     #[error("chunk failed authentication")]
     Decrypt,
+    #[error("signed chunk has a bad signature")]
+    BadSignature,
+    #[error("chunk is not a signed DR chunk")]
+    NotSigned,
     #[error("chunk failed to decompress")]
     Decompress,
     #[error("decrypted plaintext does not match its chunk ID")]

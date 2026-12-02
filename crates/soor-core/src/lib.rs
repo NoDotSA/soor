@@ -14,6 +14,7 @@ pub mod node;
 pub mod retention;
 pub mod seal;
 pub mod secret_file;
+pub mod signed;
 
 pub use error::Error;
 pub use format::{ChunkId, ChunkPtr, Compression, Kind};

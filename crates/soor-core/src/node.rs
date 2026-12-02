@@ -42,6 +42,14 @@ impl NodeKey {
     pub fn node_id(&self) -> [u8; 32] {
         *blake3::hash(self.signing.verifying_key().as_bytes()).as_bytes()
     }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        self.signing.verifying_key().to_bytes()
+    }
+
+    pub(crate) fn signing_key(&self) -> &SigningKey {
+        &self.signing
+    }
 }
 
 impl std::fmt::Debug for NodeKey {
