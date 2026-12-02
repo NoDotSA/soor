@@ -1,12 +1,19 @@
 //! zstd compression applied before encryption.
 //!
-//! Level 3, one frame per chunk, no dictionary. A chunk is stored compressed
-//! only if that saves at least 3%. Different zstd versions may emit different
-//! bytes; that is harmless because chunk IDs are computed on the plaintext.
+//! Level 3, one frame per chunk, no dictionary, single-threaded (no worker
+//! threads). A chunk is stored compressed only if that saves at least 3%.
+//!
+//! Dedup matches exact stored bytes, so every agent must compress alike: the
+//! zstd library is pinned (1.6.0, checked at compile time below) and must be
+//! a standard build. Another version would still be correct, only dedup
+//! against other agents' copies would be lost.
 
 use crate::Error;
 
 pub const ZSTD_LEVEL: i32 = 3;
+
+/// The pinned zstd release; changing it changes stored bytes.
+const _: () = assert!(zstd_sys::ZSTD_VERSION_NUMBER == 10600);
 
 /// The storage decision, in integer arithmetic only:
 /// compress iff `p > 0 && c * 100 <= p * 97`.
@@ -15,7 +22,8 @@ pub fn should_store_compressed(plain_len: usize, compressed_len: usize) -> bool 
     p > 0 && c * 100 <= p * 97
 }
 
-pub(crate) fn compress(plain: &[u8]) -> Result<Vec<u8>, Error> {
+/// One zstd frame at [`ZSTD_LEVEL`], single-threaded.
+pub fn compress(plain: &[u8]) -> Result<Vec<u8>, Error> {
     zstd::bulk::compress(plain, ZSTD_LEVEL).map_err(|_| Error::Compress)
 }
 

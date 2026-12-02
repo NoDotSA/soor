@@ -23,8 +23,11 @@ subtle = "=2.6.1"
 thiserror = "=2.0.21"
 zeroize = { version = "=1.9.2", features = ["derive"] }
 zstd = "=0.14.5"
+# Pinned with zstd: the bundled C library (1.6.0) decides the stored bytes.
+zstd-sys = { version = "=2.2.0", default-features = false }
 
 [dev-dependencies]
+zstd-sys = { version = "=2.2.0", default-features = false, features = ["experimental"] }
 soor-core = { path = ".", features = ["vectors"] }
 blake3 = { version = "=1.8.9", features = ["zeroize"] }
 hex = "=0.4.3"
@@ -34,6 +37,9 @@ tempfile = "=3.27.0"
 [features]
 # Exposes secret key derivations so test-vector tooling can print them. Never enable in release builds.
 vectors = []
+
+[[example]]
+name = "zstd_fingerprint"
 
 [[example]]
 name = "gen_vectors"

@@ -1502,6 +1502,7 @@ dependencies = [
  "thiserror",
  "zeroize",
  "zstd",
+ "zstd-sys",
 ]
 
 [[package]]

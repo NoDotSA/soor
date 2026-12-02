@@ -251,3 +251,83 @@ jobs:
 
       - name: Build ARM64
         run: cargo zigbuild --workspace --release --locked --target aarch64-unknown-linux-gnu
+
+  zstd-arch:
+    name: zstd output identical on x86-64 and ARM64
+    runs-on: [self-hosted]
+    needs: checks
+    env:
+      X86: x86_64-unknown-linux-musl
+      ARM: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Ensure rustup and pinned toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
+          # Static musl binaries run under qemu without an ARM64 sysroot.
+          rustup target add "$X86" "$ARM"
+
+      - name: Ensure qemu user-mode emulation for ARM64
+        run: |
+          find_qemu() { command -v qemu-aarch64-static || command -v qemu-aarch64 || true; }
+          if [ -z "$(find_qemu)" ]; then
+            if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif sudo -n true 2>/dev/null; then SUDO="sudo -n"; else
+              echo "::error::qemu-aarch64 is missing and the runner user has no passwordless sudo. Install once on the runner host: Debian/Ubuntu: sudo apt-get install -y qemu-user-static | RHEL: sudo dnf install -y qemu-user-static-aarch64"
+              exit 1
+            fi
+            if command -v apt-get >/dev/null 2>&1; then
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -q
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q qemu-user-static
+            elif command -v dnf >/dev/null 2>&1; then
+              $SUDO dnf install -y -q qemu-user-static-aarch64 || $SUDO dnf install -y -q qemu-user-static
+            fi
+          fi
+          q=$(find_qemu)
+          [ -n "$q" ] || { echo "::error::qemu-aarch64 not found after install"; exit 1; }
+          echo "QEMU=$q" >> "$GITHUB_ENV"
+          "$q" --version | head -1
+
+      - name: Install zig
+        env:
+          ZIG_VERSION: 0.17.1
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        run: |
+          dir="$HOME/.cache/soor-ci/zig-$ZIG_VERSION"
+          if [ ! -x "$dir/zig" ]; then
+            tmp=$(mktemp -d)
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+            echo "$ZIG_SHA256  $tmp/zig.tar.xz" | sha256sum -c -
+            mkdir -p "$dir"
+            tar -xJf "$tmp/zig.tar.xz" -C "$dir" --strip-components=1
+            rm -rf "$tmp"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Build the fingerprint tool for both architectures
+        run: |
+          for t in "$X86" "$ARM"; do
+            cargo zigbuild --locked --release -p soor-core --example zstd_fingerprint --target "$t"
+          done
+
+      - name: Run on both and compare
+        run: |
+          target/$X86/release/examples/zstd_fingerprint > zstd-x86_64.txt
+          "$QEMU" target/$ARM/release/examples/zstd_fingerprint > zstd-aarch64.txt
+          cat zstd-x86_64.txt
+          grep -q "deterministic_build=1" zstd-x86_64.txt || { echo "::error::zstd is not a deterministic build on x86-64"; exit 1; }
+          if ! diff -u zstd-x86_64.txt zstd-aarch64.txt; then
+            echo "::error::zstd output differs between x86-64 and ARM64: agents on different architectures will not dedup against each other"
+            exit 1
+          fi
+          echo "zstd output identical on x86-64 and ARM64"
