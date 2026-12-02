@@ -16,6 +16,7 @@ blake3 = "=1.8.9"
 data-encoding = "=2.11.1"
 clap = { version = "=4.6.10", features = ["derive"] }
 getrandom = "=0.4.3"
+jiff = "=1.1.0"
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 hex = "=0.4.3"
 prost = "=0.14.6"

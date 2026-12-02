@@ -1775,6 +1775,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "hyper-util",
+ "jiff",
  "prost",
  "rcgen",
  "rustls",

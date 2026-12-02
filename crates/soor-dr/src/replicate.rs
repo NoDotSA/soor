@@ -216,6 +216,7 @@ impl Dr {
     pub async fn replicate_snapshots(
         &self,
         client: &mut ClusterClient<Channel>,
+        peer: [u8; 32],
     ) -> Result<SnapshotSync, Error> {
         let me = self.key.node_id();
         let cluster = self
@@ -260,11 +261,31 @@ impl Dr {
             });
         }
         todo.sort_by_key(|(_, a)| (a.meta.priority, a.meta.committed_at));
+        // Priorities take turns by weight (high 6, normal 3, low 1),
+        // oldest first within each.
+        let mut queues: [std::collections::VecDeque<([u8; 32], soor_store::store::Announced)>; 3] =
+            Default::default();
+        for (owner, a) in todo {
+            let q = usize::from(a.meta.priority).min(2);
+            if let Some(q) = queues.get_mut(q) {
+                q.push_back((owner, a));
+            }
+        }
+        let mut order = Vec::new();
+        while queues.iter().any(|q| !q.is_empty()) {
+            for (q, w) in queues.iter_mut().zip(crate::links::WEIGHTS) {
+                for _ in 0..w {
+                    if let Some(x) = q.pop_front() {
+                        order.push(x);
+                    }
+                }
+            }
+        }
         // Entries whose snapshot could not be pulled yet, per log.
         let mut blocked: std::collections::HashMap<[u8; 32], u64> =
             std::collections::HashMap::new();
-        for (owner, a) in &todo {
-            match self.pull_snapshot(client, a, &mut sync).await? {
+        for (owner, a) in &order {
+            match self.pull_snapshot(client, peer, a, &mut sync).await? {
                 Pulled::Done => sync.snapshots += 1,
                 Pulled::NotThere => {
                     sync.waiting += 1;
@@ -300,6 +321,7 @@ impl Dr {
     async fn pull_snapshot(
         &self,
         client: &mut ClusterClient<Channel>,
+        peer: [u8; 32],
         a: &soor_store::store::Announced,
         sync: &mut SnapshotSync,
     ) -> Result<Pulled, Error> {
@@ -357,6 +379,18 @@ impl Dr {
         let first = [a.meta.snapshot_record, a.meta.root];
         missing.sort_by_key(|c| !first.contains(c));
         let priority = a.meta.priority;
+        let rate = {
+            let tz = self
+                .with_store(|s, _| Ok(s.time_zone().clone()))
+                .await
+                .map_err(peer_err)?;
+            let now =
+                jiff::Timestamp::from_millisecond(i64::try_from(self.now_ms()).unwrap_or(i64::MAX))
+                    .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+                    .to_zoned_datetime(tz);
+            self.links.lock().ok().and_then(|l| l.rate(&peer, &now))
+        };
+        let mut pace = crate::links::Pace::new(rate);
         for batch in missing.chunks(PULL_BATCH) {
             let mut stream = client
                 .get_chunks(soor_proto::v1::GetChunksReq {
@@ -379,6 +413,7 @@ impl Dr {
                     sync.rejected += 1;
                     return Ok(Pulled::NotThere);
                 }
+                pace.took(got.framed.len() as u64).await;
                 frames.push(got.framed);
             }
             sync.chunks += frames.len() as u64;
@@ -479,7 +514,7 @@ impl Dr {
         if logs.removed {
             return Ok((logs, SnapshotSync::default()));
         }
-        let snaps = self.replicate_snapshots(&mut client).await?;
+        let snaps = self.replicate_snapshots(&mut client, node).await?;
         self.repair_from(&mut client).await?;
         Ok((logs, snaps))
     }

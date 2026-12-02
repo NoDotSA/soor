@@ -103,6 +103,11 @@ fn series_key(agent: &[u8; 32], series: &[u8; 16]) -> [u8; 48] {
 }
 
 impl Store {
+    /// The DR's time zone (retention buckets, bandwidth windows).
+    pub fn time_zone(&self) -> &TimeZone {
+        &self.tz
+    }
+
     /// The policy to apply to a series whose newest snapshot asks for
     /// `newest`; records it. A shrink is refused (logged) and both kept.
     fn series_policy(

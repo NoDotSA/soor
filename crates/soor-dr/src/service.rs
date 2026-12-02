@@ -80,6 +80,8 @@ pub struct Dr {
     /// Segments the scrubber found unreadable: repaired from peers.
     /// Entries peers hold that this DR lacks, as of the last log sync.
     pub(crate) lag: Arc<AtomicU64>,
+    /// Pull rates by peer and time of day.
+    pub(crate) links: Arc<Mutex<crate::links::Links>>,
     /// When catching up after reconnecting began (0: caught up).
     pub(crate) unsynced_since: Arc<AtomicU64>,
     pub(crate) needs_repair: Arc<Mutex<std::collections::HashSet<soor_store::segment::SegmentId>>>,
@@ -93,6 +95,13 @@ pub const MAX_LAG: u64 = 1_000;
 pub const MAX_UNSYNCED_MS: u64 = 15 * 60 * 1000;
 
 impl Dr {
+    /// Sets the pull rates.
+    pub fn set_links(&self, links: crate::links::Links) {
+        if let Ok(mut l) = self.links.lock() {
+            *l = links;
+        }
+    }
+
     /// Whether agent sessions are refused because this DR is behind.
     pub fn refusing_agents(&self) -> bool {
         let since = self.unsynced_since.load(Ordering::Relaxed);
@@ -114,6 +123,7 @@ impl Dr {
             pull_now: Arc::new(tokio::sync::Notify::new()),
             needs_repair: Arc::new(Mutex::new(std::collections::HashSet::new())),
             lag: Arc::new(AtomicU64::new(0)),
+            links: Arc::new(Mutex::new(crate::links::Links::default())),
             unsynced_since: Arc::new(AtomicU64::new(0)),
             snapshot_at: Arc::new(AtomicU64::new(first_snapshot)),
         }

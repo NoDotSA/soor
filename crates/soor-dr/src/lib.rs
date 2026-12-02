@@ -9,6 +9,7 @@ pub mod disks;
 mod error;
 pub mod identity;
 pub mod join;
+pub mod links;
 pub mod peer;
 pub mod replicate;
 pub mod service;
@@ -68,7 +69,10 @@ pub fn open(data: &Path, mut cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]
     let mut store = Store::open(data, id, cfg, now())?;
     store.set_signer(std::sync::Arc::clone(&key));
     store.own_version(SOFTWARE, now())?;
-    Ok((Dr::new(store, key, now), id))
+    let links = links::Links::load(data)?;
+    let dr = Dr::new(store, key, now);
+    dr.set_links(links);
+    Ok((dr, id))
 }
 
 /// Refuses non-loopback addresses unless `insecure_dev` is set.
