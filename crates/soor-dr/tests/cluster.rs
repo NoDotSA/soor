@@ -497,3 +497,222 @@ async fn versions_are_reported_and_a_lagging_dr_refuses_agents() {
     dr2.stop().await;
     dr1.stop().await;
 }
+
+// ---- admins ------------------------------------------------------------------
+
+fn admin_key(n: u8) -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[n; 32])
+}
+
+async fn control(n: &Node) -> soor_dr::admin_cli::Conn {
+    soor_dr::admin_cli::Conn::connect(n.peer_addr, node_id(n.data.path()))
+        .await
+        .unwrap()
+}
+
+/// DR1 founded, DR2 joined (before admins), then admin 1 set up on DR1.
+async fn with_admin() -> (Node, Node) {
+    use soor_dr::admin_cli as cli;
+    let dr1 = founder().await;
+    let (r, data2, peers2) = join(&dr1, &[None]).await;
+    r.unwrap();
+    let dr2 = Node::start(data2, peers2).await;
+    let setup = dr1.admin().await.setup_code().await.unwrap().code;
+    let k = admin_key(1);
+    let payload = cli::admins_initialized(&k, "first", &admin_key(99));
+    let sig = cli::sign(
+        &k,
+        soor_log::entry::types::ADMINS_INITIALIZED,
+        vec![],
+        &payload,
+    )
+    .unwrap();
+    control(&dr1)
+        .await
+        .submit(
+            soor_log::entry::types::ADMINS_INITIALIZED,
+            payload.clone(),
+            vec![sig.clone()],
+            &setup,
+            "",
+        )
+        .await
+        .unwrap();
+    // The setup code works once, and the signed action is used up.
+    assert!(
+        control(&dr1)
+            .await
+            .submit(
+                soor_log::entry::types::ADMINS_INITIALIZED,
+                payload,
+                vec![sig],
+                &setup,
+                ""
+            )
+            .await
+            .is_err()
+    );
+    (dr1, dr2)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admins_take_over_membership() {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (dr1, dr2) = with_admin().await;
+    let s1 = dr1.admin().await.status().await.unwrap();
+    assert_eq!(s1.admins.len(), 1);
+    assert_eq!(s1.admins[0].name, "first");
+
+    // DR-only membership changes are over.
+    let dr2_id = node_id(dr2.data.path());
+    assert!(dr1.admin().await.remove(dr2_id, "x").await.is_err());
+
+    let k = admin_key(1);
+    // A signature for another payload, or an expired one, is refused.
+    let payload = cli::dr_removed(&dr2_id, "decommissioned");
+    let other = cli::sign(
+        &k,
+        types::DR_REMOVED,
+        vec![],
+        &cli::dr_removed(&dr2_id, "other"),
+    )
+    .unwrap();
+    assert!(
+        control(&dr1)
+            .await
+            .submit(types::DR_REMOVED, payload.clone(), vec![other], "", "")
+            .await
+            .is_err()
+    );
+    let expired = {
+        let id = soor_auth::action::admin_id(&k.verifying_key().to_bytes());
+        let mut a =
+            soor_auth::action::Action::new(types::DR_REMOVED, vec![], &payload, id, 0, 1).unwrap();
+        a.not_after_ms = soor_dr::system_now()() - 1;
+        prost::Message::encode_to_vec(&soor_auth::action::sign(&k, &a))
+    };
+    assert!(
+        control(&dr1)
+            .await
+            .submit(types::DR_REMOVED, payload.clone(), vec![expired], "", "")
+            .await
+            .is_err()
+    );
+
+    // A second admin, added through DR1; the same signed action submitted
+    // to DR2 once it has DR1's log is refused there.
+    let k2 = admin_key(2);
+    let add = cli::admin_added(&k2.verifying_key().to_bytes(), "second");
+    let sig = cli::sign(&k, types::ADMIN_ADDED, vec![], &add).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::ADMIN_ADDED, add.clone(), vec![sig.clone()], "", "")
+        .await
+        .unwrap();
+    let mut seen = false;
+    for _ in 0..100 {
+        let s = dr2.admin().await.status().await.unwrap();
+        if s.admins.len() == 2 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(seen, "DR2 learned of both admins");
+    assert!(
+        control(&dr2)
+            .await
+            .submit(types::ADMIN_ADDED, add, vec![sig], "", "")
+            .await
+            .is_err()
+    );
+
+    // The second admin removes DR2.
+    let sig = cli::sign(&k2, types::DR_REMOVED, vec![], &payload).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::DR_REMOVED, payload, vec![sig], "", "")
+        .await
+        .unwrap();
+    let s1 = dr1.admin().await.status().await.unwrap();
+    assert!(
+        s1.members
+            .iter()
+            .any(|m| m.node.as_ref().unwrap().id == dr2_id.to_vec() && m.removed)
+    );
+    dr2.stop().await;
+    dr1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_admits_a_dr_by_its_code_and_the_recovery_key_adds_an_admin() {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (dr1, dr2) = with_admin().await;
+    let k = admin_key(1);
+
+    // DR3 asks to join; the admin signs the request matching its code.
+    let (data3, peers3) = Node::prepare().await;
+    let addr3 = peers3.local_addr().unwrap().to_string();
+    let token = dr1.admin().await.create_token().await.unwrap().token;
+    let (tx, rx) = oneshot::channel::<String>();
+    let path = data3.path().to_path_buf();
+    let joining = tokio::spawn(async move {
+        cluster::join(&path, &token, &addr3, soor_dr::system_now(), move |c| {
+            let _ = tx.send(c.to_owned());
+        })
+        .await
+    });
+    let code = rx.await.unwrap();
+    // The old DR-only approval no longer works.
+    assert!(dr1.admin().await.approve(&code, false).await.is_err());
+    let mut c = control(&dr1).await;
+    let mut j = c.pending_join(&code).await.unwrap();
+    j.immutable = true;
+    let payload = prost::Message::encode_to_vec(&j);
+    let sig = cli::sign(&k, types::DR_JOINED, vec![], &payload).unwrap();
+    // Wrong code: refused.
+    assert!(
+        c.submit(
+            types::DR_JOINED,
+            payload.clone(),
+            vec![sig.clone()],
+            "",
+            "00000000"
+        )
+        .await
+        .is_err()
+    );
+    c.submit(types::DR_JOINED, payload, vec![sig], "", &code)
+        .await
+        .unwrap();
+    joining.await.unwrap().unwrap();
+    let c3 = cluster::status(data3.path(), 0).unwrap();
+    let id3 = node_id(data3.path());
+    assert!(c3.is_member(&id3) && c3.members[&id3].immutable);
+
+    // The recovery key adds an admin, and only that.
+    let rk = admin_key(99);
+    let k5 = admin_key(5);
+    let add = cli::admin_added(&k5.verifying_key().to_bytes(), "recovered");
+    let sig = cli::sign(&rk, types::RECOVERY_KEY_USED, vec![], &add).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::RECOVERY_KEY_USED, add, vec![sig], "", "")
+        .await
+        .unwrap();
+    let rm = cli::dr_removed(&node_id(dr2.data.path()), "x");
+    let sig = cli::sign(&rk, types::DR_REMOVED, vec![], &rm).unwrap();
+    assert!(
+        control(&dr1)
+            .await
+            .submit(types::DR_REMOVED, rm, vec![sig], "", "")
+            .await
+            .is_err()
+    );
+    let s1 = dr1.admin().await.status().await.unwrap();
+    assert_eq!(s1.admins.len(), 2);
+    dr2.stop().await;
+    dr1.stop().await;
+}

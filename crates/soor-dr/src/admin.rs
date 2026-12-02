@@ -15,7 +15,7 @@ use soor_proto::v1::admin_client::AdminClient;
 use soor_proto::v1::admin_server::{Admin, AdminServer};
 use soor_proto::v1::{
     Ack, ApproveJoinReq, ApproveJoinResp, ClusterMember, ClusterStatusReq, ClusterStatusResp,
-    CreateJoinTokenReq, CreateJoinTokenResp, RemoveDrReq,
+    CreateJoinTokenReq, CreateJoinTokenResp, CreateSetupCodeReq, CreateSetupCodeResp, RemoveDrReq,
 };
 use tokio::net::TcpListener;
 use tonic::metadata::MetadataValue;
@@ -130,6 +130,16 @@ impl Admin for AdminService {
         self.check(&req)?;
         let r = req.into_inner();
         let now = self.dr.now_ms();
+        if self
+            .dr
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?
+            .has_admins()
+        {
+            return Err(Status::failed_precondition(
+                "the cluster has admins: approve with `soor-dr admin approve-dr`",
+            ));
+        }
         let p = self
             .dr
             .joins
@@ -177,7 +187,13 @@ impl Admin for AdminService {
         };
         self.dr
             .with_store(move |s, now| {
-                if !s.cluster().map_err(store_status)?.is_member(&who) {
+                let c = s.cluster().map_err(store_status)?;
+                if c.has_admins() {
+                    return Err(Status::failed_precondition(
+                        "the cluster has admins: remove with `soor-dr admin remove-dr`",
+                    ));
+                }
+                if !c.is_member(&who) {
                     return Err(Status::not_found("not a current member"));
                 }
                 s.append_log(types::DR_REMOVED, entry.encode_to_vec(), now)
@@ -189,12 +205,39 @@ impl Admin for AdminService {
         Ok(Response::new(Ack {}))
     }
 
+    async fn create_setup_code(
+        &self,
+        req: Request<CreateSetupCodeReq>,
+    ) -> Result<Response<CreateSetupCodeResp>, Status> {
+        self.check(&req)?;
+        if self
+            .dr
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?
+            .has_admins()
+        {
+            return Err(Status::failed_precondition(
+                "the cluster already has admins",
+            ));
+        }
+        let mut b = [0u8; 10];
+        getrandom::fill(&mut b).map_err(|_| Status::internal("random source failed"))?;
+        let code = data_encoding::BASE32_NOPAD.encode(&b);
+        let expires_ms = self.dr.now_ms() + crate::join::TOKEN_LIFETIME_MS;
+        self.dr
+            .joins
+            .lock()
+            .map_err(|_| Status::internal("lock poisoned"))?
+            .issue_setup(&code, expires_ms);
+        Ok(Response::new(CreateSetupCodeResp { code, expires_ms }))
+    }
+
     async fn cluster_status(
         &self,
         req: Request<ClusterStatusReq>,
     ) -> Result<Response<ClusterStatusResp>, Status> {
         self.check(&req)?;
-        let (cluster_id, members, versions, own) = self
+        let (cluster_id, members, versions, own, admins) = self
             .dr
             .with_store(|s, now| {
                 let c = s.cluster().map_err(store_status)?;
@@ -221,11 +264,21 @@ impl Admin for AdminService {
                     })
                     .collect();
                 let own = s.own_version(crate::SOFTWARE, now).map_err(store_status)?;
+                let admins = c
+                    .admins
+                    .values()
+                    .map(|a| soor_proto::v1::AdminInfo {
+                        admin_id: a.id.to_vec(),
+                        name: a.name.clone(),
+                        removed: a.removed.is_some(),
+                    })
+                    .collect();
                 Ok((
                     c.cluster_id.map(|i| i.to_vec()).unwrap_or_default(),
                     members,
                     versions,
                     own,
+                    admins,
                 ))
             })
             .await?;
@@ -243,6 +296,7 @@ impl Admin for AdminService {
             versions,
             log_lag: self.dr.lag.load(std::sync::atomic::Ordering::Relaxed),
             refusing_agents: self.dr.refusing_agents(),
+            admins,
         }))
     }
 }
@@ -335,6 +389,16 @@ impl AdminConn {
         })?;
         self.client.remove_dr(r).await.map_err(status)?;
         Ok(())
+    }
+
+    pub async fn setup_code(&mut self) -> Result<CreateSetupCodeResp, Error> {
+        let r = self.req(CreateSetupCodeReq {})?;
+        Ok(self
+            .client
+            .create_setup_code(r)
+            .await
+            .map_err(status)?
+            .into_inner())
     }
 
     pub async fn status(&mut self) -> Result<ClusterStatusResp, Error> {

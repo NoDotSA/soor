@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 blake3 = "=1.8.9"
+ed25519-dalek = "=3.0.0"
 data-encoding = "=2.11.1"
 clap = { version = "=4.6.10", features = ["derive"] }
 getrandom = "=0.4.3"
@@ -23,6 +24,7 @@ prost = "=0.14.6"
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "=1.0.229", features = ["derive"] }
+soor-auth = { version = "0.1.0", path = "../soor-auth" }
 soor-core = { version = "0.1.0", path = "../soor-core" }
 soor-log = { version = "0.1.0", path = "../soor-log" }
 soor-proto = { version = "0.1.0", path = "../soor-proto" }

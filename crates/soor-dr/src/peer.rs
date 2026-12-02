@@ -370,10 +370,11 @@ pub async fn serve_peers(
     });
     let r = tonic::transport::Server::builder()
         .add_service(
-            ClusterServer::new(dr)
+            ClusterServer::new(dr.clone())
                 .max_decoding_message_size(soor_proto::MAX_GRPC_MESSAGE)
                 .max_encoding_message_size(soor_proto::MAX_GRPC_MESSAGE),
         )
+        .add_service(soor_proto::v1::control_server::ControlServer::new(dr))
         .serve_with_incoming_shutdown(ReceiverStream::new(rx), shutdown)
         .await;
     accept.abort();
@@ -386,6 +387,18 @@ pub async fn connect(
     addr: SocketAddr,
     expected: [u8; 32],
 ) -> Result<ClusterClient<Channel>, crate::Error> {
+    Ok(ClusterClient::new(channel(key, addr, expected).await?)
+        .max_decoding_message_size(soor_proto::MAX_GRPC_MESSAGE)
+        .max_encoding_message_size(soor_proto::MAX_GRPC_MESSAGE))
+}
+
+/// A channel to the DR `expected` at `addr` (its peer port), over TLS
+/// pinned to it, presenting `key`.
+pub async fn channel(
+    key: &soor_core::NodeKey,
+    addr: SocketAddr,
+    expected: [u8; 32],
+) -> Result<Channel, crate::Error> {
     let cfg =
         Arc::new(tls::client_config(key, expected).map_err(|e| crate::Error::Tls(e.to_string()))?);
     let connector = tower::service_fn(move |_uri: tonic::codegen::http::Uri| {
@@ -400,11 +413,8 @@ pub async fn connect(
             Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
         }
     });
-    let channel = Endpoint::from_static("http://soor-dr")
+    Ok(Endpoint::from_static("http://soor-dr")
         .connect_timeout(std::time::Duration::from_secs(10))
         .connect_with_connector(connector)
-        .await?;
-    Ok(ClusterClient::new(channel)
-        .max_decoding_message_size(soor_proto::MAX_GRPC_MESSAGE)
-        .max_encoding_message_size(soor_proto::MAX_GRPC_MESSAGE))
+        .await?)
 }

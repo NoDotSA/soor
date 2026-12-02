@@ -141,6 +141,17 @@ impl Store {
         payload: Vec<u8>,
         now_ms: u64,
     ) -> Result<Option<u64>, Error> {
+        self.append_log_signed(kind, payload, Vec::new(), now_ms)
+    }
+
+    /// Appends an entry carrying admin signatures (checked by the caller).
+    pub fn append_log_signed(
+        &mut self,
+        kind: &str,
+        payload: Vec<u8>,
+        admin_sigs: Vec<Vec<u8>>,
+        now_ms: u64,
+    ) -> Result<Option<u64>, Error> {
         let Some(key) = self.signer.clone() else {
             return Ok(None);
         };
@@ -152,7 +163,7 @@ impl Store {
             hlc,
             kind: kind.to_owned(),
             payload,
-            admin_sigs: Vec::new(),
+            admin_sigs,
         };
         let sealed = e
             .seal(&key)

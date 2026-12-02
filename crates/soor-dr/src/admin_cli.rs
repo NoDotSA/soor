@@ -1,0 +1,217 @@
+//! Admin actions from the command line: build the entry, show what is
+//! being signed, sign it with the admin key, submit it to a DR.
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+use ed25519_dalek::SigningKey;
+use prost::Message;
+use soor_auth::action::{self, Action, admin_id};
+use soor_auth::keyfile;
+use soor_core::catalogue::pb::NodeId;
+use soor_log::entry::types;
+use soor_log::pb;
+use soor_proto::v1::control_client::ControlClient;
+use soor_proto::v1::{PendingJoinReq, SubmitReq};
+use tonic::transport::Channel;
+
+use crate::Error;
+
+/// How long a signature made here stays valid.
+const LIFETIME_MS: u64 = 5 * 60 * 1000;
+
+fn now_ms() -> u64 {
+    (crate::system_now())()
+}
+
+/// A connection to a DR's `Control` service.
+pub struct Conn {
+    client: ControlClient<Channel>,
+}
+
+impl Conn {
+    /// Dials the DR `dr_id` at `addr` (its peer port) over pinned TLS. The
+    /// connection itself proves nothing; the signatures do.
+    pub async fn connect(addr: SocketAddr, dr_id: [u8; 32]) -> Result<Self, Error> {
+        let throwaway =
+            soor_core::NodeKey::generate().map_err(|_| Error::Cluster("random source failed"))?;
+        let ch = crate::peer::channel(&throwaway, addr, dr_id).await?;
+        Ok(Self {
+            client: ControlClient::new(ch),
+        })
+    }
+
+    pub async fn submit(
+        &mut self,
+        kind: &str,
+        payload: Vec<u8>,
+        admin_sigs: Vec<Vec<u8>>,
+        setup_code: &str,
+        join_code: &str,
+    ) -> Result<u64, Error> {
+        let r = self
+            .client
+            .submit(SubmitReq {
+                entry_type: kind.to_owned(),
+                payload,
+                admin_sigs,
+                setup_code: setup_code.to_owned(),
+                join_code: join_code.to_owned(),
+            })
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?;
+        Ok(r.into_inner().seq)
+    }
+
+    /// The join request waiting for `code`, as a DrJoined payload.
+    pub async fn pending_join(&mut self, code: &str) -> Result<pb::DrJoined, Error> {
+        let r = self
+            .client
+            .pending_join(PendingJoinReq {
+                code: code.to_owned(),
+            })
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?;
+        pb::DrJoined::decode(r.into_inner().payload.as_slice())
+            .map_err(|_| Error::Cluster("malformed join request"))
+    }
+}
+
+/// Signs `payload` as an entry of `kind` with `key`.
+pub fn sign(
+    key: &SigningKey,
+    kind: &str,
+    target: Vec<u8>,
+    payload: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let requester = admin_id(&key.verifying_key().to_bytes());
+    let a = Action::new(kind, target, payload, requester, now_ms(), LIFETIME_MS)
+        .map_err(|e| Error::Admin(e.to_string()))?;
+    Ok(action::sign(key, &a).encode_to_vec())
+}
+
+fn node(id: &[u8; 32]) -> NodeId {
+    NodeId { id: id.to_vec() }
+}
+
+/// The first admin and the recovery admin key.
+pub fn admins_initialized(first: &SigningKey, name: &str, recovery: &SigningKey) -> Vec<u8> {
+    pb::AdminsInitialized {
+        first_admin_public_key: first.verifying_key().to_bytes().to_vec(),
+        first_admin_name: name.to_owned(),
+        recovery_public_key: recovery.verifying_key().to_bytes().to_vec(),
+        root_ca_certificate: Vec::new(),
+    }
+    .encode_to_vec()
+}
+
+/// Adds an admin by its public key.
+pub fn admin_added(public_key: &[u8; 32], name: &str) -> Vec<u8> {
+    pb::AdminAdded {
+        admin_id: admin_id(public_key).to_vec(),
+        public_key: public_key.to_vec(),
+        passkeys: Vec::new(),
+        name: name.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub fn admin_removed(id: &[u8; 32], reason: &str) -> Vec<u8> {
+    pb::AdminRemoved {
+        admin_id: id.to_vec(),
+        reason: reason.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub fn dr_removed(id: &[u8; 32], reason: &str) -> Vec<u8> {
+    pb::DrRemoved {
+        node: Some(node(id)),
+        reason: reason.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub fn recovery_rotated(public_key: &[u8; 32]) -> Vec<u8> {
+    pb::RecoveryKeyRotated {
+        public_key: public_key.to_vec(),
+    }
+    .encode_to_vec()
+}
+
+/// What an entry does, in words, shown before signing it.
+pub fn describe(kind: &str, payload: &[u8]) -> String {
+    let short = |b: &[u8]| hex::encode(b.get(..8).unwrap_or(b));
+    match kind {
+        types::ADMINS_INITIALIZED => pb::AdminsInitialized::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |p| {
+                format!(
+                    "set up the first admin \"{}\" ({}) and the recovery key",
+                    p.first_admin_name,
+                    short(&admin_id(
+                        &p.first_admin_public_key
+                            .as_slice()
+                            .try_into()
+                            .unwrap_or([0; 32])
+                    ))
+                )
+            },
+        ),
+        types::ADMIN_ADDED | types::RECOVERY_KEY_USED => pb::AdminAdded::decode(payload)
+            .map_or_else(
+                |_| "malformed".into(),
+                |p| format!("add admin \"{}\" ({})", p.name, short(&p.admin_id)),
+            ),
+        types::ADMIN_REMOVED => pb::AdminRemoved::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |p| format!("remove admin {} ({})", short(&p.admin_id), p.reason),
+        ),
+        types::DR_JOINED => pb::DrJoined::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |p| {
+                format!(
+                    "admit DR {} at {}{}",
+                    short(&p.node.map(|n| n.id).unwrap_or_default()),
+                    p.address,
+                    if p.immutable { " (immutable)" } else { "" }
+                )
+            },
+        ),
+        types::DR_REMOVED => pb::DrRemoved::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |p| {
+                format!(
+                    "remove DR {} ({})",
+                    short(&p.node.map(|n| n.id).unwrap_or_default()),
+                    p.reason
+                )
+            },
+        ),
+        types::RECOVERY_KEY_ROTATED => "replace the recovery admin key".into(),
+        other => format!("{other} (unknown)"),
+    }
+}
+
+/// The admin key in `path`, unlocked with `passphrase`.
+pub fn load_key(path: &Path, passphrase: &str) -> Result<SigningKey, Error> {
+    let file = std::fs::read(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
+    keyfile::unlock(&file, passphrase).map_err(|e| Error::Admin(e.to_string()))
+}
+
+/// Creates a new admin key file; returns the admin ID.
+pub fn keygen(path: &Path, passphrase: &str, cost: keyfile::Cost) -> Result<[u8; 32], Error> {
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(seed.as_mut_slice()).map_err(|_| Error::Cluster("random source failed"))?;
+    let key = SigningKey::from_bytes(&seed);
+    let file = keyfile::lock(&key, passphrase, cost).map_err(|e| Error::Admin(e.to_string()))?;
+    keyfile::create(path, &file).map_err(|e| Error::Admin(e.to_string()))?;
+    Ok(admin_id(&key.verifying_key().to_bytes()))
+}
+
+/// A new random recovery admin key.
+pub fn new_recovery_key() -> Result<SigningKey, Error> {
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(seed.as_mut_slice()).map_err(|_| Error::Cluster("random source failed"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}

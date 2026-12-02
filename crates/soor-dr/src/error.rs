@@ -24,6 +24,8 @@ pub enum Error {
     Cluster(&'static str),
     #[error("tls: {0}")]
     Tls(String),
+    #[error("admin: {0}")]
+    Admin(String),
     #[error("peer {0}: {1}")]
     Peer(String, String),
     #[error("gRPC server: {0}")]

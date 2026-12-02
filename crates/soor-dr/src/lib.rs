@@ -4,7 +4,9 @@
 //! chunk store (`index.redb`, `shards/`).
 
 pub mod admin;
+pub mod admin_cli;
 pub mod cluster;
+pub mod control;
 pub mod disks;
 mod error;
 pub mod export;
@@ -271,6 +273,121 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ClusterCmd,
     },
+    /// Admins and admin-signed actions.
+    Admin {
+        #[command(subcommand)]
+        cmd: AdminCmd,
+    },
+}
+
+/// Where an admin action is sent: a DR's peer port and its node ID.
+#[derive(clap::Args)]
+struct Target {
+    /// The DR's peer address (host:port).
+    #[arg(long)]
+    dr: String,
+    /// The DR's node ID (hex), as `soor-dr cluster status` shows it.
+    #[arg(long)]
+    dr_id: String,
+    /// Sign without asking.
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Subcommand)]
+enum AdminCmd {
+    /// Create an admin key file locked by a passphrase.
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Show an admin key file's admin ID and public key.
+    ShowKey {
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// On a member DR: a one-time code for setting up the first admin.
+    Setup {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
+        admin: SocketAddr,
+    },
+    /// Set up the first admin with the DR's setup code; prints the
+    /// recovery admin key once.
+    Init {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        setup: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, default_value = "admin")]
+        name: String,
+    },
+    /// Add an admin by its public key (hex).
+    Add {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        public_key: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Remove an admin.
+    Remove {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        admin_id: String,
+        #[arg(long, default_value = "removed")]
+        reason: String,
+    },
+    /// Admit a joining DR by the code it shows.
+    ApproveDr {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        immutable: bool,
+    },
+    /// Remove a DR from the cluster.
+    RemoveDr {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        node: String,
+        #[arg(long, default_value = "removed by admin")]
+        reason: String,
+    },
+    /// Add an admin with the recovery admin key (alerts every admin).
+    Recover {
+        #[command(flatten)]
+        to: Target,
+        /// The printed recovery code.
+        #[arg(long)]
+        recovery_code: String,
+        #[arg(long)]
+        public_key: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Replace the recovery admin key; prints the new one once.
+    RotateRecovery {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -412,6 +529,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
             println!("added disk {} at {}", id.hex(), path.display());
             Ok(())
         }
+        Cmd::Admin { cmd } => admin_command(cmd),
         Cmd::Export { data, to } => runtime(&data)?.block_on(async {
             let (store, key) = cluster::open_store(&data, now())?;
             let dr = Dr::new(store, key, now);
@@ -680,4 +798,241 @@ fn exec(cli: Cli) -> Result<(), Error> {
 
 fn runtime(data: &Path) -> Result<tokio::runtime::Runtime, Error> {
     tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.to_path_buf(), e))
+}
+
+fn hex32(s: &str, what: &'static str) -> Result<[u8; 32], Error> {
+    let mut b = [0u8; 32];
+    hex::decode_to_slice(s.trim(), &mut b).map_err(|_| Error::Cluster(what))?;
+    Ok(b)
+}
+
+/// The admin passphrase: `SOOR_ADMIN_PASSPHRASE`, or a line from stdin.
+fn passphrase(prompt: &str) -> Result<String, Error> {
+    if let Ok(p) = std::env::var("SOOR_ADMIN_PASSPHRASE") {
+        return Ok(p);
+    }
+    eprint!("{prompt}: ");
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| Error::Io(PathBuf::from("stdin"), e))?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// The key file cost: the real one, or (debug builds, tests only) a cheap
+/// one when `SOOR_TEST_CHEAP_KDF` is set.
+fn kdf_cost() -> soor_auth::keyfile::Cost {
+    if cfg!(debug_assertions) && std::env::var_os("SOOR_TEST_CHEAP_KDF").is_some() {
+        soor_auth::keyfile::Cost {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p: 1,
+        }
+    } else {
+        soor_auth::keyfile::Cost::default()
+    }
+}
+
+/// Shows what is about to be signed; asks unless `yes`.
+fn confirm(kind: &str, payload: &[u8], yes: bool) -> Result<(), Error> {
+    println!("signing: {}", admin_cli::describe(kind, payload));
+    if yes {
+        return Ok(());
+    }
+    eprint!("sign this? [y/N] ");
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| Error::Io(PathBuf::from("stdin"), e))?;
+    if line.trim().eq_ignore_ascii_case("y") {
+        Ok(())
+    } else {
+        Err(Error::Admin("not signed".into()))
+    }
+}
+
+/// Signs and submits one entry to `to`.
+async fn send(
+    to: &Target,
+    key: &ed25519_dalek::SigningKey,
+    kind: &str,
+    payload: Vec<u8>,
+    setup: &str,
+    join: &str,
+) -> Result<u64, Error> {
+    confirm(kind, &payload, to.yes)?;
+    let addr = tokio::net::lookup_host(to.dr.as_str())
+        .await
+        .map_err(|e| Error::Peer(to.dr.clone(), e.to_string()))?
+        .next()
+        .ok_or_else(|| Error::Peer(to.dr.clone(), "no address".into()))?;
+    let sig = admin_cli::sign(key, kind, Vec::new(), &payload)?;
+    let mut c =
+        admin_cli::Conn::connect(addr, hex32(&to.dr_id, "--dr-id must be 64 hex characters")?)
+            .await?;
+    c.submit(kind, payload, vec![sig], setup, join).await
+}
+
+fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
+    use soor_log::entry::types;
+    let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Io(PathBuf::from("."), e))?;
+    match cmd {
+        AdminCmd::Keygen { out } => {
+            let p = passphrase("new admin key passphrase")?;
+            let id = admin_cli::keygen(&out, &p, kdf_cost())?;
+            println!("admin key {} written to {}", hex::encode(id), out.display());
+            Ok(())
+        }
+        AdminCmd::ShowKey { key } => {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let pk = k.verifying_key().to_bytes();
+            println!("admin id {}", hex::encode(soor_auth::action::admin_id(&pk)));
+            println!("public key {}", hex::encode(pk));
+            Ok(())
+        }
+        AdminCmd::Setup { data, admin } => rt.block_on(async {
+            let c = admin::AdminConn::connect(&data, admin)
+                .await?
+                .setup_code()
+                .await?;
+            println!("{}", c.code);
+            println!("valid for 15 minutes; use it with `soor-dr admin init --setup`");
+            Ok(())
+        }),
+        AdminCmd::Init {
+            to,
+            setup,
+            key,
+            name,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let recovery = admin_cli::new_recovery_key()?;
+            let payload = admin_cli::admins_initialized(&k, &name, &recovery);
+            send(&to, &k, types::ADMINS_INITIALIZED, payload, &setup, "").await?;
+            println!("first admin set up");
+            println!("recovery admin key (store it offline; it is not shown again):");
+            println!("{}", soor_auth::recovery::encode(&recovery).as_str());
+            Ok(())
+        }),
+        AdminCmd::Add {
+            to,
+            key,
+            public_key,
+            name,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let pk = hex32(&public_key, "--public-key must be 64 hex characters")?;
+            send(
+                &to,
+                &k,
+                types::ADMIN_ADDED,
+                admin_cli::admin_added(&pk, &name),
+                "",
+                "",
+            )
+            .await?;
+            println!("admin added");
+            Ok(())
+        }),
+        AdminCmd::Remove {
+            to,
+            key,
+            admin_id,
+            reason,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let id = hex32(&admin_id, "--admin-id must be 64 hex characters")?;
+            send(
+                &to,
+                &k,
+                types::ADMIN_REMOVED,
+                admin_cli::admin_removed(&id, &reason),
+                "",
+                "",
+            )
+            .await?;
+            println!("admin removed");
+            Ok(())
+        }),
+        AdminCmd::ApproveDr {
+            to,
+            key,
+            code,
+            immutable,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let addr = tokio::net::lookup_host(to.dr.as_str())
+                .await
+                .map_err(|e| Error::Peer(to.dr.clone(), e.to_string()))?
+                .next()
+                .ok_or_else(|| Error::Peer(to.dr.clone(), "no address".into()))?;
+            let dr_id = hex32(&to.dr_id, "--dr-id must be 64 hex characters")?;
+            let mut j = admin_cli::Conn::connect(addr, dr_id)
+                .await?
+                .pending_join(&code)
+                .await?;
+            j.immutable = immutable;
+            send(
+                &to,
+                &k,
+                types::DR_JOINED,
+                prost::Message::encode_to_vec(&j),
+                "",
+                &code,
+            )
+            .await?;
+            println!("DR admitted");
+            Ok(())
+        }),
+        AdminCmd::RemoveDr {
+            to,
+            key,
+            node,
+            reason,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let id = hex32(&node, "--node must be 64 hex characters")?;
+            send(
+                &to,
+                &k,
+                types::DR_REMOVED,
+                admin_cli::dr_removed(&id, &reason),
+                "",
+                "",
+            )
+            .await?;
+            println!("DR removed");
+            Ok(())
+        }),
+        AdminCmd::Recover {
+            to,
+            recovery_code,
+            public_key,
+            name,
+        } => rt.block_on(async {
+            let rk = soor_auth::recovery::decode(&recovery_code)
+                .map_err(|e| Error::Admin(e.to_string()))?;
+            let pk = hex32(&public_key, "--public-key must be 64 hex characters")?;
+            send(
+                &to,
+                &rk,
+                types::RECOVERY_KEY_USED,
+                admin_cli::admin_added(&pk, &name),
+                "",
+                "",
+            )
+            .await?;
+            println!("admin added with the recovery key; every admin is alerted");
+            Ok(())
+        }),
+        AdminCmd::RotateRecovery { to, key } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let new = admin_cli::new_recovery_key()?;
+            let payload = admin_cli::recovery_rotated(&new.verifying_key().to_bytes());
+            send(&to, &k, types::RECOVERY_KEY_ROTATED, payload, "", "").await?;
+            println!("new recovery admin key (store it offline; it is not shown again):");
+            println!("{}", soor_auth::recovery::encode(&new).as_str());
+            Ok(())
+        }),
+    }
 }

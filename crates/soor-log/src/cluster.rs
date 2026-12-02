@@ -13,7 +13,7 @@
 //!   was stamped no later than 5 minutes after the signature expired. The
 //!   same signed action applies once, whichever DRs' logs carry it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use prost::Message;
 use soor_auth::action::{self, Signer, admin_id};
@@ -58,6 +58,17 @@ pub struct Cluster {
     pub root_ca: Vec<u8>,
     /// Signed actions already applied (by hash).
     pub applied: HashSet<[u8; 32]>,
+    /// Nonces used by applied actions, by requester.
+    pub nonces: HashSet<([u8; 32], [u8; 16])>,
+    /// Highest signature counter seen per passkey.
+    pub counters: HashMap<Vec<u8>, u32>,
+}
+
+/// What an applied signature used (recorded by the fold).
+struct Used {
+    hash: [u8; 32],
+    nonce: ([u8; 32], [u8; 16]),
+    counter: Option<(Vec<u8>, u32)>,
 }
 
 /// Why a control entry was not applied (it is kept in the log anyway).
@@ -128,7 +139,8 @@ impl Cluster {
         self.admins.get(id).is_some_and(|a| a.removed.is_none())
     }
 
-    fn passkey(&self, credential_id: &[u8]) -> Option<WebAuthnCredential> {
+    /// A current admin's registered passkey.
+    pub fn passkey(&self, credential_id: &[u8]) -> Option<WebAuthnCredential> {
         self.current_admins()
             .flat_map(|a| a.passkeys.iter())
             .find(|c| c.credential_id == credential_id)
@@ -143,7 +155,7 @@ impl Cluster {
 
     /// The admin (or key) that authorised `e`, checking every rule of the
     /// fold; records the action as applied by the caller on success.
-    fn authorised(&self, e: &Entry, by: By<'_>) -> Result<([u8; 32], [u8; 32]), Refused> {
+    fn authorised(&self, e: &Entry, by: By<'_>) -> Result<([u8; 32], Used), Refused> {
         let mut duplicate = false;
         for raw in &e.admin_sigs {
             let Ok(a) = AdminAssertion::decode(raw.as_slice()) else {
@@ -184,7 +196,21 @@ impl Cluster {
                 duplicate = true;
                 continue;
             }
-            return Ok((signer, hash));
+            let counter = match &v.signer {
+                Signer::Passkey {
+                    credential_id,
+                    sign_count,
+                } => Some((credential_id.clone(), *sign_count)),
+                Signer::Key { .. } => None,
+            };
+            return Ok((
+                signer,
+                Used {
+                    hash,
+                    nonce: (v.action.requester, v.action.nonce),
+                    counter,
+                },
+            ));
         }
         Err(if duplicate {
             Refused::Duplicate
@@ -195,7 +221,7 @@ impl Cluster {
 
     /// Who may change membership: before admins, the writing member DR;
     /// after, an admin signature. Returns the action to record, if any.
-    fn membership_authority(&self, e: &Entry) -> Result<Option<[u8; 32]>, Refused> {
+    fn membership_authority(&self, e: &Entry) -> Result<Option<Used>, Refused> {
         if self.has_admins() {
             Ok(Some(self.authorised(e, By::Admin)?.1))
         } else if self.is_member(&e.dr_id) {
@@ -205,10 +231,37 @@ impl Cluster {
         }
     }
 
-    fn record(&mut self, hash: Option<[u8; 32]>) {
-        if let Some(h) = hash {
-            self.applied.insert(h);
+    fn record(&mut self, used: Option<Used>) {
+        if let Some(u) = used {
+            self.applied.insert(u.hash);
+            self.nonces.insert(u.nonce);
+            if let Some((cred, n)) = u.counter {
+                let c = self.counters.entry(cred).or_insert(0);
+                *c = (*c).max(n);
+            }
         }
+    }
+
+    /// Admission check of a signed action a DR is about to log: fresh on
+    /// its clock, nonce never used, passkey counter not going back.
+    pub fn admissible(&self, a: &soor_auth::action::Verified, now_ms: u64) -> Result<(), String> {
+        a.action.check_fresh(now_ms).map_err(|e| e.to_string())?;
+        if self.nonces.contains(&(a.action.requester, a.action.nonce)) {
+            return Err("this signed action was already used".into());
+        }
+        if let Signer::Passkey {
+            credential_id,
+            sign_count,
+        } = &a.signer
+            && *sign_count != 0
+            && self
+                .counters
+                .get(credential_id)
+                .is_some_and(|seen| sign_count <= seen)
+        {
+            return Err("the passkey's signature counter went back (cloned key?)".into());
+        }
+        Ok(())
     }
 
     /// Applies one entry; entries must come in HLC order. Entries of other
@@ -253,8 +306,8 @@ impl Cluster {
                 if node_id_of(&public_key) != node {
                     return Err(Refused::Malformed);
                 }
-                let hash = self.membership_authority(e)?;
-                self.record(hash);
+                let used = self.membership_authority(e)?;
+                self.record(used);
                 self.members.insert(
                     node,
                     Member {
@@ -272,8 +325,8 @@ impl Cluster {
                 let r =
                     pb::DrRemoved::decode(e.payload.as_slice()).map_err(|_| Refused::Malformed)?;
                 let node = node_of(r.node.as_ref())?;
-                let hash = self.membership_authority(e)?;
-                self.record(hash);
+                let used = self.membership_authority(e)?;
+                self.record(used);
                 if let Some(m) = self.members.get_mut(&node)
                     && m.removed.is_none()
                 {
@@ -292,8 +345,8 @@ impl Cluster {
                     .map_err(|_| Refused::Malformed)?;
                 let first = key32(&i.first_admin_public_key)?;
                 let recovery = key32(&i.recovery_public_key)?;
-                let (id, hash) = self.authorised(e, By::Key(&first))?;
-                self.record(Some(hash));
+                let (id, used) = self.authorised(e, By::Key(&first))?;
+                self.record(Some(used));
                 self.admins.insert(
                     id,
                     Admin {
@@ -331,13 +384,13 @@ impl Cluster {
                 if public_key.is_none() && passkeys.is_empty() {
                     return Err(Refused::Malformed);
                 }
-                let hash = if e.kind == types::RECOVERY_KEY_USED {
+                let used = if e.kind == types::RECOVERY_KEY_USED {
                     let rk = self.recovery_key.ok_or(Refused::NeedsAdmin)?;
                     self.authorised(e, By::Key(&rk))?.1
                 } else {
                     self.authorised(e, By::Admin)?.1
                 };
-                self.record(Some(hash));
+                self.record(Some(used));
                 self.admins.insert(
                     id,
                     Admin {
@@ -355,11 +408,11 @@ impl Cluster {
                 let r = pb::AdminRemoved::decode(e.payload.as_slice())
                     .map_err(|_| Refused::Malformed)?;
                 let id = key32(&r.admin_id)?;
-                let hash = self.authorised(e, By::Admin)?.1;
+                let used = self.authorised(e, By::Admin)?.1;
                 if self.is_admin(&id) && self.current_admins().count() <= 1 {
                     return Err(Refused::LastAdmin);
                 }
-                self.record(Some(hash));
+                self.record(Some(used));
                 if let Some(a) = self.admins.get_mut(&id)
                     && a.removed.is_none()
                 {
@@ -371,8 +424,8 @@ impl Cluster {
                 let r = pb::RecoveryKeyRotated::decode(e.payload.as_slice())
                     .map_err(|_| Refused::Malformed)?;
                 let pk = key32(&r.public_key)?;
-                let hash = self.authorised(e, By::Admin)?.1;
-                self.record(Some(hash));
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
                 self.recovery_key = Some(pk);
                 Ok(())
             }

@@ -75,6 +75,10 @@ pub fn code(secret: &[u8; 16], dr1: &[u8; 32], dr2: &[u8; 32]) -> String {
     format!("{:08}", u64::from_le_bytes(n) % 100_000_000)
 }
 
+fn same_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// Equal-time comparison of two codes.
 fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -124,6 +128,8 @@ pub struct Joins {
     pending: Vec<Pending>,
     /// Admitted DRs (their `DrJoined` may still be being written).
     approved: Vec<[u8; 32]>,
+    /// The one-time code for setting up the first admin: hash, expiry.
+    setup: Option<([u8; 32], u64)>,
 }
 
 /// Why a join request or a code was not accepted.
@@ -212,6 +218,32 @@ impl Joins {
                     .retain(|p| issued.get(p.token).is_some_and(|t| !t.burned));
                 Err(JoinError::WrongCode)
             }
+        }
+    }
+
+    /// The request whose code is `typed`, without using it up.
+    pub fn peek(&self, typed: &str, now_ms: u64) -> Option<Pending> {
+        let typed: String = typed.chars().filter(char::is_ascii_digit).collect();
+        self.pending
+            .iter()
+            .find(|p| same(&p.code, &typed) && self.live(p.token, now_ms))
+            .cloned()
+    }
+
+    /// Issues a new setup code (replacing any earlier one).
+    pub fn issue_setup(&mut self, code: &str, expires_ms: u64) {
+        self.setup = Some((*blake3::hash(code.as_bytes()).as_bytes(), expires_ms));
+    }
+
+    /// Uses up the setup code if `code` is it and it is still valid.
+    pub fn take_setup(&mut self, code: &str, now_ms: u64) -> bool {
+        let given = *blake3::hash(code.trim().to_ascii_uppercase().as_bytes()).as_bytes();
+        match self.setup {
+            Some((h, exp)) if now_ms < exp && same_bytes(&h, &given) => {
+                self.setup = None;
+                true
+            }
+            _ => false,
         }
     }
 

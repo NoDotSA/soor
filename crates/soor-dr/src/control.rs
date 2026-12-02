@@ -1,0 +1,163 @@
+//! The `Control` service: admin actions submitted from anywhere over the
+//! peer TLS port, authorised by the admin signatures they carry.
+//!
+//! Admission (this DR): each signature verifies, is fresh on this DR's
+//! clock, its nonce was never used and a passkey's counter does not go
+//! back; and the entry would apply to the cluster as it stands. Only then
+//! is it logged. Every DR re-checks the signatures when it folds the log.
+
+use prost::Message;
+use soor_auth::action;
+use soor_auth::pb::AdminAssertion;
+use soor_log::entry::{Entry, types};
+use soor_log::hlc::Hlc;
+use soor_proto::v1::control_server::Control;
+use soor_proto::v1::{PendingJoinReq, PendingJoinResp, SubmitReq, SubmitResp};
+use tonic::{Request, Response, Status};
+
+use crate::service::{Dr, store_status};
+
+/// Entry types an admin may submit.
+const SUBMITTABLE: [&str; 7] = [
+    types::ADMINS_INITIALIZED,
+    types::ADMIN_ADDED,
+    types::ADMIN_REMOVED,
+    types::RECOVERY_KEY_USED,
+    types::RECOVERY_KEY_ROTATED,
+    types::DR_JOINED,
+    types::DR_REMOVED,
+];
+
+fn same_join(signed: &soor_log::pb::DrJoined, pending: &crate::join::Pending) -> bool {
+    signed.node.as_ref().map(|n| n.id.as_slice()) == Some(pending.node.as_slice())
+        && signed.public_key.as_slice() == pending.public_key.as_slice()
+        && signed.address == pending.address
+        && signed.placement_seed_hash == pending.placement_seed_hash
+}
+
+#[tonic::async_trait]
+impl Control for Dr {
+    async fn submit(&self, req: Request<SubmitReq>) -> Result<Response<SubmitResp>, Status> {
+        let r = req.into_inner();
+        if !SUBMITTABLE.contains(&r.entry_type.as_str()) {
+            return Err(Status::invalid_argument("not an entry type admins submit"));
+        }
+        let now = self.now_ms();
+        let me = self.key.node_id();
+        let cluster = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?;
+        if cluster.cluster_id.is_none() || !cluster.is_member(&me) {
+            return Err(Status::failed_precondition(
+                "this DR is not a cluster member",
+            ));
+        }
+        // Every signature: valid, fresh, unused.
+        if r.admin_sigs.is_empty() {
+            return Err(Status::permission_denied("no admin signature"));
+        }
+        for raw in &r.admin_sigs {
+            let a = AdminAssertion::decode(raw.as_slice())
+                .map_err(|_| Status::invalid_argument("malformed admin signature"))?;
+            let v = action::verify(&a, |id| cluster.passkey(id))
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
+            if !v.action.authorises(&r.entry_type, &r.payload) {
+                return Err(Status::permission_denied(
+                    "the signature is for another action",
+                ));
+            }
+            cluster
+                .admissible(&v, now)
+                .map_err(Status::permission_denied)?;
+        }
+        // Entry-specific gates.
+        let mut join = None;
+        if r.entry_type == types::ADMINS_INITIALIZED {
+            let ok = self
+                .joins
+                .lock()
+                .map_err(|_| Status::internal("lock poisoned"))?
+                .take_setup(&r.setup_code, now);
+            if !ok {
+                return Err(Status::permission_denied(
+                    "a valid setup code from this DR is needed",
+                ));
+            }
+        }
+        if r.entry_type == types::DR_JOINED {
+            let signed = soor_log::pb::DrJoined::decode(r.payload.as_slice())
+                .map_err(|_| Status::invalid_argument("malformed DrJoined"))?;
+            let pending = self
+                .joins
+                .lock()
+                .map_err(|_| Status::internal("lock poisoned"))?
+                .peek(&r.join_code, now)
+                .ok_or_else(|| Status::permission_denied("no join request with that code"))?;
+            if !same_join(&signed, &pending) {
+                return Err(Status::permission_denied(
+                    "the signed join does not match the request",
+                ));
+            }
+            join = Some(r.join_code.clone());
+        }
+        // The entry must apply to the cluster as it stands.
+        let mut trial = cluster.clone();
+        let candidate = Entry {
+            dr_id: me,
+            seq: 0,
+            hlc: Hlc {
+                wall_ms: now,
+                logical: u32::MAX,
+                node: me,
+            },
+            kind: r.entry_type.clone(),
+            payload: r.payload.clone(),
+            admin_sigs: r.admin_sigs.clone(),
+        };
+        trial
+            .apply(&candidate)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        if let Some(code) = join {
+            self.joins
+                .lock()
+                .map_err(|_| Status::internal("lock poisoned"))?
+                .approve(&code, now)
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
+        }
+        let (kind, payload, sigs) = (r.entry_type, r.payload, r.admin_sigs);
+        let seq = self
+            .with_store(move |s, now| {
+                s.append_log_signed(&kind, payload, sigs, now)
+                    .map_err(store_status)
+            })
+            .await?
+            .ok_or_else(|| Status::internal("this DR cannot sign its log"))?;
+        tracing::warn!(seq, "admin action logged");
+        self.announce();
+        Ok(Response::new(SubmitResp { seq }))
+    }
+
+    async fn pending_join(
+        &self,
+        req: Request<PendingJoinReq>,
+    ) -> Result<Response<PendingJoinResp>, Status> {
+        let p = self
+            .joins
+            .lock()
+            .map_err(|_| Status::internal("lock poisoned"))?
+            .peek(&req.get_ref().code, self.now_ms())
+            .ok_or_else(|| Status::not_found("no join request with that code"))?;
+        let payload = soor_log::pb::DrJoined {
+            node: Some(soor_core::catalogue::pb::NodeId {
+                id: p.node.to_vec(),
+            }),
+            public_key: p.public_key.to_vec(),
+            address: p.address,
+            immutable: false,
+            placement_seed_hash: p.placement_seed_hash,
+        };
+        Ok(Response::new(PendingJoinResp {
+            payload: payload.encode_to_vec(),
+        }))
+    }
+}

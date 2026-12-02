@@ -44,6 +44,27 @@ message JoinStatusResp {
   bool refused = 2;                // the token was burned or expired
 }
 
+// Admin actions from anywhere, over the peer TLS port: authorised by the
+// admin signatures they carry, not by the connection. The DR checks that
+// each signature is fresh and unused and that the entry would apply, then
+// logs it.
+service Control {
+  rpc Submit(SubmitReq) returns (SubmitResp);
+  // The DrJoined payload of a join request waiting for `code`, for an
+  // admin to sign.
+  rpc PendingJoin(PendingJoinReq) returns (PendingJoinResp);
+}
+message SubmitReq {
+  string entry_type = 1;
+  bytes payload = 2;
+  repeated bytes admin_sigs = 3;   // encoded AdminAssertion
+  string setup_code = 4;           // AdminsInitialized: the DR's one-time setup code
+  string join_code = 5;            // DrJoined: the joining DR's code
+}
+message SubmitResp { uint64 seq = 1; }
+message PendingJoinReq { string code = 1; }
+message PendingJoinResp { bytes payload = 1; }
+
 // Local administration on loopback; each call carries the data
 // directory's admin secret in metadata "soor-admin-secret" (hex).
 service Admin {
@@ -51,7 +72,11 @@ service Admin {
   rpc ApproveJoin(ApproveJoinReq) returns (ApproveJoinResp);
   rpc RemoveDr(RemoveDrReq) returns (Ack);
   rpc ClusterStatus(ClusterStatusReq) returns (ClusterStatusResp);
+  // A one-time code (15 minutes) for setting up the first admin.
+  rpc CreateSetupCode(CreateSetupCodeReq) returns (CreateSetupCodeResp);
 }
+message CreateSetupCodeReq {}
+message CreateSetupCodeResp { string code = 1; uint64 expires_ms = 2; }
 message CreateJoinTokenReq {}
 message CreateJoinTokenResp { string token = 1; uint64 expires_ms = 2; }
 message ApproveJoinReq { string code = 1; bool immutable = 2; }
@@ -73,7 +98,9 @@ message ClusterStatusResp {
   repeated SeenVersion versions = 5;
   uint64 log_lag = 6;              // entries peers hold that this DR lacks
   bool refusing_agents = 7;        // catching up: agent sessions refused
+  repeated AdminInfo admins = 8;
 }
+message AdminInfo { bytes admin_id = 1; string name = 2; bool removed = 3; }
 // The release a peer or agent last reported, and since when it runs it.
 message SeenVersion {
   NodeId node = 1;
