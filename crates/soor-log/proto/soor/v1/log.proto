@@ -72,6 +72,13 @@ message GcCompleted {
   uint64 deleted_count = 3;
 }
 
+message ExportCompleted {
+  string target = 1;              // where the export went
+  uint64 time_ms = 2;
+  uint64 chunks = 3;              // chunk copies in the export
+  uint64 log_entries = 4;
+}
+
 message IndexSnapshot {
   ChunkPtr head = 1;
   uint64 seq = 2;                 // the index snapshot's own sequence number

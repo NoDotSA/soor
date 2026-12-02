@@ -7,6 +7,7 @@ pub mod admin;
 pub mod cluster;
 pub mod disks;
 mod error;
+pub mod export;
 pub mod identity;
 pub mod join;
 pub mod links;
@@ -128,6 +129,7 @@ pub async fn serve_all(
         .peers
         .is_some()
         .then(|| tokio::spawn(replicate::replication(dr.clone())));
+    let export = tokio::spawn(daily_export(dr.clone()));
     let peers = l.peers.map(|p| {
         let (dr, rx) = (dr.clone(), stop_rx.clone());
         tokio::spawn(async move { peer::serve_peers(dr, p, stopped(rx)).await })
@@ -161,8 +163,29 @@ pub async fn serve_all(
         p.abort();
         let _ = p.await;
     }
+    export.abort();
+    let _ = export.await;
     dr.close();
     Ok(res?)
+}
+
+/// How often the cold export runs, when one is set.
+pub const EXPORT_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
+
+async fn daily_export(dr: Dr) {
+    loop {
+        tokio::time::sleep(EXPORT_PERIOD).await;
+        let dir = dr.export_dir.lock().ok().and_then(|d| d.clone());
+        let Some(dir) = dir else { continue };
+        match dr.export_to(&dir).await {
+            Ok(r) => tracing::info!(
+                chunks_added = r.chunks_added,
+                entries_added = r.log_entries_added,
+                "cold export completed"
+            ),
+            Err(e) => tracing::error!(error = %e, "alert: cold export failed"),
+        }
+    }
 }
 
 async fn maintenance(dr: Dr) {
@@ -220,6 +243,23 @@ enum Cmd {
         /// The local admin service (loopback only).
         #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
         admin_listen: SocketAddr,
+        /// Export every chunk and log here once a day (cold export).
+        #[arg(long)]
+        export_to: Option<PathBuf>,
+    },
+    /// Add to a cold export now (DR stopped).
+    Export {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Rebuild a freshly initialized DR from a cold export (DR stopped).
+    Recover {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        from: PathBuf,
     },
     /// Manage data disks.
     Disk {
@@ -372,6 +412,48 @@ fn exec(cli: Cli) -> Result<(), Error> {
             println!("added disk {} at {}", id.hex(), path.display());
             Ok(())
         }
+        Cmd::Export { data, to } => runtime(&data)?.block_on(async {
+            let (store, key) = cluster::open_store(&data, now())?;
+            let dr = Dr::new(store, key, now);
+            let r = dr.export_to(&to).await?;
+            dr.close();
+            println!(
+                "exported to {}: {} new chunk copies ({} in all), {} new log entries ({} in all), {} new manifests",
+                to.display(),
+                r.chunks_added,
+                r.chunks_total,
+                r.log_entries_added,
+                r.log_entries_total,
+                r.manifests_added
+            );
+            Ok(())
+        }),
+        Cmd::Recover { data, from } => runtime(&data)?.block_on(async {
+            let (store, key) = cluster::open_store(&data, now())?;
+            if !store.list_snapshots(None)?.is_empty() || store.cluster()?.cluster_id.is_some() {
+                return Err(Error::Cluster(
+                    "recover into a freshly initialized data directory",
+                ));
+            }
+            let dr = Dr::new(store, key, now);
+            let r = dr.recover_from(&from).await?;
+            let c = dr
+                .with_store(|s, _| s.cluster().map_err(service::store_status))
+                .await
+                .map_err(|s| Error::Peer("store".into(), s.message().to_owned()))?;
+            dr.close();
+            println!(
+                "recovered {} snapshots, {} chunk copies, {} log entries ({} files rejected)",
+                r.snapshots, r.chunks, r.log_entries, r.rejected
+            );
+            if let Some(id) = c.cluster_id {
+                println!(
+                    "cluster {} kept; this DR is not a member until an admin readmits it",
+                    hex::encode(id)
+                );
+            }
+            Ok(())
+        }),
         Cmd::Cluster {
             cmd: ClusterCmd::Init { data, address },
         } => {
@@ -547,6 +629,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
             cleanup_grace_hours,
             peer_listen,
             admin_listen,
+            export_to,
         } => {
             check_listen(listen, insecure_dev)?;
             let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.clone(), e))?;
@@ -558,6 +641,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
                     ..StoreConfig::default()
                 };
                 let (dr, id) = open(&data, cfg, now)?;
+                dr.set_export(export_to);
                 let listener = TcpListener::bind(listen)
                     .await
                     .map_err(|e| Error::Io(data.clone(), e))?;

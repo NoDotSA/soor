@@ -82,6 +82,8 @@ pub struct Dr {
     pub(crate) lag: Arc<AtomicU64>,
     /// Pull rates by peer and time of day.
     pub(crate) links: Arc<Mutex<crate::links::Links>>,
+    /// Where the daily cold export goes, if anywhere.
+    pub(crate) export_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// When catching up after reconnecting began (0: caught up).
     pub(crate) unsynced_since: Arc<AtomicU64>,
     pub(crate) needs_repair: Arc<Mutex<std::collections::HashSet<soor_store::segment::SegmentId>>>,
@@ -95,6 +97,13 @@ pub const MAX_LAG: u64 = 1_000;
 pub const MAX_UNSYNCED_MS: u64 = 15 * 60 * 1000;
 
 impl Dr {
+    /// Exports to `dir` every day while serving.
+    pub fn set_export(&self, dir: Option<std::path::PathBuf>) {
+        if let Ok(mut d) = self.export_dir.lock() {
+            *d = dir;
+        }
+    }
+
     /// Sets the pull rates.
     pub fn set_links(&self, links: crate::links::Links) {
         if let Ok(mut l) = self.links.lock() {
@@ -124,6 +133,7 @@ impl Dr {
             needs_repair: Arc::new(Mutex::new(std::collections::HashSet::new())),
             lag: Arc::new(AtomicU64::new(0)),
             links: Arc::new(Mutex::new(crate::links::Links::default())),
+            export_dir: Arc::new(Mutex::new(None)),
             unsynced_since: Arc::new(AtomicU64::new(0)),
             snapshot_at: Arc::new(AtomicU64::new(first_snapshot)),
         }

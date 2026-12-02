@@ -10,6 +10,30 @@ use crate::disk::{self, ShardStore};
 use crate::segment::SegmentId;
 
 impl Store {
+    /// Every chunk copy the index knows, in key order (`after` excluded),
+    /// at most `limit`.
+    pub fn copies_after(
+        &self,
+        after: Option<&ChunkPtr>,
+        limit: usize,
+    ) -> Result<Vec<ChunkPtr>, Error> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(CHUNKS)?;
+        let mut v = Vec::new();
+        let start: std::ops::Bound<[u8; 64]> = match after {
+            Some(p) => std::ops::Bound::Excluded(p.key()),
+            None => std::ops::Bound::Unbounded,
+        };
+        let range = t.range((start, std::ops::Bound::Unbounded))?;
+        for row in range {
+            if v.len() >= limit {
+                break;
+            }
+            v.push(ChunkPtr::from_key(&row?.0.value()));
+        }
+        Ok(v)
+    }
+
     /// The copies the index places in `seg`.
     pub fn chunks_in(&self, seg: SegmentId) -> Result<Vec<ChunkPtr>, Error> {
         let tx = self.db.begin_read()?;

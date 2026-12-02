@@ -20,6 +20,7 @@ pub mod types {
     pub const SNAPSHOT_DELETED: &str = "SnapshotDeleted";
     pub const GC_COMPLETED: &str = "GcCompleted";
     pub const INDEX_SNAPSHOT: &str = "IndexSnapshot";
+    pub const EXPORT_COMPLETED: &str = "ExportCompleted";
 
     /// Types that change who is in the cluster.
     pub fn is_membership(t: &str) -> bool {

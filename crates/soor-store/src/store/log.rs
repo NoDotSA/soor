@@ -255,6 +255,27 @@ impl Store {
         Ok(Cluster::from_entries(&self.membership_entries()?))
     }
 
+    /// Every log held: its owner and highest sequence number.
+    pub fn log_heads(&self) -> Result<Vec<([u8; 32], u64)>, Error> {
+        let tx = self.db.begin_read()?;
+        let mut out: Vec<([u8; 32], u64)> = Vec::new();
+        for r in tx.open_table(LOG)?.iter()? {
+            let k = r?.0.value();
+            let mut dr = [0u8; 32];
+            dr.copy_from_slice(&k[..32]);
+            let seq = u64::from_be_bytes(
+                k[32..]
+                    .try_into()
+                    .map_err(|_| Error::Corrupt("bad log key"))?,
+            );
+            match out.last_mut() {
+                Some((d, s)) if *d == dr => *s = seq,
+                _ => out.push((dr, seq)),
+            }
+        }
+        Ok(out)
+    }
+
     /// Chunk keys of every stored log entry (GC roots).
     pub(super) fn log_chunk_keys(&self) -> Result<Vec<[u8; 64]>, Error> {
         let tx = self.db.begin_read()?;

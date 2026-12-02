@@ -12,7 +12,10 @@ use soor_store::store::{Store, StoreConfig};
 use crate::{Error, NodeKey, disks};
 
 /// Opens the store of a data directory with its signing key.
-fn open_store(data: &Path, now_ms: u64) -> Result<(Store, Arc<soor_core::NodeKey>), Error> {
+pub(crate) fn open_store(
+    data: &Path,
+    now_ms: u64,
+) -> Result<(Store, Arc<soor_core::NodeKey>), Error> {
     if !NodeKey::path(data).exists() {
         return Err(Error::NotInitialized(data.to_path_buf()));
     }
