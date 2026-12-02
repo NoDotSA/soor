@@ -20,3 +20,30 @@ message SegmentEntry {
   uint32 framed_len = 3;
   bytes storage_hash = 4;         // BLAKE3 of the framed chunk
 }
+
+// An upload session (persisted so sessions survive a DR restart).
+message SessionRecord {
+  bytes agent = 1;                // NodeId bytes
+  uint32 kind = 2;                // 0 backup, 1 stream, 2 seed
+  uint32 priority = 3;
+  uint64 expires_ms = 4;
+  bytes database_id = 5;          // stream sessions only
+  uint64 created_ms = 6;
+}
+
+// Plaintext metadata a DR keeps per committed snapshot (no file names).
+message SnapshotMeta {
+  bytes snapshot_id = 1;
+  bytes agent = 2;
+  uint32 priority = 3;
+  uint64 committed_wall_ms = 4;
+  uint32 committed_logical = 5;
+  bytes committed_node = 6;
+  bool partial = 7;
+  ChunkId root = 8;
+  uint64 logical_bytes = 9;
+  ChunkId snapshot_record = 10;
+}
+
+// Last HLC timestamp issued, so the clock never runs backwards on restart.
+message ClockState { uint64 wall_ms = 1; uint32 logical = 2; }

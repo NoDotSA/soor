@@ -13,8 +13,11 @@ workspace = true
 
 [dependencies]
 blake3 = "=1.8.9"
+getrandom = "=0.4.3"
 prost = "=0.14.6"
+redb = "=5.0.0"
 soor-core = { version = "0.1.0", path = "../soor-core" }
+soor-log = { version = "0.1.0", path = "../soor-log" }
 thiserror = "=2.0.21"
 
 [build-dependencies]

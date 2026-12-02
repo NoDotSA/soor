@@ -2,6 +2,7 @@
 
 mod error;
 pub mod segment;
+pub mod store;
 
 pub use error::Error;
 

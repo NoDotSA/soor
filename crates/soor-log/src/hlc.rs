@@ -49,6 +49,11 @@ impl Clock {
         }
     }
 
+    /// The latest timestamp issued, without advancing the clock.
+    pub fn last(&self) -> Hlc {
+        self.stamp()
+    }
+
     fn stamp(&self) -> Hlc {
         Hlc {
             wall_ms: self.wall_ms,

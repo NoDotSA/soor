@@ -142,3 +142,12 @@ fn restored_clock_never_goes_back() {
     let mut restored = Clock::restore(A, last);
     assert!(restored.tick(10) > last, "restart with a slow wall clock");
 }
+
+#[test]
+fn last_returns_the_latest_stamp_without_advancing() {
+    let mut c = Clock::new(A);
+    let t = c.tick(1000);
+    assert_eq!(c.last(), t);
+    assert_eq!(c.last(), t, "reading does not tick");
+    assert!(c.tick(1000) > t);
+}
