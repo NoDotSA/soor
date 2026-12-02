@@ -21,6 +21,8 @@ pub struct TestDr {
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     pub dir: Option<tempfile::TempDir>,
+    /// The running DR (for direct store access in tests).
+    pub dr: soor_dr::Dr,
 }
 
 impl TestDr {
@@ -32,7 +34,9 @@ impl TestDr {
 
     /// A DR applying retention.
     pub fn start_with_cleanup() -> Self {
-        Self::start_with(tempfile::tempdir().unwrap(), 0, "127.0.0.1:0", true)
+        Self::start_custom(tempfile::tempdir().unwrap(), "127.0.0.1:0", |c| {
+            c.cleanup = true;
+        })
     }
 
     /// Starts a DR on an existing data directory (for restarts).
@@ -42,10 +46,24 @@ impl TestDr {
 
     /// Starts a DR listening on `listen` (to come back on the same port).
     pub fn start_on(dir: tempfile::TempDir, offset_ms: i64, listen: &str) -> Self {
-        Self::start_with(dir, offset_ms, listen, false)
+        Self::start_with(dir, offset_ms, listen, |_| {})
     }
 
-    fn start_with(dir: tempfile::TempDir, offset_ms: i64, listen: &str, cleanup: bool) -> Self {
+    /// A DR whose store settings `f` adjusts (retention off by default).
+    pub fn start_custom(
+        dir: tempfile::TempDir,
+        listen: &str,
+        f: impl FnOnce(&mut StoreConfig),
+    ) -> Self {
+        Self::start_with(dir, 0, listen, f)
+    }
+
+    fn start_with(
+        dir: tempfile::TempDir,
+        offset_ms: i64,
+        listen: &str,
+        f: impl FnOnce(&mut StoreConfig),
+    ) -> Self {
         let listen = listen.to_owned();
         let offset = Arc::new(AtomicI64::new(offset_ms));
         let o = Arc::clone(&offset);
@@ -55,17 +73,15 @@ impl TestDr {
         if !soor_dr::NodeKey::path(dir.path()).exists() {
             soor_dr::init(dir.path(), now()).unwrap();
         }
-        let (dr, _) = soor_dr::open(
-            dir.path(),
-            StoreConfig {
-                reserve: Some(0), // independent of the host disk's fill
-                pause_at_percent: [u64::MAX; 3],
-                cleanup,
-                ..StoreConfig::default()
-            },
-            now,
-        )
-        .unwrap();
+        let mut cfg = StoreConfig {
+            reserve: Some(0), // independent of the host disk's fill
+            pause_at_percent: [u64::MAX; 3],
+            cleanup: false,
+            ..StoreConfig::default()
+        };
+        f(&mut cfg);
+        let (dr, _) = soor_dr::open(dir.path(), cfg, now).unwrap();
+        let handle = dr.clone();
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
@@ -89,6 +105,7 @@ impl TestDr {
             stop: Some(stop_tx),
             thread: Some(thread),
             dir: Some(dir),
+            dr: handle,
         }
     }
 

@@ -115,6 +115,15 @@ impl Dr {
         .map_err(|_| Status::internal("store task failed"))?
     }
 
+    /// Writes an index snapshot now (normally hourly).
+    pub async fn write_index_snapshot(
+        &self,
+    ) -> Result<soor_store::store::IndexSnapshotReport, Status> {
+        let key = Arc::clone(&self.key);
+        self.with_store(move |s, now| s.write_index_snapshot(&key, now).map_err(store_status))
+            .await
+    }
+
     /// Closes the store; later requests fail with `UNAVAILABLE`. Handlers
     /// still running after the server stopped cannot keep it open.
     pub fn close(&self) {
