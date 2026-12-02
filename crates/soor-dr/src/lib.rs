@@ -8,6 +8,7 @@ pub mod disks;
 mod error;
 pub mod identity;
 pub mod service;
+pub mod tls;
 
 use std::future::Future;
 use std::net::SocketAddr;

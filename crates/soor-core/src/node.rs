@@ -47,6 +47,11 @@ impl NodeKey {
         self.signing.verifying_key().to_bytes()
     }
 
+    /// The private seed, for building a TLS certificate from this key.
+    pub fn seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.signing.to_bytes())
+    }
+
     pub(crate) fn signing_key(&self) -> &SigningKey {
         &self.signing
     }

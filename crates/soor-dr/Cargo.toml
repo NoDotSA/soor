@@ -12,10 +12,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+blake3 = "=1.8.9"
 clap = { version = "=4.6.10", features = ["derive"] }
 getrandom = "=0.4.3"
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
 hex = "=0.4.3"
 prost = "=0.14.6"
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 soor-core = { version = "0.1.0", path = "../soor-core" }
 soor-log = { version = "0.1.0", path = "../soor-log" }
@@ -23,11 +27,16 @@ soor-proto = { version = "0.1.0", path = "../soor-proto" }
 soor-store = { version = "0.1.0", path = "../soor-store" }
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 tokio-stream = { version = "=0.1.19", features = ["net"] }
-tonic = "=0.14.9"
+tonic = { version = "=0.14.9", features = ["tls-connect-info"] }
+tower = { version = "=0.5.3", features = ["util"] }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde", "display"] }
 tracing = "=0.1.44"
+x509-parser = { version = "=0.18.1", default-features = false }
+zeroize = "=1.9.2"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
+tokio = { version = "=1.54.1", features = ["io-util"] }
 tempfile = "=3.27.0"
