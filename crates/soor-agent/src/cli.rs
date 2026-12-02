@@ -687,6 +687,12 @@ pub fn render(r: &Report) -> String {
                 f.schedule.value,
                 src(f.schedule.source)
             );
+            let _ = writeln!(
+                o,
+                "  retention {} [{}]",
+                retention_text(&f.retention.value),
+                src(f.retention.source)
+            );
             if !f.exclude.is_empty() {
                 let _ = writeln!(o, "  exclude {}", f.exclude.join(" "));
             }
@@ -705,6 +711,11 @@ pub fn render(r: &Report) -> String {
                     }
                     if pf.schedule.value != f.schedule.value {
                         diff.push(format!("schedule {}", f.schedule.value));
+                    }
+                    if pf.retention.value != f.retention.value
+                        && f.retention.source == crate::config::Source::File
+                    {
+                        diff.push(format!("retention {}", retention_text(&f.retention.value)));
                     }
                 }
                 let what = if diff.is_empty() {
@@ -741,4 +752,28 @@ pub fn render(r: &Report) -> String {
     };
     let _ = writeln!(o, "result: {verdict}");
     o
+}
+
+/// `last 1, daily 14, weekly 8, monthly 12` (zero counts left out).
+fn retention_text(r: &crate::config::Retention) -> String {
+    if r.keep_forever {
+        return "forever".to_owned();
+    }
+    let parts: Vec<String> = [
+        ("last", r.keep_last),
+        ("hourly", r.hourly),
+        ("daily", r.daily),
+        ("weekly", r.weekly),
+        ("monthly", r.monthly),
+        ("yearly", r.yearly),
+    ]
+    .iter()
+    .filter(|(_, n)| *n > 0)
+    .map(|(k, n)| format!("{k} {n}"))
+    .collect();
+    if parts.is_empty() {
+        "newest only".to_owned()
+    } else {
+        parts.join(", ")
+    }
 }

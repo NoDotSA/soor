@@ -127,6 +127,13 @@ enum Cmd {
         /// Anyone who can reach the port can act as any agent.
         #[arg(long)]
         insecure_dev: bool,
+        /// IANA time zone for retention day boundaries; must be the same
+        /// on every DR of the cluster.
+        #[arg(long, default_value = "UTC")]
+        time_zone: String,
+        /// Never delete snapshots or chunks (retention and cleanup off).
+        #[arg(long)]
+        no_cleanup: bool,
     },
     /// Manage data disks.
     Disk {
@@ -232,11 +239,18 @@ fn exec(cli: Cli) -> Result<(), Error> {
             data,
             listen,
             insecure_dev,
+            time_zone,
+            no_cleanup,
         } => {
             check_listen(listen, insecure_dev)?;
             let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.clone(), e))?;
             rt.block_on(async {
-                let (dr, id) = open(&data, StoreConfig::default(), now)?;
+                let cfg = StoreConfig {
+                    time_zone,
+                    cleanup: !no_cleanup,
+                    ..StoreConfig::default()
+                };
+                let (dr, id) = open(&data, cfg, now)?;
                 let listener = TcpListener::bind(listen)
                     .await
                     .map_err(|e| Error::Io(data.clone(), e))?;

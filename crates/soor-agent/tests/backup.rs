@@ -105,6 +105,14 @@ impl Agent {
     }
 }
 
+/// The series ID of the agent's normal-priority group with default retention.
+fn normal_series(a: &Agent) -> [u8; 16] {
+    let st = a.state();
+    let node = st.node_key().unwrap().node_id();
+    let policy = soor_core::retention::Policy::default_for(1);
+    st.key_ring().unwrap().series_id(&node, 1, &policy)
+}
+
 fn share_key(from: &Agent, to: &Agent) {
     let key = from.dir.path().join("state").join("master.key");
     let (code, out) = soor(
@@ -138,7 +146,10 @@ fn fill(a: &Agent) {
 #[test]
 fn first_backup_then_only_changes_are_uploaded() {
     let dr = TestDr::start(0);
-    let a = Agent::new(&[&dr.addr], "[[folder]]\npath = \"@\"\n");
+    let a = Agent::new(
+        &[&dr.addr],
+        "[[folder]]\npath = \"@\"\nretention = { keep_forever = true }\n",
+    );
     new_key(&a);
     fill(&a);
 
@@ -224,6 +235,37 @@ fn each_priority_group_commits_its_own_snapshot() {
 }
 
 #[test]
+fn a_folder_with_its_own_retention_gets_its_own_series() {
+    let dr = TestDr::start_with_cleanup();
+    let a = Agent::new(
+        &[&dr.addr],
+        "[[folder]]
+path = \"@/docs\"
+[[folder]]
+path = \"@/logs\"
+retention = { keep_last = 2, daily = 0, weekly = 0, monthly = 0 }
+",
+    );
+    new_key(&a);
+    a.write("docs/a.txt", b"docs");
+    a.write("logs/l.txt", b"logs");
+    for _ in 0..3 {
+        let r = a.backup().unwrap();
+        assert_eq!(r.len(), 2, "two groups of normal priority");
+        assert_ne!(r[0].series_id, r[1].series_id);
+    }
+    let snaps = a.snapshots(&dr.addr);
+    let normal = normal_series(&a);
+    let (docs, logs): (Vec<_>, Vec<_>) = snaps.iter().partition(|s| s.series_id == normal);
+    // Default normal policy: the newest of today (plus keep_last 1).
+    assert_eq!(docs.len(), 1, "{snaps:?}");
+    // keep_last 2 and no buckets.
+    assert_eq!(logs.len(), 2);
+    let p = logs[0].retention.unwrap();
+    assert_eq!((p.keep_last, p.daily, p.weekly, p.monthly), (2, 0, 0, 0));
+}
+
+#[test]
 fn killed_mid_backup_leaves_no_snapshot_and_the_rerun_completes() {
     let dr = TestDr::start(0);
     let a = Agent::new(&[&dr.addr], "[[folder]]\npath = \"@\"\n");
@@ -243,7 +285,8 @@ fn killed_mid_backup_leaves_no_snapshot_and_the_rerun_completes() {
         "no partial snapshot is visible"
     );
     let db = StateDb::open(a.state().path()).unwrap();
-    let session = db.session(Priority::Normal).unwrap();
+    let series = normal_series(&a);
+    let session = db.session(&series).unwrap();
     assert!(session.is_some(), "the session is remembered for resume");
     drop(db);
 
@@ -252,7 +295,7 @@ fn killed_mid_backup_leaves_no_snapshot_and_the_rerun_completes() {
     assert!(r.uploaded_catalogue > 0);
     assert_eq!(a.snapshots(&dr.addr).len(), 1);
     let db = StateDb::open(a.state().path()).unwrap();
-    assert_eq!(db.session(Priority::Normal).unwrap(), None);
+    assert_eq!(db.session(&series).unwrap(), None);
 }
 
 #[test]

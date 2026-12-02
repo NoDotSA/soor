@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use prost::Message;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use soor_core::retention::Policy;
 use soor_core::{ChunkId, ChunkPtr};
 use soor_log::hlc::{Clock, Hlc};
 
@@ -27,8 +28,8 @@ use crate::segment::{self, BufferWriter, Entry, SegmentId};
 pub const BACKUP_SESSION_MS: u64 = 24 * 60 * 60 * 1000;
 /// Seed sessions: 30 days, not renewed.
 pub const SEED_SESSION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-/// Concurrent backup sessions per agent (one per priority group).
-pub const MAX_BACKUP_SESSIONS: usize = 3;
+/// Concurrent backup sessions per agent (one per snapshot group).
+pub const MAX_BACKUP_SESSIONS: usize = 8;
 pub const PRIORITIES: usize = 3;
 /// File holding the DR's placement seed (32 random bytes).
 pub const PLACEMENT_SEED: &str = "placement.seed";
@@ -52,6 +53,8 @@ const STAGED: TableDefinition<[u8; REF_KEY], ()> = TableDefinition::new("staged_
 /// (snapshot, chunk): every chunk a committed snapshot references.
 const MANIFESTS: TableDefinition<[u8; REF_KEY], ()> = TableDefinition::new("manifest_copies");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+/// agent (32) || series (16) -> the retention policy applied to the series.
+const SERIES: TableDefinition<[u8; 48], &[u8]> = TableDefinition::new("series_policies");
 const META_CLOCK: &str = "clock";
 const META_SCRUB: &str = "scrub";
 
@@ -72,6 +75,10 @@ pub struct StoreConfig {
     pub disks: Vec<DiskConfig>,
     /// Total headroom reserve in bytes; `None` uses [`reserve_bytes`].
     pub reserve: Option<u64>,
+    /// IANA time zone for retention buckets, the same on every DR.
+    pub time_zone: String,
+    /// Retention and garbage collection delete nothing when false.
+    pub cleanup: bool,
     /// The scrubber checks every sealed segment once per this period.
     pub scrub_interval_ms: u64,
     /// Most bytes per second the scrubber reads, per healthy disk.
@@ -85,6 +92,8 @@ impl Default for StoreConfig {
             segment_max_age_ms: 30_000,
             disks: Vec::new(),
             reserve: None,
+            time_zone: "UTC".to_owned(),
+            cleanup: true,
             scrub_interval_ms: 30 * 24 * 60 * 60 * 1000,
             scrub_rate_per_disk: 50_000_000,
         }
@@ -141,6 +150,10 @@ pub struct CommitInput {
     pub all_chunks: Vec<ChunkPtr>,
     pub partial: bool,
     pub logical_bytes: u64,
+    /// The agent's snapshot group (opaque).
+    pub series_id: [u8; 16],
+    /// The group's retention policy; `None` uses the priority's default.
+    pub retention: Option<Policy>,
 }
 
 /// Plaintext metadata of a committed snapshot.
@@ -154,6 +167,10 @@ pub struct SnapshotMeta {
     pub root: ChunkPtr,
     pub logical_bytes: u64,
     pub snapshot_record: ChunkPtr,
+    pub series_id: [u8; 16],
+    pub retention: Policy,
+    /// When its upload session opened.
+    pub opened_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,6 +224,7 @@ pub struct Store {
     /// disks (gone at startup, wiped, or removed), and since when.
     absent: HashMap<DiskId, u64>,
     scrub: scrub::Pacer,
+    tz: jiff::tz::TimeZone,
 }
 
 // ---- encoding helpers --------------------------------------------------------
@@ -333,6 +351,9 @@ fn to_meta(p: &PbSnapshotMeta) -> Result<SnapshotMeta, Error> {
         root: id(&p.root)?,
         logical_bytes: p.logical_bytes,
         snapshot_record: id(&p.snapshot_record)?,
+        series_id: p.series_id.as_slice().try_into().map_err(|_| bad())?,
+        retention: p.retention.map(Policy::from).ok_or_else(bad)?,
+        opened_ms: p.opened_ms,
     })
 }
 
@@ -365,8 +386,10 @@ fn shards_dir(root: &Path) -> PathBuf {
 }
 
 mod rebuild;
+mod retention;
 mod scrub;
 pub use rebuild::{RebuildReport, SweepReport};
+pub use retention::{Candidate as RetentionCandidate, kept_snapshots};
 pub use scrub::ScrubReport;
 
 // ---- the store ---------------------------------------------------------------
@@ -385,6 +408,8 @@ impl Store {
     /// seed, and the data disks of `cfg`; with none configured, `dir` itself
     /// is the only disk). Recovers open segments left by a crash.
     pub fn open(dir: &Path, node: [u8; 32], cfg: StoreConfig, now_ms: u64) -> Result<Self, Error> {
+        let tz = jiff::tz::TimeZone::get(&cfg.time_zone)
+            .map_err(|_| Error::InvalidConfig("unknown time zone"))?;
         std::fs::create_dir_all(dir)?;
         let db = Database::create(dir.join("index.redb"))?;
         let (clock_state, missing) = {
@@ -394,6 +419,7 @@ impl Store {
             }
             tx.open_table(CHUNKS)?;
             tx.open_table(MISSING)?;
+            tx.open_table(SERIES)?;
             for t in [PINS, STAGED, MANIFESTS] {
                 tx.open_table(t)?;
             }
@@ -456,6 +482,7 @@ impl Store {
             seed,
             absent,
             scrub: scrub::Pacer::default(),
+            tz,
         };
         store.recover(now_ms)?;
         Ok(store)
@@ -1362,6 +1389,9 @@ impl Store {
             }
         }
 
+        let opened_ms = self
+            .load_session(&input.session)?
+            .map_or(now_ms, |r| r.created_ms);
         let stamp = self.clock.tick(now_ms);
         let meta = SnapshotMeta {
             snapshot_id: input.snapshot_id,
@@ -1372,6 +1402,11 @@ impl Store {
             root: input.root,
             logical_bytes: input.logical_bytes,
             snapshot_record: input.snapshot_record,
+            series_id: input.series_id,
+            retention: input
+                .retention
+                .unwrap_or_else(|| Policy::default_for(session.priority)),
+            opened_ms,
         };
         let pb = PbSnapshotMeta {
             snapshot_id: meta.snapshot_id.to_vec(),
@@ -1384,6 +1419,9 @@ impl Store {
             root: Some(meta.root.into()),
             logical_bytes: meta.logical_bytes,
             snapshot_record: Some(meta.snapshot_record.into()),
+            series_id: meta.series_id.to_vec(),
+            retention: Some(meta.retention.into()),
+            opened_ms,
         };
         // One transaction: anything wrong aborts it and leaves the staged
         // manifest and the session as they were.
@@ -1432,6 +1470,7 @@ impl Store {
         self.drop_session(&tx, &input.session)?;
         self.save_clock(&tx)?;
         tx.commit()?;
+        self.apply_retention(agent, meta.series_id)?;
         Ok(meta)
     }
 

@@ -295,6 +295,8 @@ fn a_shared_chunk_raises_its_segment_priority() {
             root: low,
             all_chunks: vec![low],
             partial: false,
+            series_id: [0x5e; 16],
+            retention: None,
             logical_bytes: 0,
         },
         T0,

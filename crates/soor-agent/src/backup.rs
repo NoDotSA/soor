@@ -20,7 +20,7 @@ use tokio::runtime::Handle;
 
 use crate::Error;
 use crate::client::{self, Backup, Dr};
-use crate::config::{Config, Folder, Priority};
+use crate::config::{Config, Folder, Group, Priority};
 use crate::db::StateDb;
 use crate::scan::{FileCache, Scanned, Scanner, Sink, Stats};
 use crate::state::StateDir;
@@ -34,6 +34,7 @@ const PUT_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct GroupReport {
     pub priority: Priority,
+    pub series_id: [u8; 16],
     pub snapshot_id: [u8; 16],
     pub stats: Stats,
     pub partial: bool,
@@ -284,17 +285,22 @@ impl Run<'_> {
             });
         }
         let mut reports = Vec::new();
-        for (priority, folders) in self.cfg.groups() {
-            if !self.only.is_empty() && !self.only.contains(&priority) {
+        for g in self.cfg.groups() {
+            if !self.only.is_empty() && !self.only.contains(&g.priority) {
                 continue;
             }
-            reports.push(self.group(&mut dr, priority, &folders).await?);
+            reports.push(self.group(&mut dr, &g).await?);
         }
         Ok(reports)
     }
 
-    async fn open_session(&self, dr: &mut Dr, priority: Priority) -> Result<Vec<u8>, Error> {
-        let resume = self.db.session(priority)?;
+    async fn open_session(
+        &self,
+        dr: &mut Dr,
+        priority: Priority,
+        series: &[u8; 16],
+    ) -> Result<Vec<u8>, Error> {
+        let resume = self.db.session(series)?;
         let req = OpenSessionReq {
             priority: priority.wire(),
             resume_session_id: resume.map(|r| r.to_vec()).unwrap_or_default(),
@@ -317,20 +323,18 @@ impl Run<'_> {
                     hex::encode(old)
                 );
             }
-            self.db.set_session(priority, Some(id))?;
+            self.db.set_session(series, Some(id))?;
         }
         Ok(r.session_id)
     }
 
-    async fn group(
-        &self,
-        dr: &mut Dr,
-        priority: Priority,
-        folders: &[&Folder],
-    ) -> Result<GroupReport, Error> {
+    async fn group(&self, dr: &mut Dr, group: &Group<'_>) -> Result<GroupReport, Error> {
+        let (priority, folders) = (group.priority, &group.folders);
+        let policy = group.retention.policy();
+        let series = self.ring.series_id(&self.node, priority.byte(), &policy);
         let started_ms = client::now_ms();
-        let session = self.open_session(dr, priority).await?;
-        let mut previous = self.db.load_cache(priority)?;
+        let session = self.open_session(dr, priority, &series).await?;
+        let mut previous = self.db.load_cache(&series)?;
         let always_excluded = vec![self.state.path().components().collect()];
 
         // At most two passes: the second without the cache if it turned out
@@ -380,7 +384,7 @@ impl Run<'_> {
                 Ok::<(Scanned, UploadTotals), Error>((scanned, up.totals()))
             })?;
             if result.1.stale_cache && attempt == 1 {
-                self.db.clear_cache(priority)?;
+                self.db.clear_cache(&series)?;
                 previous = FileCache::new();
                 continue;
             }
@@ -417,6 +421,8 @@ impl Run<'_> {
             skipped_files: stats.skipped,
             format_version: u32::from(FORMAT_VERSION),
             key_id: self.ring.current_key_id(),
+            series_id: series.to_vec(),
+            retention: Some(policy.into()),
         };
         let sealed = self.ring.seal_snapshot_record(&record)?;
         let record_id = sealed.ptr();
@@ -456,13 +462,16 @@ impl Run<'_> {
             snapshot_id: snapshot_id.to_vec(),
             partial,
             logical_bytes: stats.logical_bytes,
+            series_id: series.to_vec(),
+            retention: Some(policy.into()),
         };
         if let Err(s) = dr.rpc.commit_snapshot(commit).await {
             return Err(dr.status(s));
         }
-        self.db.committed(priority, &scanned.cache)?;
+        self.db.committed(&series, &scanned.cache)?;
         Ok(GroupReport {
             priority,
+            series_id: series,
             snapshot_id,
             stats,
             partial,

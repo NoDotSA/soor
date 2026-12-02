@@ -8,6 +8,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .extern_path(".soor.v1.ChunkId", "::soor_core::catalogue::pb::ChunkId")
         .extern_path(".soor.v1.NodeId", "::soor_core::catalogue::pb::NodeId")
         .extern_path(".soor.v1.ChunkPtr", "::soor_core::catalogue::pb::ChunkPtr")
+        .extern_path(
+            ".soor.v1.RetentionPolicy",
+            "::soor_core::catalogue::pb::RetentionPolicy",
+        )
         .compile_fds(fds)?;
     Ok(())
 }

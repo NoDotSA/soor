@@ -1,0 +1,196 @@
+//! Retention: which committed snapshots of a series are kept.
+//!
+//! Each series (one snapshot group of one agent) is pruned with the policy
+//! of its newest snapshot, after every commit to it. Buckets follow the
+//! DR's configured time zone, the same on every DR:
+//!
+//! - the newest snapshot is always kept, partial or not;
+//! - `keep_last`: the newest N complete snapshots;
+//! - `hourly`, `daily`, `weekly` (ISO weeks), `monthly`, `yearly`: the
+//!   newest complete snapshot in each of the N most recent periods that
+//!   have one;
+//! - partial snapshots never fill a slot.
+//!
+//! A newest policy that keeps less than the one applied so far is not
+//! applied: the series keeps a policy covering both, and the shrink is
+//! logged until an admin approves it.
+
+use std::collections::HashSet;
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use prost::Message;
+use redb::ReadableTable;
+use soor_core::catalogue::pb::RetentionPolicy;
+use soor_core::retention::Policy;
+
+use super::{Error, MANIFESTS, SERIES, SNAPSHOTS, SnapshotMeta, Store, prefix_range};
+
+/// One snapshot as retention sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate {
+    pub id: [u8; 16],
+    /// Commit time, ms since the Unix epoch.
+    pub at_ms: u64,
+    pub partial: bool,
+}
+
+/// A period's key: equal for times in the same hour, day, week...
+type Bucket = fn(&jiff::ZonedDateTime) -> i64;
+
+/// The snapshots `policy` keeps. `snaps` must be ordered newest first.
+pub fn kept_snapshots(snaps: &[Candidate], policy: &Policy, tz: &TimeZone) -> HashSet<[u8; 16]> {
+    if policy.keep_forever {
+        return snaps.iter().map(|s| s.id).collect();
+    }
+    let mut keep = HashSet::new();
+    if let Some(newest) = snaps.first() {
+        keep.insert(newest.id);
+    }
+    let complete: Vec<&Candidate> = snaps.iter().filter(|s| !s.partial).collect();
+    for s in complete.iter().take(policy.keep_last as usize) {
+        keep.insert(s.id);
+    }
+    let rules: [(u32, Bucket); 5] = [
+        (policy.hourly, |z| {
+            i64::from(z.year()) * 1_000_000
+                + i64::from(z.month()) * 10_000
+                + i64::from(z.day()) * 100
+                + i64::from(z.hour())
+        }),
+        (policy.daily, |z| {
+            i64::from(z.year()) * 10_000 + i64::from(z.month()) * 100 + i64::from(z.day())
+        }),
+        (policy.weekly, |z| {
+            let w = z.iso_week_date();
+            i64::from(w.year()) * 100 + i64::from(w.week())
+        }),
+        (policy.monthly, |z| {
+            i64::from(z.year()) * 100 + i64::from(z.month())
+        }),
+        (policy.yearly, |z| i64::from(z.year())),
+    ];
+    for (count, bucket) in rules {
+        let mut last = None;
+        let mut filled = 0u32;
+        for s in &complete {
+            if filled >= count {
+                break;
+            }
+            let Some(key) = zoned(s.at_ms, tz).map(|z| bucket(&z)) else {
+                continue;
+            };
+            if last != Some(key) {
+                last = Some(key);
+                filled += 1;
+                keep.insert(s.id);
+            }
+        }
+    }
+    keep
+}
+
+fn zoned(ms: u64, tz: &TimeZone) -> Option<jiff::ZonedDateTime> {
+    let ts = Timestamp::from_millisecond(i64::try_from(ms).ok()?).ok()?;
+    Some(ts.to_zoned_datetime(tz.clone()))
+}
+
+fn series_key(agent: &[u8; 32], series: &[u8; 16]) -> [u8; 48] {
+    let mut k = [0u8; 48];
+    k[..32].copy_from_slice(agent);
+    k[32..].copy_from_slice(series);
+    k
+}
+
+impl Store {
+    /// The policy to apply to a series whose newest snapshot asks for
+    /// `newest`; records it. A shrink is refused (logged) and both kept.
+    fn series_policy(
+        &self,
+        agent: &[u8; 32],
+        series: &[u8; 16],
+        newest: Policy,
+    ) -> Result<Policy, Error> {
+        let key = series_key(agent, series);
+        let tx = self.db.begin_write()?;
+        let applied = {
+            let mut t = tx.open_table(SERIES)?;
+            let before: Option<Policy> = t
+                .get(&key)?
+                .map(|v| RetentionPolicy::decode(v.value()))
+                .transpose()
+                .map_err(|_| Error::Corrupt("malformed series policy"))?
+                .map(Policy::from);
+            let applied = match before {
+                Some(b) if newest.keeps_less_than(&b) => {
+                    tracing::warn!("retention shrink needs approval; keeping the longer policy");
+                    newest.union(&b)
+                }
+                _ => newest,
+            };
+            if before != Some(applied) {
+                t.insert(
+                    &key,
+                    RetentionPolicy::from(applied).encode_to_vec().as_slice(),
+                )?;
+            }
+            applied
+        };
+        tx.commit()?;
+        Ok(applied)
+    }
+
+    /// Deletes the snapshots of one series that retention no longer keeps.
+    /// Returns their IDs. Their chunks are freed by garbage collection.
+    pub fn apply_retention(
+        &mut self,
+        agent: [u8; 32],
+        series: [u8; 16],
+    ) -> Result<Vec<[u8; 16]>, Error> {
+        let mut snaps: Vec<SnapshotMeta> = self
+            .list_snapshots(Some(agent))?
+            .into_iter()
+            .filter(|m| m.series_id == series)
+            .collect();
+        snaps.sort_by_key(|m| std::cmp::Reverse(m.committed_at));
+        let Some(newest) = snaps.first() else {
+            return Ok(Vec::new());
+        };
+        let policy = self.series_policy(&agent, &series, newest.retention)?;
+        if !self.cfg.cleanup {
+            return Ok(Vec::new());
+        }
+        let candidates: Vec<Candidate> = snaps
+            .iter()
+            .map(|m| Candidate {
+                id: m.snapshot_id,
+                at_ms: m.committed_at.wall_ms,
+                partial: m.partial,
+            })
+            .collect();
+        let keep = kept_snapshots(&candidates, &policy, &self.tz);
+        let drop: Vec<[u8; 16]> = candidates
+            .iter()
+            .map(|c| c.id)
+            .filter(|id| !keep.contains(id))
+            .collect();
+        if drop.is_empty() {
+            return Ok(drop);
+        }
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(SNAPSHOTS)?;
+            let mut m = tx.open_table(MANIFESTS)?;
+            for id in &drop {
+                t.remove(id)?;
+                m.retain_in(prefix_range(id), |_, _| false)?;
+            }
+        }
+        tx.commit()?;
+        for id in &drop {
+            let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            tracing::info!(snapshot = %hex, "snapshot deleted by retention");
+        }
+        Ok(drop)
+    }
+}

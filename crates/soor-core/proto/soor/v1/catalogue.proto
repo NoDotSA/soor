@@ -83,4 +83,6 @@ message SnapshotRecord {
   uint32 format_version = 14;
   uint32 key_id = 15;
   ChunkPtr root = 16;
+  bytes series_id = 17;
+  RetentionPolicy retention = 18;
 }

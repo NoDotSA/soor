@@ -153,6 +153,16 @@ impl KeyRing {
         ChunkId::from_bytes(*h.finalize().as_bytes())
     }
 
+    /// Keyed hash of `parts` with the dedup key (for IDs that, like chunk
+    /// IDs, must be stable for one key ring yet opaque to DRs).
+    pub(crate) fn id_hash(&self, parts: &[&[u8]]) -> [u8; 32] {
+        let mut h = Zeroizing::new(blake3::Hasher::new_keyed(&self.id_key.0));
+        for p in parts {
+            h.update(p);
+        }
+        *h.finalize().as_bytes()
+    }
+
     /// Per-chunk AEAD key and 24-byte nonce for `key_id`.
     pub(crate) fn secrets(&self, key_id: u32, id: &ChunkId) -> Result<(Secret32, [u8; 24]), Error> {
         let enc = self

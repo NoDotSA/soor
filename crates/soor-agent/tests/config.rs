@@ -92,9 +92,9 @@ fn valid_file_is_understood() {
 
     let groups = c.groups();
     assert_eq!(groups.len(), 2);
-    assert_eq!(groups[0].0, Priority::High);
-    assert_eq!(groups[0].1.len(), 2);
-    assert_eq!(groups[1].0, Priority::Normal);
+    assert_eq!(groups[0].priority, Priority::High);
+    assert_eq!(groups[0].folders.len(), 2);
+    assert_eq!(groups[1].priority, Priority::Normal);
 }
 
 #[test]
@@ -185,16 +185,14 @@ cache_dir = "@/var/cache/soor"
 [[folder]]
 path = "@/srv/db"
 hooks.pre = "/bin/true"
-retention = "30d"
 "#;
     let r = check(src);
     assert_eq!(r.exit_code(), 1, "{:?}", r.diagnostics);
     let w = messages(&r, Severity::Warning);
-    assert_eq!(w.len(), 4, "{w:?}");
+    assert_eq!(w.len(), 3, "{w:?}");
     assert!(w.iter().any(|x| x.1.contains("limits")));
     assert!(w.iter().any(|x| x.1.contains("`cache`")));
     assert!(w.iter().any(|x| x.1.contains("hooks")));
-    assert!(w.iter().any(|x| x.1.contains("retention")));
 }
 
 #[test]
@@ -357,7 +355,8 @@ fn cli_exit_codes_and_json() {
         data.to_str().unwrap()
     );
     assert_eq!(run(base.clone()), 0);
-    assert_eq!(run(format!("{base}retention = 1\n")), 1);
+    assert_eq!(run(format!("{base}retention = 1\n")), 2);
+    assert_eq!(run(format!("{base}retention = {{ daily = 30 }}\n")), 0);
     assert_eq!(run(format!("{base}bogus = 1\n")), 2);
     assert_eq!(run(base.replace("= 1\n[[dr]]", "= 9\n[[dr]]")), 3);
     let missing = dir.path().join("nope.toml");
@@ -420,4 +419,58 @@ fn differing_schedules_in_one_group_warn() {
     assert_eq!(w.len(), 1, "{w:?}");
     assert_eq!(w[0].0, Some(7));
     assert!(w[0].1.contains("priority normal have different schedules"));
+}
+
+#[test]
+fn retention_overrides_the_priority_defaults_per_field() {
+    let src = r#"
+config_version = 1
+[[dr]]
+address = "a:1"
+[[folder]]
+path = "@/a"
+priority = "high"
+retention = { daily = 60, keep_forever = false }
+[[folder]]
+path = "@/b"
+[[folder]]
+path = "@/c"
+retention = { weekly = 8 }
+"#;
+    let r = check(src);
+    assert_eq!(r.exit_code(), 0, "{:?}", r.diagnostics);
+    let c = r.config.as_ref().unwrap();
+    let a = c.folders[0].retention.value;
+    assert_eq!((a.keep_last, a.hourly, a.daily, a.weekly), (1, 48, 60, 12));
+    assert_eq!(
+        c.folders[1].retention.value,
+        config::Retention::default_for(Priority::Normal)
+    );
+    // b and c share priority and (effective) policy: one snapshot group.
+    let groups = c.groups();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[1].folders.len(), 2);
+
+    for (bad, what) in [
+        ("retention = { daily = -1 }", "whole number"),
+        ("retention = { daily = 1.5 }", "whole number"),
+        ("retention = { keep_forever = 1 }", "true or false"),
+        ("retention = { dayly = 3 }", "unknown field"),
+        ("retention = \"30d\"", "must be a table"),
+    ] {
+        let r = check(&format!(
+            "config_version = 1
+[[dr]]
+address = \"a:1\"
+[[folder]]
+path = \"@/a\"
+{bad}
+"
+        ));
+        assert!(
+            r.diagnostics.iter().any(|d| d.message.contains(what)),
+            "{bad}: {:?}",
+            r.diagnostics
+        );
+    }
 }

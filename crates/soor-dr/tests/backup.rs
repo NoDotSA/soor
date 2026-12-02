@@ -208,6 +208,8 @@ fn commit_req(session: &[u8], snapshot: u8, all: &[ChunkPtr]) -> CommitReq {
         snapshot_id: vec![snapshot; 16],
         partial: false,
         logical_bytes: 12_345,
+        series_id: vec![0x5e; 16],
+        retention: None,
     }
 }
 
@@ -483,9 +485,11 @@ async fn bad_requests_are_refused() {
         .unwrap_err();
     assert_eq!(soor_error(&e), Some(errors::SESSION_UNKNOWN));
 
-    // Session limits: three backup sessions per agent.
-    open(&mut c, 0).await;
-    open(&mut c, 2).await;
+    // Session limits: eight backup sessions per agent (one per snapshot
+    // group); one is open already.
+    for p in [0, 2, 0, 1, 2, 0, 1] {
+        open(&mut c, p).await;
+    }
     let e = c
         .open_session(OpenSessionReq {
             priority: 1,

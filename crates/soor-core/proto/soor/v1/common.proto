@@ -14,3 +14,16 @@ message NodeId  { bytes id = 1; }   // 32 bytes = BLAKE3(ed25519 public key)
 // names the copy it means, so dedup, restore, replication and cleanup all
 // use exactly that copy.
 message ChunkPtr { ChunkId id = 1; bytes hash = 2; }
+
+// How long a series of snapshots is kept: the newest `keep_last`, plus the
+// newest snapshot of each of the last N hours, days, weeks, months and
+// years. `keep_forever` keeps everything.
+message RetentionPolicy {
+  uint32 keep_last = 1;
+  uint32 hourly = 2;
+  uint32 daily = 3;
+  uint32 weekly = 4;
+  uint32 monthly = 5;
+  uint32 yearly = 6;
+  bool keep_forever = 7;
+}

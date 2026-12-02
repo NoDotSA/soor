@@ -315,6 +315,8 @@ fn snapshot_info(m: SnapshotMeta) -> SnapshotInfo {
         partial: m.partial,
         root: Some(m.root.into()),
         logical_bytes: m.logical_bytes,
+        series_id: m.series_id.to_vec(),
+        retention: Some(m.retention.into()),
     }
 }
 
@@ -615,6 +617,8 @@ impl Backup for Dr {
             all_chunks: chunk_ptrs(&r.all_chunks)?,
             partial: r.partial,
             logical_bytes: r.logical_bytes,
+            series_id: id16(&r.series_id, "series_id")?,
+            retention: r.retention.map(Into::into),
         };
         let meta = self
             .with_store(move |s, now| s.commit(agent, input, now).map_err(store_status))

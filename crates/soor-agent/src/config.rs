@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use soor_core::retention::Policy;
 use toml::Spanned;
 
 /// Config versions this agent understands.
@@ -58,11 +59,58 @@ impl Priority {
     pub fn wire(self) -> u32 {
         self as u32
     }
+    pub fn byte(self) -> u8 {
+        self as u8
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::High => "high",
             Self::Normal => "normal",
             Self::Low => "low",
+        }
+    }
+}
+
+/// How long a folder's snapshots are kept: the priority's default, with
+/// any field set in the folder's `retention` table replacing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct Retention {
+    pub keep_last: u32,
+    pub hourly: u32,
+    pub daily: u32,
+    pub weekly: u32,
+    pub monthly: u32,
+    pub yearly: u32,
+    pub keep_forever: bool,
+}
+
+impl Retention {
+    pub fn default_for(p: Priority) -> Self {
+        Policy::default_for(p.byte()).into()
+    }
+    pub fn policy(&self) -> Policy {
+        Policy {
+            keep_last: self.keep_last,
+            hourly: self.hourly,
+            daily: self.daily,
+            weekly: self.weekly,
+            monthly: self.monthly,
+            yearly: self.yearly,
+            keep_forever: self.keep_forever,
+        }
+    }
+}
+
+impl From<Policy> for Retention {
+    fn from(p: Policy) -> Self {
+        Self {
+            keep_last: p.keep_last,
+            hourly: p.hourly,
+            daily: p.daily,
+            weekly: p.weekly,
+            monthly: p.monthly,
+            yearly: p.yearly,
+            keep_forever: p.keep_forever,
         }
     }
 }
@@ -205,6 +253,7 @@ pub struct Folder {
     /// Gitignore-style patterns, relative to the folder.
     pub exclude: Vec<String>,
     pub max_file_size: Option<u64>,
+    pub retention: Setting<Retention>,
     /// Configured folders inside this one; each is backed up by its own entry.
     pub nested: Vec<PathBuf>,
     /// The configured folder this one sits in, if any.
@@ -221,20 +270,31 @@ pub struct Config {
     pub folders: Vec<Folder>,
 }
 
+/// Folders sharing a priority and a retention policy: each run of a group
+/// commits one snapshot.
+#[derive(Clone, Debug)]
+pub struct Group<'a> {
+    pub priority: Priority,
+    pub retention: Retention,
+    pub folders: Vec<&'a Folder>,
+}
+
 impl Config {
-    /// Folders grouped by priority, high first. Each group is one snapshot.
-    pub fn groups(&self) -> Vec<(Priority, Vec<&Folder>)> {
-        let mut out: Vec<(Priority, Vec<&Folder>)> = Vec::new();
-        for p in [Priority::High, Priority::Normal, Priority::Low] {
-            let fs: Vec<&Folder> = self
-                .folders
-                .iter()
-                .filter(|f| f.priority.value == p)
-                .collect();
-            if !fs.is_empty() {
-                out.push((p, fs));
+    /// The snapshot groups, high priority first.
+    pub fn groups(&self) -> Vec<Group<'_>> {
+        let mut out: Vec<Group<'_>> = Vec::new();
+        for f in &self.folders {
+            let (p, r) = (f.priority.value, f.retention.value);
+            match out.iter_mut().find(|g| g.priority == p && g.retention == r) {
+                Some(g) => g.folders.push(f),
+                None => out.push(Group {
+                    priority: p,
+                    retention: r,
+                    folders: vec![f],
+                }),
             }
         }
+        out.sort_by_key(|g| (g.priority, g.retention));
         out
     }
 }
@@ -382,6 +442,23 @@ enum Schema {
 }
 
 const HOOKS: &[(&str, Schema)] = &[("pre", Schema::Leaf), ("post", Schema::Leaf)];
+const RETENTION_COUNTS: [&str; 6] = [
+    "keep_last",
+    "hourly",
+    "daily",
+    "weekly",
+    "monthly",
+    "yearly",
+];
+const RETENTION: &[(&str, Schema)] = &[
+    ("keep_last", Schema::Leaf),
+    ("hourly", Schema::Leaf),
+    ("daily", Schema::Leaf),
+    ("weekly", Schema::Leaf),
+    ("monthly", Schema::Leaf),
+    ("yearly", Schema::Leaf),
+    ("keep_forever", Schema::Leaf),
+];
 const FOLDER: &[(&str, Schema)] = &[
     ("path", Schema::Leaf),
     ("priority", Schema::Leaf),
@@ -389,7 +466,7 @@ const FOLDER: &[(&str, Schema)] = &[
     ("schedule", Schema::Leaf),
     ("exclude", Schema::Leaf),
     ("max_file_size", Schema::Leaf),
-    ("retention", Schema::Leaf),
+    ("retention", Schema::Table(RETENTION)),
     ("hooks", Schema::Table(HOOKS)),
 ];
 const TOP: &[(&str, Schema)] = &[
@@ -744,6 +821,55 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
     report
 }
 
+/// A folder's `retention = { daily = 30, ... }`: fields replace the
+/// priority's defaults.
+fn parse_retention(
+    v: &Spanned<toml::Value>,
+    mut out: Retention,
+    d: &mut Diags<'_>,
+) -> Option<Retention> {
+    let Some(t) = v.get_ref().as_table() else {
+        d.err(
+            &v.span(),
+            "`retention` must be a table like `{ daily = 30, weekly = 8 }`",
+        );
+        return None;
+    };
+    let mut ok = true;
+    for (k, val) in t {
+        if k == "keep_forever" {
+            match val.as_bool() {
+                Some(b) => out.keep_forever = b,
+                None => {
+                    d.err(&v.span(), "`retention.keep_forever` must be true or false");
+                    ok = false;
+                }
+            }
+            continue;
+        }
+        if !RETENTION_COUNTS.contains(&k.as_str()) {
+            continue; // reported as an unknown field
+        }
+        let Some(n) = val.as_integer().and_then(|n| u32::try_from(n).ok()) else {
+            d.err(
+                &v.span(),
+                format!("`retention.{k}` must be a whole number of snapshots"),
+            );
+            ok = false;
+            continue;
+        };
+        match k.as_str() {
+            "keep_last" => out.keep_last = n,
+            "hourly" => out.hourly = n,
+            "daily" => out.daily = n,
+            "weekly" => out.weekly = n,
+            "monthly" => out.monthly = n,
+            _ => out.yearly = n,
+        }
+    }
+    ok.then_some(out)
+}
+
 fn parse_folder(f: &Spanned<RawFolder>, d: &mut Diags<'_>, opts: Options) -> Option<Folder> {
     let r = f.get_ref();
     let Some(p) = &r.path else {
@@ -835,15 +961,22 @@ fn parse_folder(f: &Spanned<RawFolder>, d: &mut Diags<'_>, opts: Options) -> Opt
             }
         },
     };
-    if let Some(v) = &r.retention {
-        d.warn(&v.span(), "`retention` is not supported yet and is ignored");
-    }
+    let retention = match (&r.retention, priority) {
+        (None, _) => Some(None),
+        (Some(v), Some(p)) => {
+            parse_retention(v, Retention::default_for(p.unwrap_or(Priority::Normal)), d).map(Some)
+        }
+        (Some(_), None) => None,
+    };
     if let Some(v) = &r.hooks {
         d.warn(&v.span(), "`hooks` are not supported yet and are ignored");
     }
+    let priority = priority?;
+    let default_retention = Retention::default_for(priority.unwrap_or(Priority::Normal));
     Some(Folder {
         path,
-        priority: Setting::new(priority?, Priority::Normal),
+        retention: Setting::new(retention?, default_retention),
+        priority: Setting::new(priority, Priority::Normal),
         chunking: Setting::new(chunking?, Chunking::Cdc),
         schedule: Setting::new(
             schedule?,

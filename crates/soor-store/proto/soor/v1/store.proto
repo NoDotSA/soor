@@ -43,6 +43,9 @@ message SnapshotMeta {
   ChunkPtr root = 8;
   uint64 logical_bytes = 9;
   ChunkPtr snapshot_record = 10;
+  bytes series_id = 11;
+  RetentionPolicy retention = 12;
+  uint64 opened_ms = 13;          // when its upload session opened
 }
 
 // Last HLC timestamp issued, so the clock never runs backwards on restart.

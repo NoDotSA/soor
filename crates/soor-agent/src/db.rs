@@ -1,5 +1,6 @@
 //! The agent's state database (`agent.redb`): the file cache of the last
-//! committed run and the open upload session of each snapshot group.
+//! committed run and the open upload session of each snapshot group (by
+//! series ID), and the run history of each priority.
 
 use std::path::Path;
 
@@ -14,11 +15,13 @@ use crate::scan::{Cached, FileCache};
 
 pub const DB_FILE: &str = "agent.redb";
 
-/// (group, path bytes) -> cached file.
-const FILES: TableDefinition<(u8, &[u8]), &[u8]> = TableDefinition::new("files");
-/// group -> open session ID.
-const SESSIONS: TableDefinition<u8, [u8; 16]> = TableDefinition::new("sessions");
-/// group -> (last start ms, consecutive skipped runs).
+/// (series, path bytes) -> cached file.
+const FILES: TableDefinition<([u8; 16], &[u8]), &[u8]> = TableDefinition::new("series_files");
+/// series -> open session ID.
+const SESSIONS: TableDefinition<[u8; 16], [u8; 16]> = TableDefinition::new("series_sessions");
+/// Tables of earlier versions, keyed by priority.
+const OLD_TABLES: [&str; 2] = ["files", "sessions"];
+/// priority -> (last start ms, consecutive skipped runs).
 const RUNS: TableDefinition<u8, (u64, u32)> = TableDefinition::new("runs");
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -52,17 +55,21 @@ impl StateDb {
         tx.open_table(FILES).map_err(db_err)?;
         tx.open_table(SESSIONS).map_err(db_err)?;
         tx.open_table(RUNS).map_err(db_err)?;
+        for old in OLD_TABLES {
+            let def: TableDefinition<u8, ()> = TableDefinition::new(old);
+            let _ = tx.delete_table(def);
+        }
         tx.commit().map_err(db_err)?;
         Ok(Self { db })
     }
 
     /// The file cache of a group's last committed snapshot.
-    pub fn load_cache(&self, group: Priority) -> Result<FileCache, Error> {
-        let g = group as u8;
+    pub fn load_cache(&self, series: &[u8; 16]) -> Result<FileCache, Error> {
+        let g = *series;
         let tx = self.db.begin_read().map_err(db_err)?;
         let t = tx.open_table(FILES).map_err(db_err)?;
         let mut out = FileCache::new();
-        let lo: (u8, &[u8]) = (g, &[]);
+        let lo: ([u8; 16], &[u8]) = (g, &[]);
         for row in t.range(lo..).map_err(db_err)? {
             let (k, v) = row.map_err(db_err)?;
             let (kg, path) = k.value();
@@ -94,8 +101,8 @@ impl StateDb {
 
     /// Replaces a group's file cache and forgets its session, atomically;
     /// called once the group's snapshot is committed.
-    pub fn committed(&self, group: Priority, cache: &FileCache) -> Result<(), Error> {
-        let g = group as u8;
+    pub fn committed(&self, series: &[u8; 16], cache: &FileCache) -> Result<(), Error> {
+        let g = *series;
         let tx = self.db.begin_write().map_err(db_err)?;
         {
             let mut t = tx.open_table(FILES).map_err(db_err)?;
@@ -122,8 +129,8 @@ impl StateDb {
     }
 
     /// Drops a group's file cache (it referenced chunks the DR lacks).
-    pub fn clear_cache(&self, group: Priority) -> Result<(), Error> {
-        let g = group as u8;
+    pub fn clear_cache(&self, series: &[u8; 16]) -> Result<(), Error> {
+        let g = *series;
         let tx = self.db.begin_write().map_err(db_err)?;
         tx.open_table(FILES)
             .map_err(db_err)?
@@ -155,22 +162,22 @@ impl StateDb {
         tx.commit().map_err(db_err)
     }
 
-    pub fn session(&self, group: Priority) -> Result<Option<[u8; 16]>, Error> {
+    pub fn session(&self, series: &[u8; 16]) -> Result<Option<[u8; 16]>, Error> {
         let tx = self.db.begin_read().map_err(db_err)?;
         let t = tx.open_table(SESSIONS).map_err(db_err)?;
-        Ok(t.get(group as u8).map_err(db_err)?.map(|v| v.value()))
+        Ok(t.get(series).map_err(db_err)?.map(|v| v.value()))
     }
 
-    pub fn set_session(&self, group: Priority, id: Option<[u8; 16]>) -> Result<(), Error> {
+    pub fn set_session(&self, series: &[u8; 16], id: Option<[u8; 16]>) -> Result<(), Error> {
         let tx = self.db.begin_write().map_err(db_err)?;
         {
             let mut t = tx.open_table(SESSIONS).map_err(db_err)?;
             match id {
                 Some(id) => {
-                    t.insert(group as u8, id).map_err(db_err)?;
+                    t.insert(series, id).map_err(db_err)?;
                 }
                 None => {
-                    t.remove(group as u8).map_err(db_err)?;
+                    t.remove(series).map_err(db_err)?;
                 }
             }
         }

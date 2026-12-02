@@ -53,11 +53,16 @@ pub async fn run(
     let node = state.node_key()?.node_id();
     let ring = state.key_ring()?;
     let db = StateDb::open(state.path())?;
-    let groups: Vec<(Priority, Vec<Schedule>)> = cfg
-        .groups()
-        .into_iter()
-        .map(|(p, fs)| (p, fs.iter().map(|f| f.schedule.value.clone()).collect()))
-        .collect();
+    // One loop per priority; it runs that priority's snapshot groups one
+    // after another whenever any of their folders is due.
+    let mut groups: Vec<(Priority, Vec<Schedule>)> = Vec::new();
+    for g in cfg.groups() {
+        let schedules = g.folders.iter().map(|f| f.schedule.value.clone());
+        match groups.iter_mut().find(|(p, _)| *p == g.priority) {
+            Some((_, s)) => s.extend(schedules),
+            None => groups.push((g.priority, schedules.collect())),
+        }
+    }
     let shared = Arc::new(Shared {
         cfg,
         state,

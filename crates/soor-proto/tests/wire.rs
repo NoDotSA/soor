@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use prost::Message;
+use soor_core::catalogue::pb::RetentionPolicy;
 use soor_proto::v1::{
     CommitReq, GetChunksReq, GotChunk, HaveChunksReq, ManifestPart, OpenSessionReq, PutChunk,
     SnapshotInfo, hello_reply::SkewVerdict,
@@ -39,7 +40,8 @@ fn ptr_hex(b: u8) -> String {
 #[test]
 fn commit_req_field_numbers() {
     // session_id #4, snapshot_id #5, partial #6, logical_bytes #7,
-    // snapshot_record #8, root #9, all_chunks #10 (1-3 reserved)
+    // snapshot_record #8, root #9, all_chunks #10 (1-3 reserved),
+    // series_id #11, retention #12 (RetentionPolicy fields 1-7)
     let r = CommitReq {
         session_id: vec![4; 16],
         snapshot_id: vec![5; 16],
@@ -48,14 +50,26 @@ fn commit_req_field_numbers() {
         snapshot_record: Some(ptr(1)),
         root: Some(ptr(2)),
         all_chunks: vec![ptr(3)],
+        series_id: vec![0x11; 16],
+        retention: Some(RetentionPolicy {
+            keep_last: 1,
+            hourly: 2,
+            daily: 3,
+            weekly: 4,
+            monthly: 5,
+            yearly: 6,
+            keep_forever: true,
+        }),
     };
     let want = format!(
-        "2210{}2a10{}3001380742{}4a{}52{}",
+        "2210{}2a10{}3001380742{}4a{}52{}5a10{}620e{}",
         "04".repeat(16),
         "05".repeat(16),
         ptr_hex(1),
         ptr_hex(2),
-        ptr_hex(3)
+        ptr_hex(3),
+        "11".repeat(16),
+        "0801100218032004280530063801"
     );
     assert_eq!(hex::encode(r.encode_to_vec()), want);
 }

@@ -11,6 +11,7 @@ mod error;
 pub mod format;
 pub mod keys;
 pub mod node;
+pub mod retention;
 pub mod seal;
 pub mod secret_file;
 

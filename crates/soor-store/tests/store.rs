@@ -173,8 +173,9 @@ fn priorities_use_separate_segments() {
 fn session_limits_per_kind() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = open(dir.path());
-    for p in 0..3 {
-        s.open_session(AGENT, SessionKind::Backup, p, &[], None, T0)
+    // One per snapshot group, at most 8.
+    for i in 0..8u8 {
+        s.open_session(AGENT, SessionKind::Backup, i % 3, &[], None, T0)
             .unwrap();
     }
     assert!(matches!(
@@ -323,6 +324,8 @@ fn commit_input(ids: &[ChunkPtr], session: [u8; 16], snap: u8) -> CommitInput {
         root: ids[1],
         all_chunks: ids.to_vec(),
         partial: false,
+        series_id: [0x5e; 16],
+        retention: None,
         logical_bytes: 1234,
     }
 }

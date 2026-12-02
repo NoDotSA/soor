@@ -36,6 +36,8 @@ pub enum Error {
     SnapshotExists,
     #[error("not supported yet: {0}")]
     Unsupported(&'static str),
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(&'static str),
     #[error("the operating system's random source failed")]
     Random,
 }

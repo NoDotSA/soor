@@ -24,8 +24,15 @@ pub struct TestDr {
 }
 
 impl TestDr {
+    /// A DR that never deletes snapshots (retention off), so tests can
+    /// count every snapshot they made.
     pub fn start(offset_ms: i64) -> Self {
         Self::start_in(tempfile::tempdir().unwrap(), offset_ms)
+    }
+
+    /// A DR applying retention.
+    pub fn start_with_cleanup() -> Self {
+        Self::start_with(tempfile::tempdir().unwrap(), 0, "127.0.0.1:0", true)
     }
 
     /// Starts a DR on an existing data directory (for restarts).
@@ -35,6 +42,10 @@ impl TestDr {
 
     /// Starts a DR listening on `listen` (to come back on the same port).
     pub fn start_on(dir: tempfile::TempDir, offset_ms: i64, listen: &str) -> Self {
+        Self::start_with(dir, offset_ms, listen, false)
+    }
+
+    fn start_with(dir: tempfile::TempDir, offset_ms: i64, listen: &str, cleanup: bool) -> Self {
         let listen = listen.to_owned();
         let offset = Arc::new(AtomicI64::new(offset_ms));
         let o = Arc::clone(&offset);
@@ -48,6 +59,7 @@ impl TestDr {
             dir.path(),
             StoreConfig {
                 reserve: Some(0), // independent of the host disk's fill
+                cleanup,
                 ..StoreConfig::default()
             },
             now,
