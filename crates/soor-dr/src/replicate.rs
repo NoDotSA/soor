@@ -400,6 +400,7 @@ impl Dr {
             return Ok((logs, SnapshotSync::default()));
         }
         let snaps = self.replicate_snapshots(&mut client).await?;
+        self.repair_from(&mut client).await?;
         Ok((logs, snaps))
     }
 
@@ -448,5 +449,76 @@ pub async fn replication(dr: Dr) {
             () = dr.pull_now.notified() => {}
         }
         dr.pull_all().await;
+    }
+}
+
+impl Dr {
+    /// Marks a segment for repair from peers (normally the scrubber does).
+    pub fn repair_soon(&self, seg: soor_store::segment::SegmentId) {
+        if let Ok(mut set) = self.needs_repair.lock() {
+            set.insert(seg);
+        }
+        self.pull_now.notify_one();
+    }
+
+    /// Fetches the copies of segments lost beyond their parity from a peer,
+    /// stores them again and retires the segments once nothing points at
+    /// them.
+    pub async fn repair_from(&self, client: &mut ClusterClient<Channel>) -> Result<u64, Error> {
+        let segs: Vec<_> = self
+            .needs_repair
+            .lock()
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let mut repaired = 0u64;
+        for seg in segs {
+            let ptrs = self
+                .with_store(move |s, _| s.chunks_in(seg).map_err(store_status))
+                .await
+                .map_err(peer_err)?;
+            for batch in ptrs.chunks(PULL_BATCH) {
+                let mut stream = client
+                    .get_chunks(soor_proto::v1::GetChunksReq {
+                        chunks: batch.iter().map(|c| (*c).into()).collect(),
+                    })
+                    .await
+                    .map_err(peer_err)?
+                    .into_inner();
+                let mut frames = Vec::new();
+                while let Some(got) = stream.message().await.map_err(peer_err)? {
+                    let asked = got
+                        .chunk
+                        .as_ref()
+                        .and_then(|c| soor_core::ChunkPtr::try_from(c).ok());
+                    if !got.missing
+                        && asked.is_some()
+                        && soor_core::ChunkPtr::of_framed(&got.framed).ok() == asked
+                    {
+                        frames.push(got.framed);
+                    }
+                }
+                repaired += frames.len() as u64;
+                self.with_store(move |s, now| {
+                    for f in frames.chunks(64) {
+                        let refs: Vec<&[u8]> = f.iter().map(Vec::as_slice).collect();
+                        s.replace_copies(&refs, 1, now).map_err(store_status)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(peer_err)?;
+            }
+            let retired = self
+                .with_store(move |s, _| s.retire_if_unused(seg).map_err(store_status))
+                .await
+                .map_err(peer_err)?;
+            if retired {
+                tracing::warn!(segment = %seg.hex(), "segment repaired from a peer and retired");
+                if let Ok(mut set) = self.needs_repair.lock() {
+                    set.remove(&seg);
+                }
+            }
+        }
+        Ok(repaired)
     }
 }

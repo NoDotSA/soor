@@ -77,6 +77,8 @@ pub struct Dr {
     pub(crate) joins: Arc<Mutex<crate::join::Joins>>,
     /// Woken by a peer's hint: pull now instead of at the next period.
     pub(crate) pull_now: Arc<tokio::sync::Notify>,
+    /// Segments the scrubber found unreadable: repaired from peers.
+    pub(crate) needs_repair: Arc<Mutex<std::collections::HashSet<soor_store::segment::SegmentId>>>,
     /// When the index is snapshotted next.
     snapshot_at: Arc<AtomicU64>,
 }
@@ -94,6 +96,7 @@ impl Dr {
             key,
             joins: Arc::new(Mutex::new(crate::join::Joins::default())),
             pull_now: Arc::new(tokio::sync::Notify::new()),
+            needs_repair: Arc::new(Mutex::new(std::collections::HashSet::new())),
             snapshot_at: Arc::new(AtomicU64::new(first_snapshot)),
         }
     }
@@ -146,6 +149,8 @@ impl Dr {
         let fill_alert = Arc::clone(&self.fill_alert);
         let key = Arc::clone(&self.key);
         let snapshot_at = Arc::clone(&self.snapshot_at);
+        let needs_repair = Arc::clone(&self.needs_repair);
+        let pull_now = Arc::clone(&self.pull_now);
         self.with_store(move |s, now| {
             let changed = s.refresh_disks(now).map_err(store_status)?;
             for (i, state) in &changed {
@@ -244,8 +249,12 @@ impl Dr {
             if !r.unreadable.is_empty() {
                 tracing::error!(
                     segments = r.unreadable.len(),
-                    "scrub found unreadable segments"
+                    "scrub found unreadable segments; repairing from peers"
                 );
+                if let Ok(mut set) = needs_repair.lock() {
+                    set.extend(r.unreadable.iter().copied());
+                }
+                pull_now.notify_one();
             }
             if r.pass_finished {
                 tracing::info!("scrub pass finished");

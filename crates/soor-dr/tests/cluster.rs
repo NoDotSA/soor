@@ -338,3 +338,115 @@ async fn a_snapshot_committed_on_one_dr_reaches_the_other() {
     dr2.stop().await;
     dr1.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_corrupted_on_one_dr_is_repaired_from_another() {
+    use soor_store::store::{CommitInput, SessionKind};
+    let dr1 = founder().await;
+    let (r, data2, peers2) = join(&dr1, &[None]).await;
+    r.unwrap();
+    let dr2 = Node::start(data2, peers2).await;
+    let chunks: Vec<_> = (100..110).map(chunk).collect();
+    let ptrs: Vec<_> = chunks.iter().map(|(p, _)| *p).collect();
+    let frames: Vec<Vec<u8>> = chunks.iter().map(|(_, f)| f.clone()).collect();
+    let p2 = ptrs.clone();
+    dr1.dr
+        .with_store(move |s, now| {
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            s.put_batch(&refs, 1, now).unwrap();
+            let sess = s
+                .open_session([0xa8; 32], SessionKind::Backup, 1, &[], None, now)
+                .unwrap();
+            s.pin([0xa8; 32], &sess.id, &p2, now).unwrap();
+            s.commit(
+                [0xa8; 32],
+                CommitInput {
+                    session: sess.id,
+                    snapshot_id: [0x78; 16],
+                    snapshot_record: p2[0],
+                    root: p2[0],
+                    all_chunks: p2.clone(),
+                    partial: false,
+                    series_id: [0x5e; 16],
+                    retention: None,
+                    logical_bytes: 1,
+                },
+                now,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    dr1.dr.announce();
+    for _ in 0..100 {
+        let n = dr2
+            .dr
+            .with_store(|s, _| Ok(s.list_snapshots(None).unwrap().len()))
+            .await
+            .unwrap();
+        if n == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // DR2 (one disk, no parity) seals the copies, then one shard rots.
+    let p0 = ptrs[0];
+    let seg = dr2
+        .dr
+        .with_store(move |s, now| {
+            s.maybe_seal(now + 60_000).unwrap();
+            Ok(s.segment_of(&p0).unwrap().unwrap())
+        })
+        .await
+        .unwrap();
+    let shard = dr2
+        .data
+        .path()
+        .join("soor/shards")
+        .join(format!("{:02x}", seg.0[0]))
+        .join(format!("{}.0", seg.hex()));
+    let mut bytes = std::fs::read(&shard).unwrap();
+    bytes[200] ^= 0xff;
+    let _ = soor_store::disk::set_immutable(&shard, false);
+    std::fs::write(&shard, &bytes).unwrap();
+    let health = dr2
+        .dr
+        .with_store(move |s, _| Ok(s.verify_segment(seg).unwrap()))
+        .await
+        .unwrap();
+    assert!(!health.readable, "{health:?}");
+
+    // Repaired from DR1.
+    dr2.dr.repair_soon(seg);
+    let mut ok = false;
+    for _ in 0..100 {
+        let p = ptrs.clone();
+        let good = dr2
+            .dr
+            .with_store(move |s, _| Ok(p.iter().all(|c| s.get(c).is_ok_and(|g| g.is_some()))))
+            .await
+            .unwrap();
+        if good {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ok, "every copy readable again");
+    let (copies, old) = dr2
+        .dr
+        .with_store(move |s, _| {
+            let c: Vec<Vec<u8>> = ptrs.iter().map(|p| s.get(p).unwrap().unwrap()).collect();
+            Ok((c, s.sealed_segments().unwrap().contains(&seg)))
+        })
+        .await
+        .unwrap();
+    for ((_, f), c) in chunks.iter().zip(&copies) {
+        assert_eq!(f, c);
+    }
+    assert!(!old, "the broken segment is retired");
+    dr2.stop().await;
+    dr1.stop().await;
+}

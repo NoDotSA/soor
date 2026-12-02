@@ -405,6 +405,7 @@ mod gc;
 mod index_snapshot;
 mod log;
 mod rebuild;
+mod repair;
 mod replica;
 mod retention;
 mod scrub;
@@ -928,6 +929,28 @@ impl Store {
         priority: u8,
         now_ms: u64,
     ) -> Result<Vec<PutResult>, Error> {
+        self.put_inner(chunks, priority, now_ms, false)
+    }
+
+    /// Like [`Store::put_batch`], but writes every copy even when the index
+    /// knows it, and points the index at the new one: for copies whose
+    /// stored bytes were lost and came back from a peer.
+    pub fn replace_copies(
+        &mut self,
+        chunks: &[&[u8]],
+        priority: u8,
+        now_ms: u64,
+    ) -> Result<Vec<PutResult>, Error> {
+        self.put_inner(chunks, priority, now_ms, true)
+    }
+
+    fn put_inner(
+        &mut self,
+        chunks: &[&[u8]],
+        priority: u8,
+        now_ms: u64,
+        replace: bool,
+    ) -> Result<Vec<PutResult>, Error> {
         let slot = check_priority(priority)?;
         let ptrs: Vec<Result<ChunkPtr, soor_core::Error>> =
             chunks.iter().map(|c| ChunkPtr::of_framed(c)).collect();
@@ -945,7 +968,7 @@ impl Store {
         // Only new data needs room; duplicates are acknowledged when full.
         if ptrs
             .iter()
-            .any(|p| p.as_ref().is_ok_and(|p| !known.contains(p)))
+            .any(|p| p.as_ref().is_ok_and(|p| replace || !known.contains(p)))
         {
             self.check_room(priority)?;
         }
@@ -960,7 +983,7 @@ impl Store {
                     continue;
                 }
             };
-            if known.contains(&ptr) || !seen.insert(ptr) {
+            if (known.contains(&ptr) && !replace) || !seen.insert(ptr) {
                 results.push(PutResult::Duplicate(ptr));
                 continue;
             }
