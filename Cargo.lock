@@ -1454,10 +1454,13 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "croner",
+ "getrandom",
  "hex",
  "ignore",
  "jiff",
  "nix",
+ "prost",
+ "redb",
  "serde",
  "serde_json",
  "soor-core",

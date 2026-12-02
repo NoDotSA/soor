@@ -33,4 +33,12 @@ pub enum Error {
     ClockNotConfirmed,
     #[error(transparent)]
     Core(#[from] soor_core::Error),
+    #[error("state database: {0}")]
+    Db(Box<redb::Error>),
+    #[error("the DR rejected {0} chunks")]
+    Rejected(usize),
+    #[error("{0}")]
+    Usage(String),
+    #[error("protocol error: {0}")]
+    Protocol(&'static str),
 }

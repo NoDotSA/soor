@@ -1,0 +1,512 @@
+//! `soor backup`: one snapshot per priority group, high first.
+//!
+//! Per group: open (or resume) an upload session, scan the folders while
+//! asking the DR which chunks it lacks and uploading only those, upload the
+//! catalogue, then the encrypted snapshot record, and commit. A snapshot
+//! exists only after its commit; a crashed run resumes its session and
+//! already-uploaded chunks are skipped by dedup.
+
+use std::collections::HashSet;
+
+use soor_core::catalogue::pb::{NodeId as PbNodeId, SnapshotRecord};
+use soor_core::format::FORMAT_VERSION;
+use soor_core::seal::CompressionMode;
+use soor_core::{ChunkId, KeyRing, Kind, Sealed};
+use soor_proto::MAX_HAVE_IDS;
+use soor_proto::v1::hello_reply::SkewVerdict;
+use soor_proto::v1::{CommitReq, HaveChunksReq, OpenSessionReq, PutChunk, SessionRef};
+use tokio::runtime::Handle;
+
+use crate::Error;
+use crate::client::{self, Backup, Dr};
+use crate::config::{Config, Folder, Priority};
+use crate::db::StateDb;
+use crate::scan::{FileCache, Scanned, Scanner, Sink, Stats};
+use crate::state::StateDir;
+
+/// Plaintext buffered before asking the DR which chunks it needs.
+pub const BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Framed bytes sent per PutChunks call.
+const PUT_BYTES: usize = 32 * 1024 * 1024;
+
+/// What one group's backup did.
+#[derive(Clone, Debug)]
+pub struct GroupReport {
+    pub priority: Priority,
+    pub snapshot_id: [u8; 16],
+    pub stats: Stats,
+    pub partial: bool,
+    /// Data chunks the DR did not have.
+    pub uploaded_chunks: u64,
+    /// Plaintext bytes of those chunks.
+    pub uploaded_bytes: u64,
+    /// Catalogue chunks the DR did not have.
+    pub uploaded_catalogue: u64,
+    pub problems: Vec<(std::path::PathBuf, String)>,
+}
+
+/// Uploads through a session: buffers chunk IDs, asks HaveChunks (which
+/// also pins what the DR has), and seals and sends only what is missing.
+struct Uploader<'a> {
+    rt: Handle,
+    rpc: Backup,
+    addr: String,
+    ring: &'a KeyRing,
+    session: Vec<u8>,
+    /// Every chunk the snapshot references.
+    all: Vec<ChunkId>,
+    seen: HashSet<ChunkId>,
+    data: Vec<(ChunkId, Vec<u8>)>,
+    data_bytes: usize,
+    reuse: Vec<ChunkId>,
+    catalogue: Vec<Sealed>,
+    catalogue_bytes: usize,
+    /// A reused (cached) chunk is not on the DR: the cache cannot be trusted.
+    pub stale_cache: bool,
+    uploaded_chunks: u64,
+    uploaded_bytes: u64,
+    uploaded_catalogue: u64,
+}
+
+impl Uploader<'_> {
+    fn status(&self, s: tonic::Status) -> Error {
+        Error::Dr {
+            addr: self.addr.clone(),
+            status: Box::new(s),
+        }
+    }
+
+    fn track(&mut self, id: ChunkId) -> bool {
+        if self.seen.insert(id) {
+            self.all.push(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Indexes of `ids` the DR does not have; pins the rest to the session.
+    fn missing(&mut self, ids: &[ChunkId]) -> Result<Vec<usize>, Error> {
+        let mut out = Vec::new();
+        for (n, part) in ids.chunks(MAX_HAVE_IDS).enumerate() {
+            let req = HaveChunksReq {
+                ids: part.iter().map(|c| (*c).into()).collect(),
+                session_id: self.session.clone(),
+            };
+            let mut rpc = self.rpc.clone();
+            let r = self
+                .rt
+                .block_on(rpc.have_chunks(req))
+                .map_err(|s| self.status(s))?
+                .into_inner();
+            out.extend(r.missing_idx.iter().map(|i| n * MAX_HAVE_IDS + *i as usize));
+        }
+        Ok(out)
+    }
+
+    fn put(&mut self, frames: Vec<Vec<u8>>) -> Result<(), Error> {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        let send = |batch: &mut Vec<PutChunk>, this: &mut Self| -> Result<(), Error> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let msgs = std::mem::take(batch);
+            let n = msgs.len() as u64;
+            let mut rpc = this.rpc.clone();
+            let r = this
+                .rt
+                .block_on(rpc.put_chunks(tokio_stream::iter(msgs)))
+                .map_err(|s| this.status(s))?
+                .into_inner();
+            if !r.rejected.is_empty() || r.accepted != n {
+                return Err(Error::Rejected(r.rejected.len()));
+            }
+            fault_after_put();
+            Ok(())
+        };
+        for framed in frames {
+            bytes += framed.len();
+            batch.push(PutChunk {
+                framed,
+                priority: 0,
+                session_id: self.session.clone(),
+            });
+            if bytes >= PUT_BYTES {
+                send(&mut batch, self)?;
+                bytes = 0;
+            }
+        }
+        send(&mut batch, self)
+    }
+
+    fn flush_data(&mut self) -> Result<(), Error> {
+        let pending = std::mem::take(&mut self.data);
+        self.data_bytes = 0;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<ChunkId> = pending.iter().map(|(id, _)| *id).collect();
+        let missing = self.missing(&ids)?;
+        let mut frames = Vec::with_capacity(missing.len());
+        for i in missing {
+            if let Some((_, plain)) = pending.get(i) {
+                let s = self.ring.seal(Kind::Data, plain, CompressionMode::Auto)?;
+                self.uploaded_chunks += 1;
+                self.uploaded_bytes += plain.len() as u64;
+                frames.push(s.framed);
+            }
+        }
+        self.put(frames)
+    }
+
+    fn flush_reuse(&mut self) -> Result<(), Error> {
+        let ids = std::mem::take(&mut self.reuse);
+        if !ids.is_empty() && !self.missing(&ids)?.is_empty() {
+            self.stale_cache = true;
+        }
+        Ok(())
+    }
+
+    fn flush_catalogue(&mut self) -> Result<(), Error> {
+        let pending = std::mem::take(&mut self.catalogue);
+        self.catalogue_bytes = 0;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<ChunkId> = pending.iter().map(|s| s.chunk_id).collect();
+        let missing = self.missing(&ids)?;
+        let mut frames = Vec::with_capacity(missing.len());
+        let mut pending: Vec<Option<Sealed>> = pending.into_iter().map(Some).collect();
+        for i in missing {
+            if let Some(s) = pending.get_mut(i).and_then(Option::take) {
+                self.uploaded_catalogue += 1;
+                frames.push(s.framed);
+            }
+        }
+        self.put(frames)
+    }
+
+    /// Sends everything buffered: data first, catalogue last.
+    fn finish(&mut self) -> Result<(), Error> {
+        self.flush_data()?;
+        self.flush_reuse()?;
+        self.flush_catalogue()
+    }
+}
+
+impl Sink for Uploader<'_> {
+    fn data(&mut self, id: ChunkId, plain: Vec<u8>) -> Result<(), Error> {
+        if !self.track(id) {
+            return Ok(());
+        }
+        self.data_bytes += plain.len();
+        self.data.push((id, plain));
+        if self.data_bytes >= BATCH_BYTES || self.data.len() >= MAX_HAVE_IDS {
+            self.flush_data()?;
+        }
+        Ok(())
+    }
+
+    fn reuse(&mut self, ids: &[ChunkId]) -> Result<(), Error> {
+        for id in ids {
+            if self.track(*id) {
+                self.reuse.push(*id);
+            }
+        }
+        if self.reuse.len() >= MAX_HAVE_IDS {
+            self.flush_reuse()?;
+        }
+        Ok(())
+    }
+
+    fn catalogue(&mut self, chunk: Sealed) -> Result<(), Error> {
+        if !self.track(chunk.chunk_id) {
+            return Ok(());
+        }
+        // Catalogue chunks are uploaded only after all data they refer to.
+        self.catalogue_bytes += chunk.framed.len();
+        self.catalogue.push(chunk);
+        if self.catalogue_bytes >= BATCH_BYTES {
+            self.flush_data()?;
+            self.flush_reuse()?;
+            self.flush_catalogue()?;
+        }
+        Ok(())
+    }
+}
+
+fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        nix::unistd::gethostname()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+}
+
+fn random16() -> Result<[u8; 16], Error> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| Error::Core(soor_core::Error::Random))?;
+    Ok(b)
+}
+
+/// More than 1 % of entries could not be read.
+pub fn is_partial(s: &Stats) -> bool {
+    let total = s.files + s.dirs + u64::from(s.skipped);
+    u64::from(s.skipped) * 100 > total
+}
+
+/// Settings for a backup run.
+pub struct Run<'a> {
+    pub cfg: &'a Config,
+    pub state: &'a StateDir,
+    pub db: &'a StateDb,
+    pub ring: &'a KeyRing,
+    pub node: [u8; 32],
+    /// Only these groups (all when empty).
+    pub only: Vec<Priority>,
+}
+
+impl Run<'_> {
+    /// Backs up every group, high priority first.
+    pub async fn run(&self) -> Result<Vec<GroupReport>, Error> {
+        let mut dr = Dr::connect_first(&self.cfg.drs, self.node).await?;
+        let hello = dr.handshake(client::now_ms()).await?;
+        if hello.skew == SkewVerdict::Refuse as i32 {
+            return Err(Error::ClockRefused {
+                skew_ms: hello.skew_ms,
+            });
+        }
+        let mut reports = Vec::new();
+        for (priority, folders) in self.cfg.groups() {
+            if !self.only.is_empty() && !self.only.contains(&priority) {
+                continue;
+            }
+            reports.push(self.group(&mut dr, priority, &folders).await?);
+        }
+        Ok(reports)
+    }
+
+    async fn open_session(&self, dr: &mut Dr, priority: Priority) -> Result<Vec<u8>, Error> {
+        let resume = self.db.session(priority)?;
+        let req = OpenSessionReq {
+            priority: priority.wire(),
+            resume_session_id: resume.map(|r| r.to_vec()).unwrap_or_default(),
+            kind: 0,
+            database_id: vec![],
+        };
+        let r = match dr.rpc.open_session(req).await {
+            Ok(r) => r.into_inner(),
+            Err(s) => return Err(dr.status(s)),
+        };
+        let id: [u8; 16] = r
+            .session_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Protocol("session ID is not 16 bytes"))?;
+        if resume != Some(id) {
+            if let Some(old) = resume {
+                eprintln!(
+                    "soor: previous session {} expired; starting a new one",
+                    hex::encode(old)
+                );
+            }
+            self.db.set_session(priority, Some(id))?;
+        }
+        Ok(r.session_id)
+    }
+
+    async fn group(
+        &self,
+        dr: &mut Dr,
+        priority: Priority,
+        folders: &[&Folder],
+    ) -> Result<GroupReport, Error> {
+        let started_ms = client::now_ms();
+        let session = self.open_session(dr, priority).await?;
+        let mut previous = self.db.load_cache(priority)?;
+        let always_excluded = vec![self.state.path().components().collect()];
+
+        // At most two passes: the second without the cache if it turned out
+        // to reference chunks the DR no longer has.
+        let mut attempt = 0;
+        let (scanned, up) = loop {
+            attempt += 1;
+            let ring = self.ring;
+            let rpc = dr.rpc.clone();
+            let addr = dr.address.clone();
+            let session = session.clone();
+            let prev = std::mem::take(&mut previous);
+            let excluded = always_excluded.clone();
+            let folders: Vec<Folder> = folders.iter().map(|f| (*f).clone()).collect();
+            let default_exclusions = self.cfg.default_exclusions.value;
+            // The scan reads files and blocks on uploads; it runs on a
+            // blocking thread and drives the async client through `rt`.
+            let rt = Handle::current();
+            let result = tokio::task::block_in_place(|| {
+                let mut up = Uploader {
+                    rt,
+                    rpc,
+                    addr,
+                    ring,
+                    session,
+                    all: Vec::new(),
+                    seen: HashSet::new(),
+                    data: Vec::new(),
+                    data_bytes: 0,
+                    reuse: Vec::new(),
+                    catalogue: Vec::new(),
+                    catalogue_bytes: 0,
+                    stale_cache: false,
+                    uploaded_chunks: 0,
+                    uploaded_bytes: 0,
+                    uploaded_catalogue: 0,
+                };
+                let sc = Scanner {
+                    ring,
+                    default_exclusions,
+                    always_excluded: excluded,
+                    previous: &prev,
+                    read_tries: 3,
+                };
+                let refs: Vec<&Folder> = folders.iter().collect();
+                let scanned = sc.scan(&refs, &mut up)?;
+                up.finish()?;
+                Ok::<(Scanned, UploadTotals), Error>((scanned, up.totals()))
+            })?;
+            if result.1.stale_cache && attempt == 1 {
+                self.db.clear_cache(priority)?;
+                previous = FileCache::new();
+                continue;
+            }
+            if result.1.stale_cache {
+                return Err(Error::Protocol(
+                    "chunks vanished from the DR during the backup",
+                ));
+            }
+            break result;
+        };
+
+        // The snapshot record, sealed like a catalogue chunk, goes last.
+        let snapshot_id = random16()?;
+        let stats = scanned.stats;
+        let partial = is_partial(&stats);
+        let record = SnapshotRecord {
+            snapshot_id: snapshot_id.to_vec(),
+            agent: Some(PbNodeId {
+                id: self.node.to_vec(),
+            }),
+            hostname: hostname(),
+            folders: folders
+                .iter()
+                .map(|f| f.path.to_string_lossy().into_owned())
+                .collect(),
+            priority: priority.wire(),
+            started_ms: i64::try_from(started_ms).unwrap_or(i64::MAX),
+            finished_ms: i64::try_from(client::now_ms()).unwrap_or(i64::MAX),
+            root: Some(scanned.root.into()),
+            partial,
+            files: stats.files,
+            logical_bytes: stats.logical_bytes,
+            new_bytes: up.uploaded_bytes,
+            skipped_files: stats.skipped,
+            format_version: u32::from(FORMAT_VERSION),
+            key_id: self.ring.current_key_id(),
+        };
+        let sealed = self.ring.seal_snapshot_record(&record)?;
+        let record_id = sealed.chunk_id;
+        let mut all = up.all;
+        all.push(record_id);
+        let put = PutChunk {
+            framed: sealed.framed,
+            priority: 0,
+            session_id: session.clone(),
+        };
+        match dr.rpc.put_chunks(tokio_stream::iter(vec![put])).await {
+            Ok(r) if r.get_ref().rejected.is_empty() && r.get_ref().accepted == 1 => {}
+            Ok(r) => return Err(Error::Rejected(r.get_ref().rejected.len())),
+            Err(s) => return Err(dr.status(s)),
+        }
+
+        let commit = CommitReq {
+            snapshot_record: Some(record_id.into()),
+            root: Some(scanned.root.into()),
+            all_chunks: all.iter().map(|c| (*c).into()).collect(),
+            session_id: session,
+            snapshot_id: snapshot_id.to_vec(),
+            partial,
+            logical_bytes: stats.logical_bytes,
+        };
+        if let Err(s) = dr.rpc.commit_snapshot(commit).await {
+            return Err(dr.status(s));
+        }
+        self.db.committed(priority, &scanned.cache)?;
+        Ok(GroupReport {
+            priority,
+            snapshot_id,
+            stats,
+            partial,
+            uploaded_chunks: up.uploaded_chunks,
+            uploaded_bytes: up.uploaded_bytes,
+            uploaded_catalogue: up.uploaded_catalogue,
+            problems: scanned.problems,
+        })
+    }
+}
+
+/// Totals an uploader hands back after a scan.
+pub struct UploadTotals {
+    pub all: Vec<ChunkId>,
+    pub stale_cache: bool,
+    pub uploaded_chunks: u64,
+    pub uploaded_bytes: u64,
+    pub uploaded_catalogue: u64,
+}
+
+impl Uploader<'_> {
+    fn totals(self) -> UploadTotals {
+        UploadTotals {
+            all: self.all,
+            stale_cache: self.stale_cache,
+            uploaded_chunks: self.uploaded_chunks,
+            uploaded_bytes: self.uploaded_bytes,
+            uploaded_catalogue: self.uploaded_catalogue,
+        }
+    }
+}
+
+/// Abandons a group's open session on the DR (used by tests and `--reset`).
+pub async fn abort(dr: &mut Dr, session: &[u8]) -> Result<(), Error> {
+    dr.rpc
+        .abort_session(SessionRef {
+            session_id: session.to_vec(),
+        })
+        .await
+        .map(|_| ())
+        .map_err(|s| dr.status(s))
+}
+
+/// Crash-test hook, debug builds only: `SOOR_TEST_ABORT_AFTER_PUTS=n` kills
+/// the process after `n` acknowledged PutChunks calls.
+#[cfg(debug_assertions)]
+fn fault_after_put() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PUTS: AtomicU64 = AtomicU64::new(0);
+    let done = PUTS.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(n) = std::env::var("SOOR_TEST_ABORT_AFTER_PUTS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        && done >= n
+    {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn fault_after_put() {}

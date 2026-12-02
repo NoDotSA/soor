@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 
 use crate::Error;
-use crate::config::{self, Config, Options, Report, Severity, Source};
+use crate::backup;
+use crate::config::{self, Config, Options, Priority, Report, Severity, Source};
+use crate::db::StateDb;
 use crate::setup;
 use crate::state::StateDir;
 
@@ -34,6 +36,14 @@ enum Cmd {
         /// Do not ask for confirmation; fail only if the clocks are too far apart.
         #[arg(long)]
         silent: bool,
+    },
+    /// Back up now: one snapshot per priority group, high first.
+    Backup {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Only these priority groups (high, normal, low).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
     },
     /// Manage the master key.
     Key {
@@ -132,6 +142,7 @@ where
         }
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
         Cmd::Key { cmd } => finish(key(cmd, out)),
+        Cmd::Backup { config, only } => finish(backup(config.as_deref(), &only, out)),
     }
 }
 
@@ -186,6 +197,62 @@ fn init(
             out,
             "master key: missing; run `soor key init` on the first machine, then `soor key import --from <file>` here"
         );
+    }
+    Ok(())
+}
+
+fn backup(path: Option<&Path>, only: &[String], out: &mut dyn Write) -> Result<(), Error> {
+    let cfg = load_config(path)?;
+    let mut groups = Vec::new();
+    for o in only {
+        groups.push(match o.as_str() {
+            "high" => Priority::High,
+            "normal" => Priority::Normal,
+            "low" => Priority::Low,
+            _ => return Err(Error::Usage(format!("unknown priority `{o}`"))),
+        });
+    }
+    let state = StateDir::open(&cfg.state_dir.value)?;
+    let node = state.node_key()?.node_id();
+    let ring = state.key_ring()?;
+    let db = StateDb::open(state.path())?;
+    let run = backup::Run {
+        cfg: &cfg,
+        state: &state,
+        db: &db,
+        ring: &ring,
+        node,
+        only: groups,
+    };
+    let reports = runtime()?.block_on(run.run())?;
+    for r in &reports {
+        let _ = writeln!(
+            out,
+            "{} priority: snapshot {}{}",
+            r.priority.name(),
+            hex::encode(r.snapshot_id),
+            if r.partial { " (partial)" } else { "" }
+        );
+        let _ = writeln!(
+            out,
+            "  {} files, {} bytes; {} unchanged; uploaded {} chunks ({} bytes) and {} catalogue chunks",
+            r.stats.files,
+            r.stats.logical_bytes,
+            r.stats.unchanged,
+            r.uploaded_chunks,
+            r.uploaded_bytes,
+            r.uploaded_catalogue
+        );
+        for (p, why) in &r.problems {
+            let _ = writeln!(out, "  skipped {}: {why}", p.display());
+        }
+        if r.stats.inconsistent > 0 {
+            let _ = writeln!(
+                out,
+                "  {} files changed while being read",
+                r.stats.inconsistent
+            );
+        }
     }
     Ok(())
 }
