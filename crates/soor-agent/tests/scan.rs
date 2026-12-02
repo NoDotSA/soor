@@ -14,8 +14,7 @@ use soor_agent::config::{self, Config, Options};
 use soor_agent::meta;
 use soor_agent::scan::{FileCache, Scanned, Scanner, Sink};
 use soor_core::catalogue::pb::entry::Type;
-use soor_core::seal::CompressionMode;
-use soor_core::{ChunkId, KeyRing, Kind, MasterKey, Sealed};
+use soor_core::{ChunkPtr, KeyRing, Kind, MasterKey, Sealed};
 
 fn ring() -> KeyRing {
     KeyRing::new(MasterKey::from_bytes([9; 32]))
@@ -24,29 +23,32 @@ fn ring() -> KeyRing {
 /// Stores everything, like a DR that has nothing yet.
 #[derive(Default)]
 struct MemSink {
-    chunks: HashMap<ChunkId, Vec<u8>>,
-    data_calls: Vec<ChunkId>,
-    reused: Vec<ChunkId>,
+    chunks: HashMap<ChunkPtr, Vec<u8>>,
+    data_calls: Vec<ChunkPtr>,
+    reused: Vec<ChunkPtr>,
     /// Called with each data chunk (to change files while they are read).
     on_data: Option<Box<dyn FnMut()>>,
     fail_data: bool,
 }
 
 impl Sink for MemSink {
-    fn data(&mut self, id: ChunkId, plain: Vec<u8>) -> Result<(), Error> {
+    fn data(&mut self, chunk: Sealed, plain_len: u32) -> Result<(), Error> {
         if self.fail_data {
             return Err(Error::Unreachable("sink down".into()));
         }
         if let Some(f) = &mut self.on_data {
             f();
         }
-        self.data_calls.push(id);
-        let s = ring().seal(Kind::Data, &plain, CompressionMode::Auto)?;
-        assert_eq!(s.chunk_id, id);
-        self.chunks.insert(id, s.framed);
+        // The scanner hands over the exact sealed copy it references.
+        let header = soor_core::format::parse_framed(&chunk.framed)?;
+        assert_eq!(header.kind, Kind::Data);
+        assert_eq!(header.plain_len, plain_len);
+        assert_eq!(soor_core::storage_hash(&chunk.framed), chunk.storage_hash);
+        self.data_calls.push(chunk.ptr());
+        self.chunks.insert(chunk.ptr(), chunk.framed);
         Ok(())
     }
-    fn reuse(&mut self, ids: &[ChunkId]) -> Result<(), Error> {
+    fn reuse(&mut self, ids: &[ChunkPtr]) -> Result<(), Error> {
         for id in ids {
             assert!(self.chunks.contains_key(id), "reused chunk is not stored");
         }
@@ -54,7 +56,7 @@ impl Sink for MemSink {
         Ok(())
     }
     fn catalogue(&mut self, c: Sealed) -> Result<(), Error> {
-        self.chunks.insert(c.chunk_id, c.framed);
+        self.chunks.insert(c.ptr(), c.framed);
         Ok(())
     }
 }
@@ -69,9 +71,9 @@ enum Node {
 
 /// Reads a whole catalogue back into `path -> node` (paths joined by `/`
 /// below each root entry's name).
-fn materialize(sink: &MemSink, root: &ChunkId) -> BTreeMap<String, Node> {
+fn materialize(sink: &MemSink, root: &ChunkPtr) -> BTreeMap<String, Node> {
     let r = ring();
-    let fetch = |id: &ChunkId| -> Result<Vec<u8>, soor_core::Error> {
+    let fetch = |id: &ChunkPtr| -> Result<Vec<u8>, soor_core::Error> {
         Ok(sink.chunks.get(id).cloned().expect("chunk missing"))
     };
     let mut out = BTreeMap::new();
@@ -89,7 +91,7 @@ fn materialize(sink: &MemSink, root: &ChunkId) -> BTreeMap<String, Node> {
             };
             match Type::try_from(e.r#type).unwrap() {
                 Type::Dir => {
-                    let sub = ChunkId::try_from(e.subtree.as_ref().unwrap()).unwrap();
+                    let sub = ChunkPtr::try_from(e.subtree.as_ref().unwrap()).unwrap();
                     stack.push((path.clone(), sub));
                     out.insert(path, Node::Dir);
                 }
@@ -97,7 +99,7 @@ fn materialize(sink: &MemSink, root: &ChunkId) -> BTreeMap<String, Node> {
                     let refs = r.read_content(&e.content, &e.content_lists, fetch).unwrap();
                     let mut data = Vec::new();
                     for c in refs {
-                        let id = ChunkId::try_from(c.id.as_ref().unwrap()).unwrap();
+                        let id = c.ptr().unwrap().unwrap();
                         let o = r.open(&sink.chunks[&id]).unwrap();
                         assert_eq!(o.plaintext.len(), c.plain_len as usize);
                         assert_eq!(c.offset as usize, data.len());
@@ -454,9 +456,10 @@ fn unix_metadata_is_recorded() {
     let mut sink = MemSink::default();
     let s = scan(&cfg, &mut sink, &FileCache::new());
     let r = ring();
-    let fetch = |id: &ChunkId| -> Result<Vec<u8>, soor_core::Error> { Ok(sink.chunks[id].clone()) };
+    let fetch =
+        |id: &ChunkPtr| -> Result<Vec<u8>, soor_core::Error> { Ok(sink.chunks[id].clone()) };
     let top = r.read_dir(&s.root, fetch).unwrap();
-    let sub = ChunkId::try_from(top[0].subtree.as_ref().unwrap()).unwrap();
+    let sub = ChunkPtr::try_from(top[0].subtree.as_ref().unwrap()).unwrap();
     let e = &r.read_dir(&sub, fetch).unwrap()[0];
     assert_eq!(e.mode & 0o7777, 0o4751);
     assert_eq!(e.uid, nix::unistd::getuid().as_raw());

@@ -43,6 +43,59 @@ impl ChunkId {
     }
 }
 
+/// One exact stored copy of a chunk: its ID and `storage_hash` (BLAKE3 of
+/// the framed bytes). Dedup, restore and cleanup always name a copy, never
+/// just an ID, so a bad copy uploaded under someone else's ID harms no one
+/// else.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChunkPtr {
+    pub id: ChunkId,
+    pub hash: [u8; 32],
+}
+
+impl ChunkPtr {
+    pub const KEY_LEN: usize = 64;
+
+    /// `id || hash`, the index key of the copy.
+    pub fn key(&self) -> [u8; 64] {
+        let mut k = [0u8; 64];
+        k[..32].copy_from_slice(self.id.as_bytes());
+        k[32..].copy_from_slice(&self.hash);
+        k
+    }
+
+    pub fn from_key(k: &[u8; 64]) -> Self {
+        let (id, hash) = k.split_at(32);
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        a.copy_from_slice(id);
+        b.copy_from_slice(hash);
+        Self {
+            id: ChunkId::from_bytes(a),
+            hash: b,
+        }
+    }
+
+    /// The pointer to a framed chunk, after validating its header.
+    pub fn of_framed(framed: &[u8]) -> Result<Self, Error> {
+        let header = parse_framed(framed)?;
+        Ok(Self {
+            id: header.chunk_id,
+            hash: crate::storage_hash(framed),
+        })
+    }
+}
+
+impl std::fmt::Debug for ChunkPtr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ChunkPtr({:?}, ", self.id)?;
+        for b in self.hash.iter().take(8) {
+            write!(f, "{b:02x}")?;
+        }
+        write!(f, "..)")
+    }
+}
+
 impl std::fmt::Debug for ChunkId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ChunkId(")?;

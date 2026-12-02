@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use prost::Message;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
-use soor_core::{ChunkId, format};
+use soor_core::{ChunkId, ChunkPtr};
 use soor_log::hlc::{Clock, Hlc};
 
 pub use crate::Error;
@@ -25,15 +25,20 @@ pub const SEED_SESSION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_BACKUP_SESSIONS: usize = 3;
 pub const PRIORITIES: usize = 3;
 
-const CHUNKS: TableDefinition<[u8; 32], [u8; LOC_LEN]> = TableDefinition::new("chunks");
+/// (chunk ID, storage hash) -> location: every stored copy, so several
+/// copies of one ID can coexist and each is found only by its exact bytes.
+const CHUNKS: TableDefinition<[u8; 64], [u8; LOC_LEN]> = TableDefinition::new("chunk_copies");
 const SEGMENTS: TableDefinition<[u8; 16], [u8; 10]> = TableDefinition::new("segments");
 const SESSIONS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("sessions");
-const PINS: TableDefinition<[u8; 48], ()> = TableDefinition::new("pins");
+/// Keys of the pins, staged and manifest tables: 16-byte owner (session
+/// or snapshot) || chunk ID || storage hash.
+const REF_KEY: usize = 16 + ChunkPtr::KEY_LEN;
+const PINS: TableDefinition<[u8; REF_KEY], ()> = TableDefinition::new("pin_copies");
 const SNAPSHOTS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("snapshots");
 /// (session, chunk): chunk IDs an agent staged for its next commit.
-const STAGED: TableDefinition<[u8; 48], ()> = TableDefinition::new("staged");
+const STAGED: TableDefinition<[u8; REF_KEY], ()> = TableDefinition::new("staged_copies");
 /// (snapshot, chunk): every chunk a committed snapshot references.
-const MANIFESTS: TableDefinition<[u8; 48], ()> = TableDefinition::new("manifest_chunks");
+const MANIFESTS: TableDefinition<[u8; REF_KEY], ()> = TableDefinition::new("manifest_copies");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const META_CLOCK: &str = "clock";
 
@@ -63,8 +68,8 @@ impl Default for StoreConfig {
 /// Outcome for one chunk of a `put_batch`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PutResult {
-    Stored(ChunkId),
-    Duplicate(ChunkId),
+    Stored(ChunkPtr),
+    Duplicate(ChunkPtr),
     Rejected(String),
 }
 
@@ -105,9 +110,9 @@ pub struct SessionInfo {
 pub struct CommitInput {
     pub session: [u8; 16],
     pub snapshot_id: [u8; 16],
-    pub snapshot_record: ChunkId,
-    pub root: ChunkId,
-    pub all_chunks: Vec<ChunkId>,
+    pub snapshot_record: ChunkPtr,
+    pub root: ChunkPtr,
+    pub all_chunks: Vec<ChunkPtr>,
     pub partial: bool,
     pub logical_bytes: u64,
 }
@@ -120,9 +125,9 @@ pub struct SnapshotMeta {
     pub priority: u8,
     pub committed_at: Hlc,
     pub partial: bool,
-    pub root: ChunkId,
+    pub root: ChunkPtr,
     pub logical_bytes: u64,
-    pub snapshot_record: ChunkId,
+    pub snapshot_record: ChunkPtr,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -205,26 +210,31 @@ fn seg_record(state: u8, priority: u8, opened_ms: u64) -> [u8; 10] {
 
 /// `(16-byte prefix, chunk)` key used by the pins, staged and manifest
 /// tables.
-fn pin_key(prefix: &[u8; 16], chunk: &ChunkId) -> [u8; 48] {
-    let mut k = [0u8; 48];
+fn pin_key(prefix: &[u8; 16], chunk: &ChunkPtr) -> [u8; REF_KEY] {
+    let mut k = [0u8; REF_KEY];
     k[..16].copy_from_slice(prefix);
-    k[16..].copy_from_slice(chunk.as_bytes());
+    k[16..].copy_from_slice(&chunk.key());
     k
 }
 
 /// All keys starting with `prefix`.
-fn prefix_range(prefix: &[u8; 16]) -> std::ops::RangeInclusive<[u8; 48]> {
-    let mut lo = [0u8; 48];
+fn prefix_range(prefix: &[u8; 16]) -> std::ops::RangeInclusive<[u8; REF_KEY]> {
+    let mut lo = [0u8; REF_KEY];
     lo[..16].copy_from_slice(prefix);
-    let mut hi = [0xffu8; 48];
+    let mut hi = [0xffu8; REF_KEY];
     hi[..16].copy_from_slice(prefix);
     lo..=hi
 }
 
-fn chunk_of(key: &[u8; 48]) -> ChunkId {
-    let mut b = [0u8; 32];
-    b.copy_from_slice(key.get(16..).unwrap_or(&[0; 32]));
-    ChunkId::from_bytes(b)
+fn chunk_of(key: &[u8; REF_KEY]) -> ChunkPtr {
+    ChunkPtr::from_key(&arr(key, 16))
+}
+
+fn ptr_of(e: &Entry) -> ChunkPtr {
+    ChunkPtr {
+        id: e.chunk_id,
+        hash: e.storage_hash,
+    }
 }
 
 fn random16() -> Result<[u8; 16], Error> {
@@ -248,9 +258,9 @@ fn decode_session(bytes: &[u8]) -> Result<SessionRecord, Error> {
 
 fn to_meta(p: &PbSnapshotMeta) -> Result<SnapshotMeta, Error> {
     let bad = || Error::Corrupt("malformed snapshot metadata");
-    let id = |c: &Option<soor_core::catalogue::pb::ChunkId>| {
+    let id = |c: &Option<soor_core::catalogue::pb::ChunkPtr>| {
         c.as_ref()
-            .and_then(|c| ChunkId::try_from(c).ok())
+            .and_then(|c| ChunkPtr::try_from(c).ok())
             .ok_or_else(bad)
     };
     Ok(SnapshotMeta {
@@ -384,7 +394,7 @@ impl Store {
     }
 
     /// Adds index entries for chunks found in a segment that the index does
-    /// not know yet (first copy wins).
+    /// not know yet (each exact copy is indexed once).
     fn index_entries(
         &mut self,
         seg: SegmentId,
@@ -397,11 +407,9 @@ impl Store {
         {
             let mut t = tx.open_table(CHUNKS)?;
             for e in entries {
-                if t.get(e.chunk_id.as_bytes())?.is_none() {
-                    t.insert(
-                        e.chunk_id.as_bytes(),
-                        encode_loc(seg, e, stamp.wall_ms, priority),
-                    )?;
+                let key = ptr_of(e).key();
+                if t.get(&key)?.is_none() {
+                    t.insert(&key, encode_loc(seg, e, stamp.wall_ms, priority))?;
                 }
             }
         }
@@ -480,7 +488,7 @@ impl Store {
             let mut t = tx.open_table(CHUNKS)?;
             for (seg, e) in pending.iter() {
                 t.insert(
-                    e.chunk_id.as_bytes(),
+                    &ptr_of(e).key(),
                     encode_loc(*seg, e, stamp.wall_ms, priority),
                 )?;
             }
@@ -492,6 +500,8 @@ impl Store {
     }
 
     /// Validates and stores framed chunks. Returns after they are durable.
+    /// A copy is a duplicate only if exactly those bytes are stored; another
+    /// copy of the same chunk ID is stored next to it.
     pub fn put_batch(
         &mut self,
         chunks: &[&[u8]],
@@ -499,15 +509,15 @@ impl Store {
         now_ms: u64,
     ) -> Result<Vec<PutResult>, Error> {
         let slot = check_priority(priority)?;
-        let known: HashSet<ChunkId> = {
+        let ptrs: Vec<Result<ChunkPtr, soor_core::Error>> =
+            chunks.iter().map(|c| ChunkPtr::of_framed(c)).collect();
+        let known: HashSet<ChunkPtr> = {
             let tx = self.db.begin_read()?;
             let t = tx.open_table(CHUNKS)?;
             let mut s = HashSet::new();
-            for c in chunks {
-                if let Ok(h) = format::parse_framed(c)
-                    && t.get(h.chunk_id.as_bytes())?.is_some()
-                {
-                    s.insert(h.chunk_id);
+            for p in ptrs.iter().flatten() {
+                if t.get(&p.key())?.is_some() {
+                    s.insert(*p);
                 }
             }
             s
@@ -515,17 +525,16 @@ impl Store {
         let mut seen = HashSet::new();
         let mut pending = Vec::new();
         let mut results = Vec::with_capacity(chunks.len());
-        for c in chunks {
-            let header = match format::parse_framed(c) {
-                Ok(h) => h,
+        for (c, ptr) in chunks.iter().zip(ptrs) {
+            let ptr = match ptr {
+                Ok(p) => p,
                 Err(e) => {
                     results.push(PutResult::Rejected(e.to_string()));
                     continue;
                 }
             };
-            let id = header.chunk_id;
-            if known.contains(&id) || !seen.insert(id) {
-                results.push(PutResult::Duplicate(id));
+            if known.contains(&ptr) || !seen.insert(ptr) {
+                results.push(PutResult::Duplicate(ptr));
                 continue;
             }
             let max = self.cfg.segment_max_bytes;
@@ -541,7 +550,7 @@ impl Store {
             let seg = self.writer_for(slot, priority, now_ms)?;
             let entry = seg.writer.append(c)?;
             pending.push((seg.writer.id(), entry));
-            results.push(PutResult::Stored(id));
+            results.push(PutResult::Stored(ptr));
         }
         self.flush(slot, &mut pending, priority, now_ms)?;
         self.maybe_seal(now_ms)?;
@@ -564,20 +573,37 @@ impl Store {
         Ok(())
     }
 
-    pub fn has(&self, ids: &[ChunkId]) -> Result<Vec<bool>, Error> {
+    /// Whether exactly these copies are stored.
+    pub fn has(&self, ptrs: &[ChunkPtr]) -> Result<Vec<bool>, Error> {
         let tx = self.db.begin_read()?;
         let t = tx.open_table(CHUNKS)?;
-        ids.iter()
-            .map(|id| Ok(t.get(id.as_bytes())?.is_some()))
+        ptrs.iter()
+            .map(|p| Ok(t.get(&p.key())?.is_some()))
             .collect()
     }
 
-    /// Reads one framed chunk, verifying its storage hash.
-    pub fn get(&self, id: &ChunkId) -> Result<Option<Vec<u8>>, Error> {
+    /// How many copies of one chunk ID are stored (diagnostics).
+    pub fn copies_of(&self, id: &ChunkId) -> Result<usize, Error> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(CHUNKS)?;
+        let mut lo = [0u8; 64];
+        lo[..32].copy_from_slice(id.as_bytes());
+        let mut hi = [0xffu8; 64];
+        hi[..32].copy_from_slice(id.as_bytes());
+        let mut n = 0;
+        for row in t.range(lo..=hi)? {
+            row?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Reads exactly this copy, verifying its storage hash.
+    pub fn get(&self, ptr: &ChunkPtr) -> Result<Option<Vec<u8>>, Error> {
         let loc = {
             let tx = self.db.begin_read()?;
             let t = tx.open_table(CHUNKS)?;
-            match t.get(id.as_bytes())? {
+            match t.get(&ptr.key())? {
                 Some(v) => decode_loc(&v.value()),
                 None => return Ok(None),
             }
@@ -622,10 +648,10 @@ impl Store {
     }
 
     /// The segment a chunk lives in (for tests and diagnostics).
-    pub fn segment_of(&self, id: &ChunkId) -> Result<Option<SegmentId>, Error> {
+    pub fn segment_of(&self, ptr: &ChunkPtr) -> Result<Option<SegmentId>, Error> {
         let tx = self.db.begin_read()?;
         let t = tx.open_table(CHUNKS)?;
-        Ok(t.get(id.as_bytes())?.map(|v| loc_segment(&v.value())))
+        Ok(t.get(&ptr.key())?.map(|v| loc_segment(&v.value())))
     }
 
     // ---- sessions ------------------------------------------------------------
@@ -738,7 +764,7 @@ impl Store {
         &mut self,
         agent: [u8; 32],
         id: &[u8; 16],
-        chunks: &[ChunkId],
+        chunks: &[ChunkPtr],
         now_ms: u64,
     ) -> Result<(), Error> {
         self.touch_session(agent, id, now_ms)?;
@@ -769,7 +795,7 @@ impl Store {
         &mut self,
         agent: [u8; 32],
         session: &[u8; 16],
-        ids: &[ChunkId],
+        ids: &[ChunkPtr],
         reset: bool,
         now_ms: u64,
     ) -> Result<(), Error> {
@@ -880,7 +906,7 @@ impl Store {
             let (mut missing, mut has_record, mut has_root) = (0usize, false, false);
             for row in staged.range(prefix_range(&input.session))? {
                 let id = chunk_of(&row?.0.value());
-                if chunks.get(id.as_bytes())?.is_none() {
+                if chunks.get(&id.key())?.is_none() {
                     missing += 1;
                     continue;
                 }
@@ -911,7 +937,7 @@ impl Store {
     }
 
     /// Every chunk a committed snapshot references, in ID order.
-    pub fn manifest(&self, snapshot_id: &[u8; 16]) -> Result<Option<Vec<ChunkId>>, Error> {
+    pub fn manifest(&self, snapshot_id: &[u8; 16]) -> Result<Option<Vec<ChunkPtr>>, Error> {
         let tx = self.db.begin_read()?;
         if tx.open_table(SNAPSHOTS)?.get(snapshot_id)?.is_none() {
             return Ok(None);

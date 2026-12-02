@@ -9,6 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .extern_path(".soor.v1.ChunkId", "::soor_core::catalogue::pb::ChunkId")
         .extern_path(".soor.v1.NodeId", "::soor_core::catalogue::pb::NodeId")
+        .extern_path(".soor.v1.ChunkPtr", "::soor_core::catalogue::pb::ChunkPtr")
         .compile_fds(fds)?;
     Ok(())
 }

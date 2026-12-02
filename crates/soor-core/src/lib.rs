@@ -15,7 +15,7 @@ pub mod seal;
 pub mod secret_file;
 
 pub use error::Error;
-pub use format::{ChunkId, Compression, Kind};
+pub use format::{ChunkId, ChunkPtr, Compression, Kind};
 pub use keys::{KeyRing, MasterKey};
 pub use node::NodeKey;
 pub use seal::{Opened, Sealed};

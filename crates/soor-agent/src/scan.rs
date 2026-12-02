@@ -2,8 +2,10 @@
 //!
 //! Directories are processed depth first: a directory's tree is sealed once
 //! all its children are, so catalogue chunks are produced bottom-up and the
-//! root tree comes last. File data goes to a [`Sink`] as plaintext with its
-//! chunk ID; the sink decides what to upload.
+//! root tree comes last. Each data chunk is sealed here (sealing is
+//! deterministic) so its exact stored bytes and their hash are known before
+//! the DR is asked whether it holds that copy; the [`Sink`] decides what to
+//! upload.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, Metadata};
@@ -12,7 +14,8 @@ use std::path::{Path, PathBuf};
 use ignore::gitignore::Gitignore;
 use soor_core::catalogue::pb::{ChunkRef, Entry, entry::Type};
 use soor_core::chunker::{CdcStream, Cut, FixedStream};
-use soor_core::{ChunkId, KeyRing, Sealed};
+use soor_core::seal::CompressionMode;
+use soor_core::{ChunkPtr, KeyRing, Kind, Sealed};
 
 use crate::Error;
 use crate::config::{Chunking, Folder};
@@ -20,12 +23,12 @@ use crate::meta::{self, Names, Stamp};
 
 /// Where chunks go. Implemented by the uploader and by tests.
 pub trait Sink {
-    /// A data chunk, by ID and plaintext. The sink seals and uploads it only
-    /// if the DR does not have it yet.
-    fn data(&mut self, id: ChunkId, plain: Vec<u8>) -> Result<(), Error>;
-    /// Data chunks referenced by an unchanged file; they must already be on
-    /// the DR.
-    fn reuse(&mut self, ids: &[ChunkId]) -> Result<(), Error>;
+    /// A sealed data chunk of `plain_len` plaintext bytes. The sink uploads
+    /// it only if the DR does not hold exactly this copy.
+    fn data(&mut self, chunk: Sealed, plain_len: u32) -> Result<(), Error>;
+    /// Data chunks referenced by an unchanged file; exactly these copies
+    /// must already be on the DR.
+    fn reuse(&mut self, ptrs: &[ChunkPtr]) -> Result<(), Error>;
     /// A sealed catalogue chunk (tree or chunk list).
     fn catalogue(&mut self, chunk: Sealed) -> Result<(), Error>;
 }
@@ -55,7 +58,7 @@ pub struct Stats {
 
 /// Result of scanning one snapshot group.
 pub struct Scanned {
-    pub root: ChunkId,
+    pub root: ChunkPtr,
     pub stats: Stats,
     /// File records for the next run (store them only after a commit).
     pub cache: FileCache,
@@ -298,20 +301,25 @@ impl Walk<'_, '_> {
 
     fn file(&mut self, path: &Path, name: Vec<u8>, m: &Metadata) -> Result<Option<Entry>, Error> {
         let stamp = meta::stamp(m);
+        // A cached file is reused only if every reference names an exact
+        // copy (records from older versions without hashes are re-read).
         let cached = self
             .sc
             .previous
             .get(path)
             .filter(|c| c.stamp == stamp)
-            .cloned();
-        let (refs, inconsistent, stamp) = match cached {
-            Some(c) => {
-                let ids: Vec<ChunkId> = c
+            .and_then(|c| {
+                let ptrs: Option<Vec<ChunkPtr>> = c
                     .refs
                     .iter()
-                    .filter_map(|r| r.id.as_ref().and_then(|i| ChunkId::try_from(i).ok()))
-                    .collect();
-                self.sink.reuse(&ids)?;
+                    .filter_map(|r| r.ptr().transpose())
+                    .collect::<Result<_, _>>()
+                    .ok();
+                ptrs.map(|p| (c.clone(), p))
+            });
+        let (refs, inconsistent, stamp) = match cached {
+            Some((c, ptrs)) => {
+                self.sink.reuse(&ptrs)?;
                 self.stats.unchanged += 1;
                 (c.refs, c.inconsistent, stamp)
             }
@@ -403,14 +411,19 @@ impl Walk<'_, '_> {
                 Ok(c) => c,
                 Err(e) => return Ok(Err(std::io::Error::other(e))),
             };
-            let id = self.sc.ring.chunk_id(&plain);
+            let plain_len = u32::try_from(plain.len()).map_err(|_| Error::InvalidConfig)?;
+            let sealed = self
+                .sc
+                .ring
+                .seal(Kind::Data, &plain, CompressionMode::Auto)?;
             refs.push(ChunkRef {
-                id: Some(id.into()),
-                plain_len: u32::try_from(plain.len()).map_err(|_| Error::InvalidConfig)?,
+                id: Some(sealed.chunk_id.into()),
+                plain_len,
                 offset: cut.offset as u64,
                 hole: false,
+                hash: sealed.storage_hash.to_vec(),
             });
-            self.sink.data(id, plain)?;
+            self.sink.data(sealed, plain_len)?;
         }
         Ok(Ok(refs))
     }

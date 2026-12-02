@@ -18,7 +18,13 @@ fn dir(name: &[u8]) -> Entry {
         name: name.to_vec(),
         r#type: Type::Dir as i32,
         mode: 0o755,
-        subtree: Some(soor_core::ChunkId::from_bytes([0xbb; 32]).into()),
+        subtree: Some(
+            soor_core::ChunkPtr {
+                id: soor_core::ChunkId::from_bytes([0xbb; 32]),
+                hash: [0xbc; 32],
+            }
+            .into(),
+        ),
         ..Default::default()
     }
 }
@@ -31,6 +37,7 @@ fn file(name: &[u8], id: u8, len: u32) -> Entry {
         content: vec![ChunkRef {
             id: Some(soor_core::ChunkId::from_bytes([id; 32]).into()),
             plain_len: len,
+            hash: vec![0xbb; 32],
             ..Default::default()
         }],
         ..Default::default()
@@ -59,13 +66,35 @@ fn field_numbers_are_locked() {
         continuation: false,
         entries: vec![file(b"f", 0xaa, 5)],
     };
-    // ChunkRef = id (#1, ChunkId{id #1: 32 bytes}) + plain_len (#2)
-    let chunk_ref = format!("0a220a20{}1005", "aa".repeat(32));
-    // Entry = name (#1) + size (#11) + content (#12, 0x26 = 38 bytes)
-    let entry = format!("0a01665805{}{chunk_ref}", "6226");
+    // ChunkRef = id (#1, ChunkId{id #1: 32 bytes}) + plain_len (#2) + hash (#5)
+    let chunk_ref = format!("0a220a20{}10052a20{}", "aa".repeat(32), "bb".repeat(32));
+    // Entry = name (#1) + size (#11) + content (#12, 0x48 = 72 bytes)
+    let entry = format!("0a01665805{}{chunk_ref}", "6248");
     assert_eq!(
         hex::encode(catalogue::encode_tree_unchecked(&t)),
-        format!("0a2d{entry}")
+        format!("0a4f{entry}")
+    );
+
+    // SnapshotRecord.root = #16 (tag 0x82 0x01), a ChunkPtr
+    let r = SnapshotRecord {
+        snapshot_id: vec![1; 16],
+        root: Some(
+            soor_core::ChunkPtr {
+                id: soor_core::ChunkId::from_bytes([0xcc; 32]),
+                hash: [0xdd; 32],
+            }
+            .into(),
+        ),
+        ..Default::default()
+    };
+    assert_eq!(
+        hex::encode(catalogue::encode_snapshot_record(&r)),
+        format!(
+            "0a10{}8201460a220a20{}1220{}",
+            "01".repeat(16),
+            "cc".repeat(32),
+            "dd".repeat(32)
+        )
     );
 
     // SnapshotRecord: snapshot_id #1, priority #5, partial #9, format_version #14, key_id #15
@@ -116,6 +145,7 @@ fn round_trip_all_entry_kinds() {
                     plain_len: 1 << 20,
                     offset: 1 << 20,
                     hole: false,
+                    hash: vec![4; 32],
                 },
             ],
             xattrs: vec![pb::Xattr {
@@ -179,9 +209,24 @@ fn invalid_trees_are_rejected() {
     reject(vec![Entry {
         name: b"a".to_vec(),
         r#type: Type::Dir as i32,
-        subtree: Some(pb::ChunkId { id: vec![1; 31] }),
+        subtree: Some(pb::ChunkPtr {
+            id: Some(pb::ChunkId { id: vec![1; 31] }),
+            hash: vec![0; 32],
+        }),
         ..Default::default()
     }]); // chunk ID of wrong length
+    reject(vec![Entry {
+        name: b"a".to_vec(),
+        r#type: Type::Dir as i32,
+        subtree: Some(pb::ChunkPtr {
+            id: Some(pb::ChunkId { id: vec![1; 32] }),
+            hash: vec![0; 31],
+        }),
+        ..Default::default()
+    }]); // hash of wrong length
+    let mut data_without_hash = file(b"a", 1, 10);
+    data_without_hash.content[0].hash.clear();
+    reject(vec![data_without_hash]); // data ref must name its copy
     let mut hole_with_id = file(b"a", 1, 10);
     hole_with_id.content[0].hole = true;
     reject(vec![hole_with_id]); // hole must have no id
@@ -231,7 +276,7 @@ fn trees_and_records_seal_as_catalogue_chunks() {
         snapshot_id: vec![7; 16],
         hostname: "web1".into(),
         folders: vec!["/home/app1".into()],
-        root: Some(sealed.chunk_id.into()),
+        root: Some(sealed.ptr().into()),
         format_version: 1,
         key_id: 1,
         ..Default::default()

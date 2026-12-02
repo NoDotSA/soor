@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use soor_core::catalogue::pb::{ChunkId as PbChunkId, NodeId as PbNodeId};
-use soor_core::{ChunkId, KeyRing, Kind, MasterKey, seal::CompressionMode};
+use soor_core::catalogue::pb::{ChunkId as PbChunkId, ChunkPtr as PbChunkPtr, NodeId as PbNodeId};
+use soor_core::{ChunkId, ChunkPtr, KeyRing, Kind, MasterKey, seal::CompressionMode};
 use soor_dr::{Dr, Error, Now};
 use soor_proto::v1::backup_client::BackupClient;
 use soor_proto::v1::hello::Role;
@@ -103,7 +103,7 @@ fn clock() -> Arc<AtomicU64> {
     Arc::new(AtomicU64::new(T0))
 }
 
-fn chunk(n: u32) -> (ChunkId, Vec<u8>) {
+fn chunk(n: u32) -> (ChunkPtr, Vec<u8>) {
     let s = KeyRing::new(MasterKey::from_bytes([3; 32]))
         .seal(
             Kind::Data,
@@ -111,10 +111,10 @@ fn chunk(n: u32) -> (ChunkId, Vec<u8>) {
             CompressionMode::Never,
         )
         .unwrap();
-    (s.chunk_id, s.framed)
+    (s.ptr(), s.framed)
 }
 
-fn pb(ids: &[ChunkId]) -> Vec<PbChunkId> {
+fn pb(ids: &[ChunkPtr]) -> Vec<PbChunkPtr> {
     ids.iter().map(|c| (*c).into()).collect()
 }
 
@@ -166,9 +166,9 @@ async fn put(c: &mut Client, session: &[u8], frames: Vec<Vec<u8>>) -> (u64, Vec<
     (r.accepted, r.rejected)
 }
 
-async fn missing(c: &mut Client, session: &[u8], ids: &[ChunkId]) -> Vec<u32> {
+async fn missing(c: &mut Client, session: &[u8], ids: &[ChunkPtr]) -> Vec<u32> {
     c.have_chunks(HaveChunksReq {
-        ids: pb(ids),
+        chunks: pb(ids),
         session_id: session.to_vec(),
     })
     .await
@@ -177,21 +177,21 @@ async fn missing(c: &mut Client, session: &[u8], ids: &[ChunkId]) -> Vec<u32> {
     .missing_idx
 }
 
-async fn fetch(c: &mut Client, ids: &[ChunkId]) -> Vec<(ChunkId, Option<Vec<u8>>)> {
+async fn fetch(c: &mut Client, ids: &[ChunkPtr]) -> Vec<(ChunkPtr, Option<Vec<u8>>)> {
     let mut s = c
-        .get_chunks(GetChunksReq { ids: pb(ids) })
+        .get_chunks(GetChunksReq { chunks: pb(ids) })
         .await
         .unwrap()
         .into_inner();
     let mut out = Vec::new();
     while let Some(g) = s.message().await.unwrap() {
-        let id = ChunkId::try_from(g.id.as_ref().unwrap()).unwrap();
+        let id = ChunkPtr::try_from(g.chunk.as_ref().unwrap()).unwrap();
         out.push((id, (!g.missing).then_some(g.framed)));
     }
     out
 }
 
-fn commit_req(session: &[u8], snapshot: u8, all: &[ChunkId]) -> CommitReq {
+fn commit_req(session: &[u8], snapshot: u8, all: &[ChunkPtr]) -> CommitReq {
     CommitReq {
         snapshot_record: Some(all[0].into()),
         root: Some(all[1].into()),
@@ -295,7 +295,7 @@ async fn upload_dedup_commit_list_fetch() {
     let s = open(&mut c, 1).await;
 
     let chunks: Vec<_> = (0..100).map(chunk).collect();
-    let ids: Vec<ChunkId> = chunks.iter().map(|c| c.0).collect();
+    let ids: Vec<ChunkPtr> = chunks.iter().map(|c| c.0).collect();
     assert_eq!(
         missing(&mut c, &s, &ids).await,
         (0..100).collect::<Vec<u32>>()
@@ -358,7 +358,7 @@ async fn upload_dedup_commit_list_fetch() {
     // The commit closed the session.
     let e = c
         .have_chunks(HaveChunksReq {
-            ids: pb(&ids[..1]),
+            chunks: pb(&ids[..1]),
             session_id: s.clone(),
         })
         .await
@@ -416,14 +416,14 @@ async fn bad_requests_are_refused() {
     let ids = vec![chunk(1).0; soor_proto::MAX_HAVE_IDS + 1];
     let e = c
         .have_chunks(HaveChunksReq {
-            ids: pb(&ids),
+            chunks: pb(&ids),
             session_id: s.clone(),
         })
         .await
         .unwrap_err();
     assert_eq!(soor_error(&e), Some(errors::TOO_MANY_IDS));
     let e = c
-        .get_chunks(GetChunksReq { ids: pb(&ids) })
+        .get_chunks(GetChunksReq { chunks: pb(&ids) })
         .await
         .unwrap_err();
     assert_eq!(soor_error(&e), Some(errors::TOO_MANY_IDS));
@@ -431,7 +431,7 @@ async fn bad_requests_are_refused() {
     // HaveChunks and PutChunks need a session.
     let e = c
         .have_chunks(HaveChunksReq {
-            ids: pb(&ids[..1]),
+            chunks: pb(&ids[..1]),
             session_id: vec![],
         })
         .await
@@ -444,7 +444,7 @@ async fn bad_requests_are_refused() {
     tampered.1[0] ^= 1;
     let (accepted, rejected) = put(&mut c, &s, vec![good.1.clone(), tampered.1]).await;
     assert_eq!(accepted, 1);
-    assert_eq!(rejected, pb(&[tampered.0]));
+    assert_eq!(rejected, pb_ids(&[tampered.0.id]));
 
     // Garbage too short to name a chunk fails the stream.
     let e = c
@@ -461,7 +461,7 @@ async fn bad_requests_are_refused() {
     let mut o = client(srv.addr, Some(OTHER)).await;
     let e = o
         .have_chunks(HaveChunksReq {
-            ids: pb(&[good.0]),
+            chunks: pb(&[good.0]),
             session_id: s.clone(),
         })
         .await
@@ -496,7 +496,7 @@ async fn everything_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let clk = clock();
     let chunks: Vec<_> = (0..10).map(chunk).collect();
-    let ids: Vec<ChunkId> = chunks.iter().map(|c| c.0).collect();
+    let ids: Vec<ChunkPtr> = chunks.iter().map(|c| c.0).collect();
 
     let srv = Server::start(dir.path(), &clk).await;
     let mut c = client(srv.addr, Some(AGENT)).await;
@@ -564,7 +564,7 @@ async fn agent_killed_mid_upload_resumes_after_dr_restart() {
     let dir = tempfile::tempdir().unwrap();
     let clk = clock();
     let chunks: Vec<_> = (0..100).map(chunk).collect();
-    let ids: Vec<ChunkId> = chunks.iter().map(|c| c.0).collect();
+    let ids: Vec<ChunkPtr> = chunks.iter().map(|c| c.0).collect();
 
     let srv = Server::start(dir.path(), &clk).await;
     let mut c = client(srv.addr, Some(AGENT)).await;
@@ -650,7 +650,7 @@ async fn maintenance_seals_segments_and_expires_sessions() {
     srv.dr.maintain(true).await.unwrap();
     let e = c
         .have_chunks(HaveChunksReq {
-            ids: pb(&[chunk(1).0]),
+            chunks: pb(&[chunk(1).0]),
             session_id: s,
         })
         .await
@@ -701,7 +701,7 @@ async fn one_stream_one_session_and_wire_size_limit() {
     big.resize(soor_proto::MAX_FRAMED_ON_WIRE + 1, 0);
     let (accepted, rejected) = put(&mut c, &s1, vec![big, chunk(6).1]).await;
     assert_eq!(accepted, 1);
-    assert_eq!(rejected, pb(&[big_id]));
+    assert_eq!(rejected, pb_ids(&[big_id.id]));
     srv.stop().await;
 }
 
@@ -713,12 +713,12 @@ async fn manifests_are_staged_in_parts_before_the_commit() {
     let mut c = client(srv.addr, Some(AGENT)).await;
     let s = open(&mut c, 1).await;
     let chunks: Vec<_> = (0..30).map(chunk).collect();
-    let ids: Vec<ChunkId> = chunks.iter().map(|c| c.0).collect();
+    let ids: Vec<ChunkPtr> = chunks.iter().map(|c| c.0).collect();
     put(&mut c, &s, chunks.iter().map(|c| c.1.clone()).collect()).await;
 
-    let part = |ids: &[ChunkId], reset: bool, session: &[u8]| ManifestPart {
+    let part = |ids: &[ChunkPtr], reset: bool, session: &[u8]| ManifestPart {
         session_id: session.to_vec(),
-        ids: pb(ids),
+        chunks: pb(ids),
         reset,
     };
     // Something staged by an earlier, crashed run is dropped by the reset.
@@ -755,7 +755,7 @@ async fn staging_is_checked() {
     let s2 = open(&mut c, 1).await;
     let part = |n: usize, session: &[u8]| ManifestPart {
         session_id: session.to_vec(),
-        ids: pb(&vec![chunk(1).0; n]),
+        chunks: pb(&vec![chunk(1).0; n]),
         reset: false,
     };
 
@@ -784,5 +784,67 @@ async fn staging_is_checked() {
         .await
         .unwrap_err();
     assert_eq!(soor_error(&e), Some(errors::SESSION_UNKNOWN));
+    srv.stop().await;
+}
+
+/// Chunk IDs as the DR reports rejected frames.
+fn pb_ids(ids: &[ChunkId]) -> Vec<PbChunkId> {
+    ids.iter().map(|c| (*c).into()).collect()
+}
+
+#[tokio::test]
+async fn a_hostile_agent_cannot_poison_dedup() {
+    let dir = tempfile::tempdir().unwrap();
+    let clk = clock();
+    let srv = Server::start(dir.path(), &clk).await;
+    let (real, framed) = chunk(7);
+    let mut bad = framed.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x55;
+    let bad_ptr = ChunkPtr::of_framed(&bad).unwrap();
+    assert_eq!(bad_ptr.id, real.id);
+
+    // The attacker, holding the cluster key, uploads garbage under the ID.
+    let mut evil = client(srv.addr, Some(OTHER)).await;
+    let se = open(&mut evil, 1).await;
+    assert_eq!(put(&mut evil, &se, vec![bad.clone()]).await.0, 1);
+
+    // The honest agent asks for its exact copy: missing, so it uploads it.
+    let mut c = client(srv.addr, Some(AGENT)).await;
+    let s = open(&mut c, 1).await;
+    assert_eq!(missing(&mut c, &s, &[real]).await, [0]);
+    assert_eq!(put(&mut c, &s, vec![framed.clone()]).await.0, 1);
+    assert!(missing(&mut c, &s, &[real]).await.is_empty());
+
+    // Each pointer gets exactly its own copy back.
+    let got = fetch(&mut c, &[real, bad_ptr]).await;
+    assert_eq!(got[0], (real, Some(framed)));
+    assert_eq!(got[1], (bad_ptr, Some(bad)));
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn agents_cannot_upload_dr_written_chunk_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let clk = clock();
+    let srv = Server::start(dir.path(), &clk).await;
+    let mut c = client(srv.addr, Some(AGENT)).await;
+    let s = open(&mut c, 1).await;
+    let ring = KeyRing::new(MasterKey::from_bytes([3; 32]));
+    let index = ring
+        .seal(Kind::IndexSnapshot, b"index", CompressionMode::Never)
+        .unwrap();
+    let log = ring
+        .seal(Kind::Log, b"log", CompressionMode::Never)
+        .unwrap();
+    let (accepted, rejected) = put(
+        &mut c,
+        &s,
+        vec![index.framed.clone(), chunk(1).1, log.framed.clone()],
+    )
+    .await;
+    assert_eq!(accepted, 1);
+    assert_eq!(rejected, pb_ids(&[index.chunk_id, log.chunk_id]));
+    assert_eq!(missing(&mut c, &s, &[index.ptr(), log.ptr()]).await, [0, 1]);
     srv.stop().await;
 }

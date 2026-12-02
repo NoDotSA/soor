@@ -9,7 +9,7 @@ use prost::Message;
 
 use crate::format::MAX_PLAIN_LEN;
 use crate::seal::{CompressionMode, Sealed};
-use crate::{ChunkId, Error, KeyRing, Kind};
+use crate::{ChunkId, ChunkPtr, Error, KeyRing, Kind};
 
 /// Generated protobuf types (package `soor.v1`).
 #[allow(
@@ -46,6 +46,47 @@ impl TryFrom<&pb::ChunkId> for ChunkId {
     }
 }
 
+impl From<ChunkPtr> for pb::ChunkPtr {
+    fn from(p: ChunkPtr) -> Self {
+        Self {
+            id: Some(p.id.into()),
+            hash: p.hash.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<&pb::ChunkPtr> for ChunkPtr {
+    type Error = Error;
+    fn try_from(p: &pb::ChunkPtr) -> Result<Self, Error> {
+        let id =
+            p.id.as_ref()
+                .ok_or(Error::InvalidCatalogue("chunk pointer without an ID"))
+                .and_then(ChunkId::try_from)?;
+        let hash = <[u8; 32]>::try_from(p.hash.as_slice())
+            .map_err(|_| Error::InvalidCatalogue("chunk hash must be 32 bytes"))?;
+        Ok(Self { id, hash })
+    }
+}
+
+impl ChunkRef {
+    /// The copy a data reference points at (`None` for a hole).
+    pub fn ptr(&self) -> Result<Option<ChunkPtr>, Error> {
+        match (&self.id, self.hole) {
+            (None, true) => Ok(None),
+            (Some(id), false) => {
+                let hash = <[u8; 32]>::try_from(self.hash.as_slice())
+                    .map_err(|_| Error::InvalidCatalogue("chunk hash must be 32 bytes"))?;
+                Ok(Some(ChunkPtr {
+                    id: ChunkId::try_from(id)?,
+                    hash,
+                }))
+            }
+            (Some(_), true) => Err(Error::InvalidCatalogue("hole must not have a chunk ID")),
+            (None, false) => Err(Error::InvalidCatalogue("data reference without chunk ID")),
+        }
+    }
+}
+
 /// Sorts entries by raw name bytes; fails if two entries share a name.
 pub fn sort_entries(entries: &mut [Entry]) -> Result<(), Error> {
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -58,29 +99,23 @@ pub fn sort_entries(entries: &mut [Entry]) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_chunk_id(id: &pb::ChunkId) -> Result<(), Error> {
-    ChunkId::try_from(id).map(|_| ())
+fn check_ptr(p: &pb::ChunkPtr) -> Result<(), Error> {
+    ChunkPtr::try_from(p).map(|_| ())
 }
 
 fn check_refs(refs: &[ChunkRef]) -> Result<(), Error> {
     for r in refs {
-        match (&r.id, r.hole) {
-            (Some(id), false) => check_chunk_id(id)?,
-            (None, true) => {}
-            (Some(_), true) => {
-                return Err(Error::InvalidCatalogue("hole must not have a chunk ID"));
-            }
-            (None, false) => {
-                return Err(Error::InvalidCatalogue("data reference without chunk ID"));
-            }
+        if r.hole && !r.hash.is_empty() {
+            return Err(Error::InvalidCatalogue("hole must not have a chunk hash"));
         }
+        r.ptr()?;
     }
     Ok(())
 }
 
 /// A file's content is either inline (at most [`CHUNK_LIST_REFS`] refs) or
 /// in two or more chunk lists, never both.
-fn check_content(content: &[ChunkRef], lists: &[pb::ChunkId]) -> Result<(), Error> {
+fn check_content(content: &[ChunkRef], lists: &[pb::ChunkPtr]) -> Result<(), Error> {
     check_refs(content)?;
     if content.len() > CHUNK_LIST_REFS {
         return Err(Error::InvalidCatalogue(
@@ -97,12 +132,12 @@ fn check_content(content: &[ChunkRef], lists: &[pb::ChunkId]) -> Result<(), Erro
             "a single chunk list fits inline and must not be used",
         ));
     }
-    lists.iter().try_for_each(check_chunk_id)
+    lists.iter().try_for_each(check_ptr)
 }
 
 /// Validates the part references of a continuation tree: DIR entries with a
 /// subtree, named `\0cont\0<n>` with n running 0..len without gaps.
-fn validate_continuation(tree: &Tree) -> Result<Vec<ChunkId>, Error> {
+fn validate_continuation(tree: &Tree) -> Result<Vec<ChunkPtr>, Error> {
     if tree.entries.is_empty() {
         return Err(Error::InvalidCatalogue("empty continuation tree"));
     }
@@ -112,7 +147,7 @@ fn validate_continuation(tree: &Tree) -> Result<Vec<ChunkId>, Error> {
             "continuation tree entry without a continuation name",
         ))??;
         let sub = match (&e.subtree, Type::try_from(e.r#type)) {
-            (Some(sub), Ok(Type::Dir)) => ChunkId::try_from(sub)?,
+            (Some(sub), Ok(Type::Dir)) => ChunkPtr::try_from(sub)?,
             _ => {
                 return Err(Error::InvalidCatalogue(
                     "continuation entry must be a DIR with a subtree",
@@ -154,7 +189,7 @@ pub fn validate_tree(tree: &Tree) -> Result<(), Error> {
     for e in &tree.entries {
         Type::try_from(e.r#type).map_err(|_| Error::InvalidCatalogue("unknown entry type"))?;
         if let Some(sub) = &e.subtree {
-            check_chunk_id(sub)?;
+            check_ptr(sub)?;
         }
         check_content(&e.content, &e.content_lists)?;
         for ads in &e.ads {
@@ -199,7 +234,7 @@ fn validate_snapshot_record(r: &SnapshotRecord) -> Result<(), Error> {
         return Err(Error::InvalidCatalogue("node ID must be 32 bytes"));
     }
     if let Some(root) = &r.root {
-        check_chunk_id(root)?;
+        check_ptr(root)?;
     }
     Ok(())
 }
@@ -271,7 +306,7 @@ pub const MAX_SPLIT_DEPTH: usize = 8;
 /// root last.
 #[derive(Clone, Debug)]
 pub struct SealedDir {
-    pub root: ChunkId,
+    pub root: ChunkPtr,
     pub chunks: Vec<Sealed>,
 }
 
@@ -322,7 +357,7 @@ fn pack(entries: Vec<Entry>, limit: usize) -> Result<Vec<Vec<Entry>>, Error> {
     Ok(parts)
 }
 
-fn cont_entry(n: usize, part: ChunkId) -> Entry {
+fn cont_entry(n: usize, part: ChunkPtr) -> Entry {
     Entry {
         name: cont_name(n),
         r#type: Type::Dir as i32,
@@ -332,7 +367,7 @@ fn cont_entry(n: usize, part: ChunkId) -> Entry {
 }
 
 /// A continuation tree over `parts`, numbered 0..n and sorted by name bytes.
-fn cont_tree(parts: &[ChunkId]) -> Result<Tree, Error> {
+fn cont_tree(parts: &[ChunkPtr]) -> Result<Tree, Error> {
     let mut entries: Vec<Entry> = parts
         .iter()
         .enumerate()
@@ -345,7 +380,7 @@ fn cont_tree(parts: &[ChunkId]) -> Result<Tree, Error> {
     })
 }
 
-type Fetch<'a> = dyn FnMut(&ChunkId) -> Result<Vec<u8>, Error> + 'a;
+type Fetch<'a> = dyn FnMut(&ChunkPtr) -> Result<Vec<u8>, Error> + 'a;
 
 impl KeyRing {
     /// Sorts, validates and seals one directory, splitting it into
@@ -365,15 +400,15 @@ impl KeyRing {
         Ok(SealedDir { root, chunks })
     }
 
-    fn seal_one(&self, tree: &Tree, chunks: &mut Vec<Sealed>) -> Result<ChunkId, Error> {
+    fn seal_one(&self, tree: &Tree, chunks: &mut Vec<Sealed>) -> Result<ChunkPtr, Error> {
         let s = self.seal(
             Kind::Catalogue,
             &tree.encode_to_vec(),
             CompressionMode::Auto,
         )?;
-        let id = s.chunk_id;
+        let ptr = s.ptr();
         chunks.push(s);
-        Ok(id)
+        Ok(ptr)
     }
 
     fn seal_level(
@@ -382,7 +417,7 @@ impl KeyRing {
         limit: usize,
         chunks: &mut Vec<Sealed>,
         depth: usize,
-    ) -> Result<ChunkId, Error> {
+    ) -> Result<ChunkPtr, Error> {
         let tree = Tree {
             entries,
             continuation: false,
@@ -413,11 +448,11 @@ impl KeyRing {
     /// each group gets its own locally numbered continuation tree.
     fn seal_parent(
         &self,
-        parts: &[ChunkId],
+        parts: &[ChunkPtr],
         limit: usize,
         chunks: &mut Vec<Sealed>,
         depth: usize,
-    ) -> Result<ChunkId, Error> {
+    ) -> Result<ChunkPtr, Error> {
         let tree = cont_tree(parts)?;
         let len = tree.encoded_len();
         if len <= limit {
@@ -426,8 +461,8 @@ impl KeyRing {
         if depth >= MAX_SPLIT_DEPTH {
             return Err(Error::TreeTooLarge(len));
         }
-        let mut groups: Vec<ChunkId> = Vec::new();
-        let mut cur: Vec<ChunkId> = Vec::new();
+        let mut groups: Vec<ChunkPtr> = Vec::new();
+        let mut cur: Vec<ChunkPtr> = Vec::new();
         let mut cur_len = 0usize;
         for id in parts {
             let n = tree_entry_len(&cont_entry(cur.len(), *id));
@@ -446,24 +481,25 @@ impl KeyRing {
     }
 
     /// Reads a directory starting at its root tree chunk, following
-    /// continuation trees. `fetch` returns the framed chunk for an ID.
-    pub fn read_dir<F>(&self, root: &ChunkId, mut fetch: F) -> Result<Vec<Entry>, Error>
+    /// continuation trees. `fetch` returns the framed chunk for a pointer;
+    /// every chunk is checked to be exactly that copy.
+    pub fn read_dir<F>(&self, root: &ChunkPtr, mut fetch: F) -> Result<Vec<Entry>, Error>
     where
-        F: FnMut(&ChunkId) -> Result<Vec<u8>, Error>,
+        F: FnMut(&ChunkPtr) -> Result<Vec<u8>, Error>,
     {
         let mut out = Vec::new();
         self.expand(root, &mut fetch, 0, &mut out)?;
         Ok(out)
     }
 
-    fn fetch_tree(&self, id: &ChunkId, fetch: &mut Fetch<'_>) -> Result<Tree, Error> {
+    fn fetch_tree(&self, id: &ChunkPtr, fetch: &mut Fetch<'_>) -> Result<Tree, Error> {
         let framed = self.fetch_checked(id, fetch)?;
         self.open_tree(&framed)
     }
 
     fn expand(
         &self,
-        id: &ChunkId,
+        id: &ChunkPtr,
         fetch: &mut Fetch<'_>,
         depth: usize,
         out: &mut Vec<Entry>,
@@ -503,15 +539,17 @@ impl KeyRing {
 // fixed-size chunking ref i is always at offset i MiB, so a change inside one
 // 64 GiB range changes only that range's list and the rest deduplicate.
 
-/// References per chunk list, and the most a file may hold inline.
-pub const CHUNK_LIST_REFS: usize = 65_536;
+/// References per chunk list, and the most a file may hold inline. With
+/// 32-byte hashes a reference encodes to at most 84 bytes, so a full list is
+/// about 2.75 MB, inside the 4 MiB chunk limit.
+pub const CHUNK_LIST_REFS: usize = 32_768;
 
 /// A file's content ready for its catalogue entry: either `content` or
 /// `content_lists` is set, and `chunks` holds the sealed lists to upload.
 #[derive(Clone, Debug, Default)]
 pub struct PackedContent {
     pub content: Vec<ChunkRef>,
-    pub content_lists: Vec<pb::ChunkId>,
+    pub content_lists: Vec<pb::ChunkPtr>,
     pub chunks: Vec<Sealed>,
 }
 
@@ -528,7 +566,7 @@ pub fn decode_chunk_list(bytes: &[u8]) -> Result<ChunkList, Error> {
         ChunkList::decode(bytes).map_err(|_| Error::InvalidCatalogue("malformed chunk list"))?;
     if list.refs.is_empty() || list.refs.len() > CHUNK_LIST_REFS {
         return Err(Error::InvalidCatalogue(
-            "chunk list must hold 1..=65536 references",
+            "chunk list must hold 1..=32768 references",
         ));
     }
     check_refs(&list.refs)?;
@@ -536,12 +574,16 @@ pub fn decode_chunk_list(bytes: &[u8]) -> Result<ChunkList, Error> {
 }
 
 impl KeyRing {
-    /// Fetches the framed chunk for `id` and checks it really is that chunk.
-    fn fetch_checked(&self, id: &ChunkId, fetch: &mut Fetch<'_>) -> Result<Vec<u8>, Error> {
+    /// Fetches the framed chunk for `ptr` and checks it is exactly that
+    /// copy: same stored bytes (storage hash) and same chunk ID.
+    fn fetch_checked(&self, ptr: &ChunkPtr, fetch: &mut Fetch<'_>) -> Result<Vec<u8>, Error> {
         use subtle::ConstantTimeEq;
-        let framed = fetch(id)?;
+        let framed = fetch(ptr)?;
+        if !bool::from(crate::storage_hash(&framed).ct_eq(&ptr.hash)) {
+            return Err(Error::WrongCopy);
+        }
         let header = crate::format::parse_framed(&framed)?;
-        if !bool::from(header.chunk_id.as_bytes().ct_eq(id.as_bytes())) {
+        if !bool::from(header.chunk_id.as_bytes().ct_eq(ptr.id.as_bytes())) {
             return Err(Error::ChunkIdMismatch);
         }
         Ok(framed)
@@ -567,7 +609,7 @@ impl KeyRing {
                 &encode_chunk_list(&list),
                 CompressionMode::Auto,
             )?;
-            packed.content_lists.push(s.chunk_id.into());
+            packed.content_lists.push(s.ptr().into());
             packed.chunks.push(s);
         }
         Ok(packed)
@@ -582,11 +624,11 @@ impl KeyRing {
     pub fn read_content<F>(
         &self,
         content: &[ChunkRef],
-        content_lists: &[pb::ChunkId],
+        content_lists: &[pb::ChunkPtr],
         mut fetch: F,
     ) -> Result<Vec<ChunkRef>, Error>
     where
-        F: FnMut(&ChunkId) -> Result<Vec<u8>, Error>,
+        F: FnMut(&ChunkPtr) -> Result<Vec<u8>, Error>,
     {
         check_content(content, content_lists)?;
         if content_lists.is_empty() {
@@ -595,7 +637,7 @@ impl KeyRing {
         let mut out = Vec::new();
         let last = content_lists.len() - 1;
         for (i, id) in content_lists.iter().enumerate() {
-            let framed = self.fetch_checked(&ChunkId::try_from(id)?, &mut fetch)?;
+            let framed = self.fetch_checked(&ChunkPtr::try_from(id)?, &mut fetch)?;
             let list = self.open_chunk_list(&framed)?;
             if i < last && list.refs.len() != CHUNK_LIST_REFS {
                 return Err(Error::InvalidCatalogue(
@@ -636,11 +678,11 @@ mod tests {
         let m: HashMap<_, _> = sealed
             .chunks
             .iter()
-            .map(|s| (s.chunk_id, s.framed.clone()))
+            .map(|s| (s.ptr(), s.framed.clone()))
             .collect();
 
         let root = ring.open_tree(&m[&sealed.root]).unwrap();
-        let first = ChunkId::try_from(root.entries[0].subtree.as_ref().unwrap()).unwrap();
+        let first = ChunkPtr::try_from(root.entries[0].subtree.as_ref().unwrap()).unwrap();
         let level1 = ring.open_tree(&m[&first]).unwrap();
         assert!(
             level1.entries[0].name.starts_with(CONT_PREFIX),
@@ -666,8 +708,8 @@ mod tests {
                 continuation: false,
             })
             .unwrap();
-        let mut top = leaf.chunk_id;
-        m.insert(leaf.chunk_id, leaf.framed);
+        let mut top = leaf.ptr();
+        m.insert(leaf.ptr(), leaf.framed);
         for _ in 0..MAX_SPLIT_DEPTH + 2 {
             let p = ring
                 .seal_tree(&Tree {
@@ -680,8 +722,8 @@ mod tests {
                     continuation: true,
                 })
                 .unwrap();
-            top = p.chunk_id;
-            m.insert(p.chunk_id, p.framed);
+            top = p.ptr();
+            m.insert(p.ptr(), p.framed);
         }
         let r = ring.read_dir(&top, |id| {
             m.get(id).cloned().ok_or(Error::InvalidCatalogue("missing"))

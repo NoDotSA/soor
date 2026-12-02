@@ -18,6 +18,7 @@ message Tree {
 }
 
 message Entry {
+  reserved 13, 23;                // were ChunkId subtree / content_lists, before ChunkPtr
   bytes name = 1;                 // raw bytes (Linux) or UTF-16LE (Windows), never normalised
   enum Type { FILE = 0; DIR = 1; SYMLINK = 2; HARDLINK = 3; DEVICE = 4; FIFO = 5; SOCKET = 6; }
   Type type = 2;
@@ -31,7 +32,6 @@ message Entry {
   int64 btime_ns = 10;
   uint64 size = 11;
   repeated ChunkRef content = 12; // FILE: ordered chunk list
-  ChunkId subtree = 13;           // DIR: child tree chunk
   bytes link_target = 14;         // SYMLINK
   bytes hardlink_target = 15;     // HARDLINK: path of first occurrence within snapshot
   uint64 rdev = 16;               // DEVICE
@@ -41,16 +41,24 @@ message Entry {
   repeated AltStream ads = 20;    // NTFS alternate data streams
   bool possibly_inconsistent = 21;
   bool sparse = 22;
-  // Files with more than 65,536 chunk references keep them in ChunkList
-  // chunks instead of `content`: every list holds exactly 65,536 refs except
+  ChunkPtr subtree = 24;          // DIR: child tree chunk
+  // Files with more than 32,768 chunk references keep them in ChunkList
+  // chunks instead of `content`: every list holds exactly 32,768 refs except
   // the last. `content` and `content_lists` are never both set.
-  repeated ChunkId content_lists = 23;
+  repeated ChunkPtr content_lists = 25;
 }
 
-// A sparse hole is ChunkRef{hole = true, plain_len} with no id.
-message ChunkRef { ChunkId id = 1; uint32 plain_len = 2; uint64 offset = 3; bool hole = 4; }
+// A data reference: chunk ID plus `hash`, the storage_hash of the exact copy
+// (32 bytes, required with an ID). A sparse hole is ChunkRef{hole = true,
+// plain_len} with no id and no hash.
+message ChunkRef { ChunkId id = 1; uint32 plain_len = 2; uint64 offset = 3; bool hole = 4; bytes hash = 5; }
 message Xattr { bytes name = 1; bytes value = 2; }
-message AltStream { bytes name = 1; repeated ChunkRef content = 2; repeated ChunkId content_lists = 3; }
+message AltStream {
+  reserved 3;                     // was ChunkId content_lists
+  bytes name = 1;
+  repeated ChunkRef content = 2;
+  repeated ChunkPtr content_lists = 4;
+}
 
 // One block of a large file's chunk references, sealed as a catalogue chunk.
 message ChunkList { repeated ChunkRef refs = 1; }
@@ -59,6 +67,7 @@ message ChunkList { repeated ChunkRef refs = 1; }
 // {snapshot_id, agent, priority, committed_at, partial, root, logical_bytes}
 // in plaintext.
 message SnapshotRecord {
+  reserved 8;                     // was ChunkId root
   bytes snapshot_id = 1;          // 16 random bytes
   NodeId agent = 2;
   string hostname = 3;
@@ -66,7 +75,6 @@ message SnapshotRecord {
   uint32 priority = 5;
   int64 started_ms = 6;
   int64 finished_ms = 7;
-  ChunkId root = 8;
   bool partial = 9;
   uint64 files = 10;
   uint64 logical_bytes = 11;
@@ -74,4 +82,5 @@ message SnapshotRecord {
   uint32 skipped_files = 13;
   uint32 format_version = 14;
   uint32 key_id = 15;
+  ChunkPtr root = 16;
 }

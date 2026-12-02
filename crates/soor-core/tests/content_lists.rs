@@ -7,7 +7,9 @@ use soor_core::catalogue::{
     self, CHUNK_LIST_REFS,
     pb::{self, AltStream, ChunkList, ChunkRef, Entry, Tree, entry::Type},
 };
-use soor_core::{ChunkId, Error, KeyRing, Kind, MasterKey, format, seal::CompressionMode};
+use soor_core::{
+    ChunkId, ChunkPtr, Error, KeyRing, Kind, MasterKey, format, seal::CompressionMode,
+};
 use std::collections::HashMap;
 
 fn ring() -> KeyRing {
@@ -25,19 +27,17 @@ fn refs(n: usize, salt: u8) -> Vec<ChunkRef> {
                 plain_len: MIB as u32,
                 offset: (i * MIB) as u64,
                 hole: false,
+                hash: vec![salt; 32],
             }
         })
         .collect()
 }
 
-fn store(chunks: &[soor_core::Sealed]) -> HashMap<ChunkId, Vec<u8>> {
-    chunks
-        .iter()
-        .map(|s| (s.chunk_id, s.framed.clone()))
-        .collect()
+fn store(chunks: &[soor_core::Sealed]) -> HashMap<ChunkPtr, Vec<u8>> {
+    chunks.iter().map(|s| (s.ptr(), s.framed.clone())).collect()
 }
 
-fn fetcher(m: &HashMap<ChunkId, Vec<u8>>) -> impl FnMut(&ChunkId) -> Result<Vec<u8>, Error> + '_ {
+fn fetcher(m: &HashMap<ChunkPtr, Vec<u8>>) -> impl FnMut(&ChunkPtr) -> Result<Vec<u8>, Error> + '_ {
     move |id| {
         m.get(id)
             .cloned()
@@ -47,7 +47,7 @@ fn fetcher(m: &HashMap<ChunkId, Vec<u8>>) -> impl FnMut(&ChunkId) -> Result<Vec<
 
 #[test]
 fn list_size_is_fixed() {
-    assert_eq!(CHUNK_LIST_REFS, 65_536);
+    assert_eq!(CHUNK_LIST_REFS, 32_768);
 }
 
 #[test]
@@ -59,32 +59,54 @@ fn new_field_numbers_are_locked() {
     };
     assert_eq!(hex::encode(catalogue::encode_tree_unchecked(&t)), "1001");
 
-    // Entry.content_lists = #23 (length-delimited): tag 0xba 0x01
+    // ChunkPtr = id (#1, ChunkId) + hash (#2)
+    let ptr = |id: u8, h: u8| -> pb::ChunkPtr {
+        ChunkPtr {
+            id: ChunkId::from_bytes([id; 32]),
+            hash: [h; 32],
+        }
+        .into()
+    };
+    let ptr_hex = |id: &str, h: &str| format!("0a220a20{}1220{}", id.repeat(32), h.repeat(32));
+
+    // Entry.content_lists = #25 (length-delimited): tag 0xca 0x01, 0x46 = 70 bytes
     let e = Entry {
         name: b"f".to_vec(),
-        content_lists: vec![ChunkId::from_bytes([0xcc; 32]).into()],
+        content_lists: vec![ptr(0xcc, 0xee)],
         ..Default::default()
     };
     let t = Tree {
         entries: vec![e],
         continuation: false,
     };
-    let entry = format!("0a0166ba01220a20{}", "cc".repeat(32));
+    let entry = format!("0a0166ca0146{}", ptr_hex("cc", "ee"));
     assert_eq!(
         hex::encode(catalogue::encode_tree_unchecked(&t)),
-        format!("0a28{entry}")
+        format!("0a4c{entry}")
     );
 
-    // AltStream.content_lists = #3; ChunkList.refs = #1
-    let a = AltStream {
-        name: b"s".to_vec(),
-        content: vec![],
-        content_lists: vec![ChunkId::from_bytes([0xdd; 32]).into()],
+    // Entry.subtree = #24: tag 0xc2 0x01
+    let e = Entry {
+        name: b"d".to_vec(),
+        r#type: Type::Dir as i32,
+        subtree: Some(ptr(0xaa, 0xbb)),
+        ..Default::default()
     };
     use prost::Message;
     assert_eq!(
+        hex::encode(e.encode_to_vec()),
+        format!("0a01641001c20146{}", ptr_hex("aa", "bb"))
+    );
+
+    // AltStream.content_lists = #4; ChunkList.refs = #1
+    let a = AltStream {
+        name: b"s".to_vec(),
+        content: vec![],
+        content_lists: vec![ptr(0xdd, 0x11)],
+    };
+    assert_eq!(
         hex::encode(a.encode_to_vec()),
-        format!("0a01731a220a20{}", "dd".repeat(32))
+        format!("0a01732246{}", ptr_hex("dd", "11"))
     );
     let l = ChunkList {
         refs: vec![ChunkRef {
@@ -156,6 +178,7 @@ fn a_full_list_of_worst_case_refs_fits_in_one_chunk() {
         plain_len: u32::MAX,
         offset: u64::MAX,
         hole: false,
+        hash: vec![0xff; 32],
     };
     let list = ChunkList {
         refs: vec![worst; CHUNK_LIST_REFS],
@@ -165,7 +188,12 @@ fn a_full_list_of_worst_case_refs_fits_in_one_chunk() {
 
 #[test]
 fn invalid_content_layouts_are_rejected() {
-    let id = || pb::ChunkId::from(ChunkId::from_bytes([1; 32]));
+    let id = || {
+        pb::ChunkPtr::from(ChunkPtr {
+            id: ChunkId::from_bytes([1; 32]),
+            hash: [2; 32],
+        })
+    };
     let reject = |e: Entry| {
         let t = Tree {
             entries: vec![e],
@@ -218,11 +246,8 @@ fn read_content_rejects_malformed_lists() {
         .unwrap()
     };
     let read = |lists: &[&soor_core::Sealed]| {
-        let m: HashMap<_, _> = lists
-            .iter()
-            .map(|s| (s.chunk_id, s.framed.clone()))
-            .collect();
-        let ids: Vec<pb::ChunkId> = lists.iter().map(|s| s.chunk_id.into()).collect();
+        let m: HashMap<_, _> = lists.iter().map(|s| (s.ptr(), s.framed.clone())).collect();
+        let ids: Vec<pb::ChunkPtr> = lists.iter().map(|s| s.ptr().into()).collect();
         r.read_content(&[], &ids, fetcher(&m))
     };
     let full = seal_list(refs(CHUNK_LIST_REFS, 1));
@@ -240,9 +265,58 @@ fn read_content_rejects_malformed_lists() {
     assert!(r.open_chunk_list(&data.framed).is_err());
 
     // the fetched chunk must be the one requested
-    let ids: Vec<pb::ChunkId> = vec![full.chunk_id.into(), one.chunk_id.into()];
+    let ids: Vec<pb::ChunkPtr> = vec![full.ptr().into(), one.ptr().into()];
     let wrong = one.framed.clone();
     assert!(r.read_content(&[], &ids, |_| Ok(wrong.clone())).is_err());
+}
+
+#[test]
+fn another_copy_of_the_same_chunk_id_is_rejected() {
+    // Two valid copies of one chunk list: compressed and not. Same ID,
+    // different stored bytes; a reader asked for one must not accept the
+    // other, or a copy planted under someone else's ID would be used.
+    let r = ring();
+    let bytes = catalogue::encode_chunk_list(&ChunkList {
+        refs: refs(CHUNK_LIST_REFS, 4),
+    });
+    let packed = r
+        .seal(Kind::Catalogue, &bytes, CompressionMode::Auto)
+        .unwrap();
+    let plain = r
+        .seal(Kind::Catalogue, &bytes, CompressionMode::Never)
+        .unwrap();
+    assert_eq!(packed.chunk_id, plain.chunk_id);
+    assert_ne!(packed.storage_hash, plain.storage_hash);
+    let tail = r
+        .seal(
+            Kind::Catalogue,
+            &catalogue::encode_chunk_list(&ChunkList { refs: refs(1, 5) }),
+            CompressionMode::Auto,
+        )
+        .unwrap();
+    let lists: Vec<pb::ChunkPtr> = vec![packed.ptr().into(), tail.ptr().into()];
+    let swapped = |p: &ChunkPtr| {
+        Ok(if *p == packed.ptr() {
+            plain.framed.clone()
+        } else {
+            tail.framed.clone()
+        })
+    };
+    assert!(matches!(
+        r.read_content(&[], &lists, swapped),
+        Err(Error::WrongCopy)
+    ));
+    let right = |p: &ChunkPtr| {
+        Ok(if *p == packed.ptr() {
+            packed.framed.clone()
+        } else {
+            tail.framed.clone()
+        })
+    };
+    assert_eq!(
+        r.read_content(&[], &lists, right).unwrap().len(),
+        CHUNK_LIST_REFS + 1
+    );
 }
 
 #[test]

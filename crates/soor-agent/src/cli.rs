@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 
-use soor_core::ChunkId;
+use soor_core::ChunkPtr;
 use soor_proto::v1::{ListSnapshotsReq, SnapshotInfo};
 
 use crate::Error;
@@ -463,7 +463,7 @@ fn restore_cmd(
     let root = snap
         .root
         .as_ref()
-        .and_then(|r| ChunkId::try_from(r).ok())
+        .and_then(|r| ChunkPtr::try_from(r).ok())
         .ok_or(Error::Protocol("snapshot without a root"))?;
     let fetch = restore::Fetcher {
         rt: rt.handle().clone(),

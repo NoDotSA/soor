@@ -2,18 +2,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use prost::Message;
-use soor_core::ChunkId;
 use soor_proto::v1::{
-    CommitReq, HaveChunksReq, ManifestPart, OpenSessionReq, PutChunk, hello_reply::SkewVerdict,
+    CommitReq, GetChunksReq, GotChunk, HaveChunksReq, ManifestPart, OpenSessionReq, PutChunk,
+    SnapshotInfo, hello_reply::SkewVerdict,
 };
 use soor_proto::{
     MAX_FRAMED_ON_WIRE, MAX_GRPC_MESSAGE, MAX_HAVE_IDS, PROTOCOL_MAX, PROTOCOL_MIN, negotiate,
     skew_verdict,
 };
-
-fn id(b: u8) -> soor_core::catalogue::pb::ChunkId {
-    ChunkId::from_bytes([b; 32]).into()
-}
 
 #[test]
 fn limits() {
@@ -23,27 +19,43 @@ fn limits() {
     const { assert!(PROTOCOL_MIN <= PROTOCOL_MAX) };
 }
 
+fn ptr(b: u8) -> soor_core::catalogue::pb::ChunkPtr {
+    soor_core::ChunkPtr {
+        id: soor_core::ChunkId::from_bytes([b; 32]),
+        hash: [b ^ 0xff; 32],
+    }
+    .into()
+}
+
+/// A ChunkPtr's encoding: id (#1, ChunkId) + hash (#2), 70 bytes.
+fn ptr_hex(b: u8) -> String {
+    format!(
+        "460a220a20{}1220{}",
+        format!("{b:02x}").repeat(32),
+        format!("{:02x}", b ^ 0xff).repeat(32)
+    )
+}
+
 #[test]
 fn commit_req_field_numbers() {
-    // snapshot_record #1, root #2, all_chunks #3, session_id #4,
-    // snapshot_id #5, partial #6, logical_bytes #7
+    // session_id #4, snapshot_id #5, partial #6, logical_bytes #7,
+    // snapshot_record #8, root #9, all_chunks #10 (1-3 reserved)
     let r = CommitReq {
-        snapshot_record: Some(id(1)),
-        root: Some(id(2)),
-        all_chunks: vec![id(3)],
         session_id: vec![4; 16],
         snapshot_id: vec![5; 16],
         partial: true,
         logical_bytes: 7,
+        snapshot_record: Some(ptr(1)),
+        root: Some(ptr(2)),
+        all_chunks: vec![ptr(3)],
     };
-    let c = |b: u8| format!("220a20{}", format!("{b:02x}").repeat(32));
     let want = format!(
-        "0a{}12{}1a{}2210{}2a10{}30013807",
-        c(1),
-        c(2),
-        c(3),
+        "2210{}2a10{}3001380742{}4a{}52{}",
         "04".repeat(16),
-        "05".repeat(16)
+        "05".repeat(16),
+        ptr_hex(1),
+        ptr_hex(2),
+        ptr_hex(3)
     );
     assert_eq!(hex::encode(r.encode_to_vec()), want);
 }
@@ -58,13 +70,14 @@ fn session_and_chunk_messages_field_numbers() {
     };
     assert_eq!(hex::encode(o.encode_to_vec()), "0801120209091802220108");
 
+    // session_id #2, chunks #3
     let h = HaveChunksReq {
-        ids: vec![id(0xaa)],
         session_id: vec![1],
+        chunks: vec![ptr(0xaa)],
     };
     assert_eq!(
         hex::encode(h.encode_to_vec()),
-        format!("0a220a20{}120101", "aa".repeat(32))
+        format!("1201011a{}", ptr_hex(0xaa))
     );
 
     let p = PutChunk {
@@ -74,14 +87,43 @@ fn session_and_chunk_messages_field_numbers() {
     };
     assert_eq!(hex::encode(p.encode_to_vec()), "0a01ff10021a0103");
 
+    // session_id #1, reset #3, chunks #4
     let m = ManifestPart {
         session_id: vec![4],
-        ids: vec![id(0xbb)],
         reset: true,
+        chunks: vec![ptr(0xbb)],
     };
     assert_eq!(
         hex::encode(m.encode_to_vec()),
-        format!("0a010412220a20{}1801", "bb".repeat(32))
+        format!("0a0104180122{}", ptr_hex(0xbb))
+    );
+
+    // GetChunksReq.chunks #2; GotChunk framed #2, missing #3, chunk #4
+    let g = GetChunksReq {
+        chunks: vec![ptr(0xcc)],
+    };
+    assert_eq!(
+        hex::encode(g.encode_to_vec()),
+        format!("12{}", ptr_hex(0xcc))
+    );
+    let got = GotChunk {
+        framed: vec![0xff],
+        missing: true,
+        chunk: Some(ptr(0xdd)),
+    };
+    assert_eq!(
+        hex::encode(got.encode_to_vec()),
+        format!("1201ff180122{}", ptr_hex(0xdd))
+    );
+
+    // SnapshotInfo.root #8
+    let i = SnapshotInfo {
+        root: Some(ptr(0xee)),
+        ..Default::default()
+    };
+    assert_eq!(
+        hex::encode(i.encode_to_vec()),
+        format!("42{}", ptr_hex(0xee))
     );
 }
 

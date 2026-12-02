@@ -40,9 +40,9 @@ message SnapshotMeta {
   uint32 committed_logical = 5;
   bytes committed_node = 6;
   bool partial = 7;
-  ChunkId root = 8;
+  ChunkPtr root = 8;
   uint64 logical_bytes = 9;
-  ChunkId snapshot_record = 10;
+  ChunkPtr snapshot_record = 10;
 }
 
 // Last HLC timestamp issued, so the clock never runs backwards on restart.

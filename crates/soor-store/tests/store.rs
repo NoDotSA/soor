@@ -6,7 +6,7 @@
     clippy::panic
 )]
 
-use soor_core::{ChunkId, KeyRing, Kind, MasterKey, seal::CompressionMode};
+use soor_core::{ChunkPtr, KeyRing, Kind, MasterKey, seal::CompressionMode};
 use soor_store::segment;
 use soor_store::store::{
     BACKUP_SESSION_MS, CommitInput, Error, PutResult, SEED_SESSION_MS, SessionKind, Store,
@@ -23,7 +23,7 @@ fn ring() -> KeyRing {
     KeyRing::new(MasterKey::from_bytes([3; 32]))
 }
 
-fn chunk(n: u32) -> (ChunkId, Vec<u8>) {
+fn chunk(n: u32) -> (ChunkPtr, Vec<u8>) {
     let s = ring()
         .seal(
             Kind::Data,
@@ -31,7 +31,7 @@ fn chunk(n: u32) -> (ChunkId, Vec<u8>) {
             CompressionMode::Never,
         )
         .unwrap();
-    (s.chunk_id, s.framed)
+    (s.ptr(), s.framed)
 }
 
 fn open(dir: &Path) -> Store {
@@ -293,19 +293,19 @@ fn aborted_session_is_gone() {
 
 // ---- commits ---------------------------------------------------------------
 
-fn upload(s: &mut Store, n: u32) -> (Vec<ChunkId>, [u8; 16]) {
+fn upload(s: &mut Store, n: u32) -> (Vec<ChunkPtr>, [u8; 16]) {
     let sess = s
         .open_session(AGENT, SessionKind::Backup, 1, &[], None, T0)
         .unwrap();
     let frames: Vec<_> = (n..n + 3).map(chunk).collect();
     let refs: Vec<&[u8]> = frames.iter().map(|(_, f)| f.as_slice()).collect();
     s.put_batch(&refs, 1, T0).unwrap();
-    let ids: Vec<ChunkId> = frames.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<ChunkPtr> = frames.iter().map(|(id, _)| *id).collect();
     s.pin(AGENT, &sess.id, &ids, T0).unwrap();
     (ids, sess.id)
 }
 
-fn commit_input(ids: &[ChunkId], session: [u8; 16], snap: u8) -> CommitInput {
+fn commit_input(ids: &[ChunkPtr], session: [u8; 16], snap: u8) -> CommitInput {
     CommitInput {
         session,
         snapshot_id: [snap; 16],
@@ -433,11 +433,11 @@ fn commit_timestamps_increase() {
     );
 }
 
-fn tiny(n: u32) -> (ChunkId, Vec<u8>) {
+fn tiny(n: u32) -> (ChunkPtr, Vec<u8>) {
     let s = ring()
         .seal(Kind::Data, &n.to_le_bytes(), CompressionMode::Never)
         .unwrap();
-    (s.chunk_id, s.framed)
+    (s.ptr(), s.framed)
 }
 
 #[test]
@@ -450,7 +450,7 @@ fn manifests_are_staged_in_parts() {
     let frames: Vec<_> = (0..30).map(tiny).collect();
     let refs: Vec<&[u8]> = frames.iter().map(|(_, f)| f.as_slice()).collect();
     s.put_batch(&refs, 1, T0).unwrap();
-    let ids: Vec<ChunkId> = frames.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<ChunkPtr> = frames.iter().map(|(id, _)| *id).collect();
 
     // A crashed run staged junk; the new run resets and stages in parts,
     // with repeats.
@@ -543,7 +543,7 @@ fn large_manifests_commit() {
         let frames: Vec<_> = (start..(start + 10_000).min(N)).map(tiny).collect();
         let refs: Vec<&[u8]> = frames.iter().map(|(_, f)| f.as_slice()).collect();
         s.put_batch(&refs, 1, T0).unwrap();
-        let part: Vec<ChunkId> = frames.iter().map(|(id, _)| *id).collect();
+        let part: Vec<ChunkPtr> = frames.iter().map(|(id, _)| *id).collect();
         s.stage_manifest(AGENT, &sess.id, &part, start == 0, T0)
             .unwrap();
         ids.extend(part);
@@ -552,4 +552,79 @@ fn large_manifests_commit() {
     input.all_chunks = vec![];
     s.commit(AGENT, input, T0).unwrap();
     assert_eq!(s.manifest(&[5; 16]).unwrap().unwrap().len(), N as usize);
+}
+
+/// A copy with the same chunk ID but different bytes, as a hostile agent
+/// holding the cluster key could upload: the ciphertext is damaged.
+fn poisoned(framed: &[u8]) -> Vec<u8> {
+    let mut bad = framed.to_vec();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x55;
+    bad
+}
+
+#[test]
+fn a_planted_copy_does_not_count_as_the_real_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let (real, framed) = chunk(42);
+    let bad = poisoned(&framed);
+    let bad_ptr = ChunkPtr::of_framed(&bad).unwrap();
+    assert_eq!(bad_ptr.id, real.id);
+    assert_ne!(bad_ptr.hash, real.hash);
+
+    // The attacker uploads first.
+    assert_eq!(
+        s.put_batch(&[&bad], 1, T0).unwrap(),
+        [PutResult::Stored(bad_ptr)]
+    );
+    // The honest agent asks for its exact copy: missing, so it uploads.
+    assert_eq!(s.has(&[real]).unwrap(), [false]);
+    assert_eq!(
+        s.put_batch(&[&framed], 1, T0).unwrap(),
+        [PutResult::Stored(real)]
+    );
+    assert_eq!(s.has(&[real, bad_ptr]).unwrap(), [true, true]);
+    assert_eq!(s.copies_of(&real.id).unwrap(), 2);
+    assert_eq!(s.get(&real).unwrap().unwrap(), framed);
+    assert_eq!(s.get(&bad_ptr).unwrap().unwrap(), bad);
+
+    // The exact copy again is a duplicate, not a third copy.
+    assert_eq!(
+        s.put_batch(&[&framed], 1, T0).unwrap(),
+        [PutResult::Duplicate(real)]
+    );
+    assert_eq!(s.copies_of(&real.id).unwrap(), 2);
+
+    // Both survive a restart and the recovery of the open segment.
+    drop(s);
+    let s = open(dir.path());
+    assert_eq!(s.has(&[real, bad_ptr]).unwrap(), [true, true]);
+    assert_eq!(s.get(&real).unwrap().unwrap(), framed);
+}
+
+#[test]
+fn commits_and_manifests_name_exact_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let sess = s
+        .open_session(AGENT, SessionKind::Backup, 1, &[], None, T0)
+        .unwrap();
+    let (a, fa) = chunk(1);
+    let (b, fb) = chunk(2);
+    let bad = poisoned(&fb);
+    let bad_ptr = ChunkPtr::of_framed(&bad).unwrap();
+    s.put_batch(&[&fa, &bad], 1, T0).unwrap();
+
+    // Only the planted copy of b is stored: committing the real b fails.
+    let mut input = commit_input(&[a, b], sess.id, 1);
+    input.all_chunks = vec![a, b];
+    assert!(matches!(
+        s.commit(AGENT, input.clone(), T0),
+        Err(Error::ChunksMissing(1))
+    ));
+    s.put_batch(&[&fb], 1, T0).unwrap();
+    s.commit(AGENT, input, T0).unwrap();
+    let m = s.manifest(&[1; 16]).unwrap().unwrap();
+    assert!(m.contains(&b) && !m.contains(&bad_ptr));
 }

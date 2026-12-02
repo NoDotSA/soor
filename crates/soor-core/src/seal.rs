@@ -39,6 +39,16 @@ pub struct Sealed {
     pub storage_hash: [u8; 32],
 }
 
+impl Sealed {
+    /// The pointer naming exactly this copy.
+    pub fn ptr(&self) -> crate::ChunkPtr {
+        crate::ChunkPtr {
+            id: self.chunk_id,
+            hash: self.storage_hash,
+        }
+    }
+}
+
 /// A verified, decrypted chunk.
 #[derive(Clone, Debug)]
 pub struct Opened {

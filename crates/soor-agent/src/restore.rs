@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use soor_core::catalogue::pb::{ChunkRef, Entry, entry::Type};
-use soor_core::{ChunkId, KeyRing};
+use soor_core::{ChunkPtr, KeyRing};
 use soor_proto::MAX_HAVE_IDS;
 use soor_proto::v1::GetChunksReq;
 use tokio::runtime::Handle;
@@ -91,13 +91,14 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
-    /// Fetches chunks in request order; `None` for chunks the DR lacks.
-    pub fn get(&self, ids: &[ChunkId]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+    /// Fetches exactly these copies, in request order; `None` for copies the
+    /// DR lacks. A chunk whose bytes are not the copy asked for is an error.
+    pub fn get(&self, ids: &[ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, Error> {
         let mut out = Vec::with_capacity(ids.len());
         for part in ids.chunks(MAX_HAVE_IDS) {
             let mut rpc = self.rpc.clone();
             let req = GetChunksReq {
-                ids: part.iter().map(|c| (*c).into()).collect(),
+                chunks: part.iter().map(|c| (*c).into()).collect(),
             };
             self.rt.block_on(async {
                 let mut s = rpc
@@ -120,10 +121,19 @@ impl Fetcher {
                 "GetChunks returned the wrong number of chunks",
             ));
         }
+        for (got, want) in out.iter().zip(ids) {
+            if let Some(framed) = got
+                && soor_core::storage_hash(framed) != want.hash
+            {
+                return Err(Error::Restore(
+                    "the DR returned a different copy than the one asked for".into(),
+                ));
+            }
+        }
         Ok(out)
     }
 
-    pub fn one(&self, id: &ChunkId) -> Result<Vec<u8>, soor_core::Error> {
+    pub fn one(&self, id: &ChunkPtr) -> Result<Vec<u8>, soor_core::Error> {
         match self.get(std::slice::from_ref(id)) {
             Ok(mut v) => v.pop().flatten().ok_or(soor_core::Error::InvalidCatalogue(
                 "catalogue chunk missing on the DR",
@@ -163,7 +173,7 @@ fn dest_for(target: &Target, source: &Path) -> PathBuf {
 pub fn plan(
     ring: &KeyRing,
     fetch: &Fetcher,
-    root: &ChunkId,
+    root: &ChunkPtr,
     scope: &[PathBuf],
     target: &Target,
 ) -> Result<Vec<Item>, Error> {
@@ -171,7 +181,7 @@ pub fn plan(
     let needed =
         |p: &Path| scope.is_empty() || scope.iter().any(|s| p.starts_with(s) || s.starts_with(p));
     let mut items = Vec::new();
-    let mut stack: Vec<(Option<PathBuf>, ChunkId)> = vec![(None, *root)];
+    let mut stack: Vec<(Option<PathBuf>, ChunkPtr)> = vec![(None, *root)];
     while let Some((parent, tree)) = stack.pop() {
         let entries = ring.read_dir(&tree, |id| fetch.one(id))?;
         for e in entries {
@@ -186,7 +196,7 @@ pub fn plan(
                 continue;
             }
             if e.r#type == Type::Dir as i32
-                && let Some(sub) = e.subtree.as_ref().and_then(|s| ChunkId::try_from(s).ok())
+                && let Some(sub) = e.subtree.as_ref().and_then(|s| ChunkPtr::try_from(s).ok())
             {
                 stack.push((Some(source.clone()), sub));
             }
@@ -365,11 +375,10 @@ impl Restorer<'_> {
             .map_err(io)?;
         let mut pos = 0u64;
         for part in refs.chunks(MAX_HAVE_IDS) {
-            let ids: Vec<ChunkId> = part
+            let ids: Vec<ChunkPtr> = part
                 .iter()
-                .filter(|c| !c.hole)
-                .filter_map(|c| c.id.as_ref().and_then(|i| ChunkId::try_from(i).ok()))
-                .collect();
+                .filter_map(|c| c.ptr().transpose())
+                .collect::<Result<_, _>>()?;
             let mut chunks = self.fetch.get(&ids)?.into_iter();
             for c in part {
                 if c.offset != pos {

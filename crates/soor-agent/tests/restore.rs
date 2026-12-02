@@ -462,3 +462,75 @@ fn unix_links_and_modes_come_back() {
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
+
+#[test]
+fn garbage_planted_under_real_chunk_ids_does_not_break_restores() {
+    use soor_core::chunker::CdcStream;
+    use soor_core::seal::CompressionMode;
+    use soor_core::{Kind, MasterKey};
+
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    let content = noise(9_000_000, 77);
+    a.write("victim.bin", &content);
+
+    // A hostile machine holding the cluster key knows (or guesses) the file,
+    // computes its chunks, and uploads damaged copies under the real IDs
+    // before the owner backs up.
+    let key = std::fs::read(a.dir.path().join("state").join("master.key")).unwrap();
+    let ring = soor_core::KeyRing::new(MasterKey::from_bytes(key.try_into().unwrap()));
+    let mut planted = Vec::new();
+    for c in CdcStream::new(content.as_slice(), ring.cdc_seed()) {
+        let mut framed = ring
+            .seal(Kind::Data, &c.unwrap().1, CompressionMode::Auto)
+            .unwrap()
+            .framed;
+        let last = framed.len() - 1;
+        framed[last] ^= 0x55;
+        planted.push(framed);
+    }
+    assert!(planted.len() >= 2);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut evil = soor_agent::client::Dr::connect(&dr.addr, [0xee; 32])
+            .await
+            .unwrap();
+        let sid = evil
+            .rpc
+            .open_session(soor_proto::v1::OpenSessionReq {
+                priority: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .session_id;
+        let msgs: Vec<_> = planted
+            .iter()
+            .map(|f| soor_proto::v1::PutChunk {
+                framed: f.clone(),
+                priority: 0,
+                session_id: sid.clone(),
+            })
+            .collect();
+        let r = evil
+            .rpc
+            .put_chunks(tokio_stream::iter(msgs))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.accepted, planted.len() as u64);
+    });
+
+    // The owner backs up: its exact copies are missing, so it uploads them.
+    a.backup();
+    let out_dir = tempfile::tempdir().unwrap();
+    let t = out_dir.path().to_str().unwrap();
+    let (code, out) = a.soor(&["restore", "--snapshot", "latest", "--target", t], "");
+    assert_eq!(code, 0, "{out}");
+    let dest = under(out_dir.path(), &a.data().join("victim.bin"));
+    assert!(
+        std::fs::read(dest).unwrap() == content,
+        "restore is byte-identical"
+    );
+}

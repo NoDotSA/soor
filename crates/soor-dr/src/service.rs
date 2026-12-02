@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use soor_core::ChunkId;
-use soor_core::catalogue::pb::{ChunkId as PbChunkId, NodeId as PbNodeId};
+use soor_core::catalogue::pb::{ChunkPtr as PbChunkPtr, NodeId as PbNodeId};
+use soor_core::{ChunkId, ChunkPtr, Kind, format};
 use soor_proto::v1::backup_server::Backup;
 use soor_proto::v1::hello::Role;
 use soor_proto::v1::hello_reply::SkewVerdict;
@@ -192,13 +192,16 @@ fn session_of(b: &[u8]) -> Result<[u8; 16], Status> {
     id16(b, "session_id")
 }
 
-fn chunk_id(p: Option<&PbChunkId>, what: &str) -> Result<ChunkId, Status> {
-    p.and_then(|p| ChunkId::try_from(p).ok())
-        .ok_or_else(|| Status::invalid_argument(format!("{what} must be a 32-byte chunk ID")))
+fn chunk_ptr(p: Option<&PbChunkPtr>, what: &str) -> Result<ChunkPtr, Status> {
+    p.and_then(|p| ChunkPtr::try_from(p).ok()).ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "{what} must name a chunk copy (32-byte ID and 32-byte hash)"
+        ))
+    })
 }
 
-fn chunk_ids(ps: &[PbChunkId]) -> Result<Vec<ChunkId>, Status> {
-    ps.iter().map(|p| chunk_id(Some(p), "chunk ID")).collect()
+fn chunk_ptrs(ps: &[PbChunkPtr]) -> Result<Vec<ChunkPtr>, Status> {
+    ps.iter().map(|p| chunk_ptr(Some(p), "chunk")).collect()
 }
 
 fn check_count(n: usize) -> Result<(), Status> {
@@ -252,13 +255,22 @@ fn store_batch(
     now: u64,
 ) -> Result<(u64, Vec<ChunkId>), Status> {
     let info = s.touch_session(agent, session, now).map_err(store_status)?;
-    let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+    let mut rejected = Vec::new();
+    let mut refs: Vec<&[u8]> = Vec::with_capacity(frames.len());
+    for f in frames {
+        // Index snapshots and log chunks are written by DRs only.
+        match format::parse_framed(f) {
+            Ok(h) if !matches!(h.kind, Kind::Data | Kind::Catalogue) => {
+                rejected.push(h.chunk_id);
+            }
+            _ => refs.push(f),
+        }
+    }
     let results = s
         .put_batch(&refs, info.priority, now)
         .map_err(store_status)?;
     let mut keep = Vec::new();
-    let mut rejected = Vec::new();
-    for (r, f) in results.into_iter().zip(frames) {
+    for (r, f) in results.into_iter().zip(refs) {
         match r {
             PutResult::Stored(id) | PutResult::Duplicate(id) => keep.push(id),
             PutResult::Rejected(_) => match claimed_id(f) {
@@ -370,9 +382,9 @@ impl Backup for Dr {
     ) -> Result<Response<HaveChunksResp>, Status> {
         let agent = agent_of(req.metadata())?;
         let r = req.into_inner();
-        check_count(r.ids.len())?;
+        check_count(r.chunks.len())?;
         let session = session_of(&r.session_id)?;
-        let ids = chunk_ids(&r.ids)?;
+        let ids = chunk_ptrs(&r.chunks)?;
         let missing_idx = self
             .with_store(move |s, now| {
                 s.touch_session(agent, &session, now)
@@ -458,8 +470,8 @@ impl Backup for Dr {
     ) -> Result<Response<Self::GetChunksStream>, Status> {
         agent_of(req.metadata())?;
         let r = req.into_inner();
-        check_count(r.ids.len())?;
-        let ids = chunk_ids(&r.ids)?;
+        check_count(r.chunks.len())?;
+        let ids = chunk_ptrs(&r.chunks)?;
         let (tx, rx) = mpsc::channel(4);
         let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || {
@@ -472,7 +484,7 @@ impl Backup for Dr {
                         None => Err(closed()),
                     });
                 let msg = got.map(|framed| GotChunk {
-                    id: Some(id.into()),
+                    chunk: Some(id.into()),
                     missing: framed.is_none(),
                     framed: framed.unwrap_or_default(),
                 });
@@ -493,7 +505,7 @@ impl Backup for Dr {
         let mut stream = req.into_inner();
         let mut session: Option<[u8; 16]> = None;
         while let Some(part) = stream.message().await? {
-            check_count(part.ids.len())?;
+            check_count(part.chunks.len())?;
             let sid = if part.session_id.is_empty() {
                 session.ok_or_else(no_session)?
             } else {
@@ -505,7 +517,7 @@ impl Backup for Dr {
                 ));
             }
             session = Some(sid);
-            let ids = chunk_ids(&part.ids)?;
+            let ids = chunk_ptrs(&part.chunks)?;
             let reset = part.reset;
             self.with_store(move |s, now| {
                 s.stage_manifest(agent, &sid, &ids, reset, now)
@@ -525,9 +537,9 @@ impl Backup for Dr {
         let input = CommitInput {
             session: session_of(&r.session_id)?,
             snapshot_id: id16(&r.snapshot_id, "snapshot_id")?,
-            snapshot_record: chunk_id(r.snapshot_record.as_ref(), "snapshot_record")?,
-            root: chunk_id(r.root.as_ref(), "root")?,
-            all_chunks: chunk_ids(&r.all_chunks)?,
+            snapshot_record: chunk_ptr(r.snapshot_record.as_ref(), "snapshot_record")?,
+            root: chunk_ptr(r.root.as_ref(), "root")?,
+            all_chunks: chunk_ptrs(&r.all_chunks)?,
             partial: r.partial,
             logical_bytes: r.logical_bytes,
         };

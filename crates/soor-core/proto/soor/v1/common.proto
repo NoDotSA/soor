@@ -7,3 +7,10 @@ package soor.v1;
 
 message ChunkId { bytes id = 1; }   // 32 bytes, keyed BLAKE3
 message NodeId  { bytes id = 1; }   // 32 bytes = BLAKE3(ed25519 public key)
+
+// One exact stored copy of a chunk: its ID and the BLAKE3 of the framed
+// bytes (storage_hash, 32 bytes). Several copies of one ID can exist (for
+// example one uploaded with garbage by a hostile agent); every reference
+// names the copy it means, so dedup, restore, replication and cleanup all
+// use exactly that copy.
+message ChunkPtr { ChunkId id = 1; bytes hash = 2; }

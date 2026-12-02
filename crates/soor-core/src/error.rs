@@ -27,6 +27,8 @@ pub enum Error {
     Decompress,
     #[error("decrypted plaintext does not match its chunk ID")]
     ChunkIdMismatch,
+    #[error("the stored bytes are not the copy that was asked for")]
+    WrongCopy,
     #[error("invalid chunking parameters: {0}")]
     InvalidParams(&'static str),
     #[error("compression failed")]

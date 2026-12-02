@@ -4,7 +4,9 @@ package soor.v1;
 import "soor/v1/common.proto";
 
 // Agent <-> DR and DR <-> DR control protocol. All IDs are raw bytes, never
-// hex strings. Field numbers never change; fields are declared in tag order.
+// hex strings. Field numbers never change (replaced fields are reserved);
+// fields are declared in tag order. Chunks are always named by ChunkPtr
+// (ID + hash of the exact stored copy), never by ID alone.
 // Bulk chunk payloads normally travel on the data lane; the PutChunks and
 // GetChunks RPCs here are the fallback.
 
@@ -57,49 +59,66 @@ message OpenSessionReq {
 message OpenSessionResp { bytes session_id = 1; uint64 expires_ms = 2; }
 message SessionRef { bytes session_id = 1; }
 
-// Session required from agents, empty DR-to-DR. At most 10,000 IDs per call.
-message HaveChunksReq { repeated ChunkId ids = 1; bytes session_id = 2; }
-message HaveChunksResp { repeated uint32 missing_idx = 1; }  // indexes into the request
+// Session required from agents, empty DR-to-DR. At most 10,000 chunks per
+// call. A chunk is present only if exactly that copy is stored.
+message HaveChunksReq {
+  reserved 1;                      // was repeated ChunkId ids
+  bytes session_id = 2;
+  repeated ChunkPtr chunks = 3;
+}
+message HaveChunksResp { repeated uint32 missing_idx = 1; }  // indexes into `chunks`
 
 message PutChunk {
   bytes framed = 1;                // one complete framed chunk
   uint32 priority = 2;             // 0 = high, 1 = normal, 2 = low
   bytes session_id = 3;            // required from agents
 }
+// `rejected` names frames the DR refused by the ID in their header.
 message PutChunksResp { uint64 accepted = 1; repeated ChunkId rejected = 2; }
 
-message GetChunksReq { repeated ChunkId ids = 1; }
-message GotChunk { ChunkId id = 1; bytes framed = 2; bool missing = 3; }
+message GetChunksReq {
+  reserved 1;                      // was repeated ChunkId ids
+  repeated ChunkPtr chunks = 2;
+}
+message GotChunk {
+  reserved 1;                      // was ChunkId id
+  bytes framed = 2;
+  bool missing = 3;
+  ChunkPtr chunk = 4;
+}
 
 // The chunk IDs a snapshot references, staged in parts before the commit
 // (a large snapshot's list does not fit in one message). At most 10,000 IDs
 // per part; reset = true drops what the session staged before.
 message ManifestPart {
+  reserved 2;                      // was repeated ChunkId ids
   bytes session_id = 1;
-  repeated ChunkId ids = 2;
   bool reset = 3;
+  repeated ChunkPtr chunks = 4;
 }
 
 message CommitReq {
-  ChunkId snapshot_record = 1;     // encrypted SnapshotRecord chunk, uploaded in this session
-  ChunkId root = 2;                // root tree chunk
-  repeated ChunkId all_chunks = 3; // added to the staged manifest; together the full chunk list incl. catalogue chunks, which becomes the GC manifest
+  reserved 1, 2, 3;                // were ChunkId snapshot_record, root, all_chunks
   bytes session_id = 4;            // the commit closes the session
   bytes snapshot_id = 5;           // 16 bytes, same ID as inside the SnapshotRecord
   bool partial = 6;
   uint64 logical_bytes = 7;
+  ChunkPtr snapshot_record = 8;    // encrypted SnapshotRecord chunk, uploaded in this session
+  ChunkPtr root = 9;               // root tree chunk
+  repeated ChunkPtr all_chunks = 10; // added to the staged manifest; together the full chunk list incl. catalogue chunks, which becomes the GC manifest
 }
 message CommitResp { bytes snapshot_id = 1; Hlc committed_at = 2; }
 
 message ListSnapshotsReq { NodeId agent = 1; }
 message SnapshotInfo {
+  reserved 6;                      // was ChunkId root
   bytes snapshot_id = 1;
   NodeId agent = 2;
   uint32 priority = 3;
   Hlc committed_at = 4;
   bool partial = 5;
-  ChunkId root = 6;
   uint64 logical_bytes = 7;
+  ChunkPtr root = 8;
 }
 message ListSnapshotsResp { repeated SnapshotInfo snapshots = 1; }
 

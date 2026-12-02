@@ -7,7 +7,9 @@ use soor_core::catalogue::{
     self,
     pb::{ChunkRef, Entry, Tree, entry::Type},
 };
-use soor_core::{ChunkId, Error, KeyRing, Kind, MasterKey, format, seal::CompressionMode};
+use soor_core::{
+    ChunkId, ChunkPtr, Error, KeyRing, Kind, MasterKey, format, seal::CompressionMode,
+};
 use std::collections::HashMap;
 
 fn ring() -> KeyRing {
@@ -22,6 +24,7 @@ fn file(i: u32) -> Entry {
         content: vec![ChunkRef {
             id: Some(ChunkId::from_bytes([(i % 251) as u8; 32]).into()),
             plain_len: 4096,
+            hash: vec![(i % 241) as u8; 32],
             ..Default::default()
         }],
         ..Default::default()
@@ -38,15 +41,15 @@ fn blob(i: u32, len: usize) -> Entry {
     }
 }
 
-fn store(sealed: &catalogue::SealedDir) -> HashMap<ChunkId, Vec<u8>> {
+fn store(sealed: &catalogue::SealedDir) -> HashMap<ChunkPtr, Vec<u8>> {
     sealed
         .chunks
         .iter()
-        .map(|s| (s.chunk_id, s.framed.clone()))
+        .map(|s| (s.ptr(), s.framed.clone()))
         .collect()
 }
 
-fn fetcher(m: &HashMap<ChunkId, Vec<u8>>) -> impl FnMut(&ChunkId) -> Result<Vec<u8>, Error> + '_ {
+fn fetcher(m: &HashMap<ChunkPtr, Vec<u8>>) -> impl FnMut(&ChunkPtr) -> Result<Vec<u8>, Error> + '_ {
     move |id| {
         m.get(id)
             .cloned()
@@ -60,7 +63,7 @@ fn small_directory_is_one_chunk() {
     let entries: Vec<Entry> = (0..10).rev().map(file).collect(); // unsorted input
     let sealed = r.seal_dir(entries.clone()).unwrap();
     assert_eq!(sealed.chunks.len(), 1);
-    assert_eq!(sealed.chunks[0].chunk_id, sealed.root);
+    assert_eq!(sealed.chunks[0].ptr(), sealed.root);
 
     let mut want = entries;
     catalogue::sort_entries(&mut want).unwrap();
@@ -125,7 +128,7 @@ fn splitting_is_deterministic() {
     let a = r.seal_dir(entries.clone()).unwrap();
     let b = r.seal_dir(entries).unwrap();
     assert_eq!(a.root, b.root);
-    let ids = |s: &catalogue::SealedDir| s.chunks.iter().map(|c| c.chunk_id).collect::<Vec<_>>();
+    let ids = |s: &catalogue::SealedDir| s.chunks.iter().map(|c| c.ptr()).collect::<Vec<_>>();
     assert_eq!(ids(&a), ids(&b));
 }
 
@@ -163,7 +166,7 @@ fn read_dir_rejects_a_chunk_that_is_not_the_requested_one() {
     assert!(r.read_dir(&a.root, |_| Ok(wrong.clone())).is_err());
 }
 
-fn cont(name: &[u8], target: ChunkId) -> Entry {
+fn cont(name: &[u8], target: ChunkPtr) -> Entry {
     Entry {
         name: name.to_vec(),
         r#type: Type::Dir as i32,
@@ -194,9 +197,9 @@ fn cont_tree(entries: Vec<Entry>) -> Tree {
 fn read_parent(parent: Tree, part: &soor_core::Sealed) -> Result<Vec<Entry>, Error> {
     let parent = seal_raw(&parent);
     let mut m = HashMap::new();
-    m.insert(parent.chunk_id, parent.framed.clone());
-    m.insert(part.chunk_id, part.framed.clone());
-    ring().read_dir(&parent.chunk_id, fetcher(&m))
+    m.insert(parent.ptr(), parent.framed.clone());
+    m.insert(part.ptr(), part.framed.clone());
+    ring().read_dir(&parent.ptr(), fetcher(&m))
 }
 
 #[test]
@@ -205,7 +208,7 @@ fn malformed_split_trees_are_rejected() {
         entries: vec![file(1)],
         continuation: false,
     });
-    let p = part.chunk_id;
+    let p = part.ptr();
     let one = |e: Entry| cont_tree(vec![e]);
 
     // well-formed control case
@@ -242,12 +245,12 @@ fn parts_must_join_in_sorted_order() {
         continuation: false,
     });
     let parent = seal_raw(&cont_tree(vec![
-        cont(b"\0cont\x000", p0.chunk_id),
-        cont(b"\0cont\x001", p1.chunk_id),
+        cont(b"\0cont\x000", p0.ptr()),
+        cont(b"\0cont\x001", p1.ptr()),
     ]));
     let m: HashMap<_, _> = [&p0, &p1, &parent]
         .iter()
-        .map(|s| (s.chunk_id, s.framed.clone()))
+        .map(|s| (s.ptr(), s.framed.clone()))
         .collect();
-    assert!(ring().read_dir(&parent.chunk_id, fetcher(&m)).is_err());
+    assert!(ring().read_dir(&parent.ptr(), fetcher(&m)).is_err());
 }

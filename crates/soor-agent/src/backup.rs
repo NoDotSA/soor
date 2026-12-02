@@ -10,8 +10,7 @@ use std::collections::HashSet;
 
 use soor_core::catalogue::pb::{NodeId as PbNodeId, SnapshotRecord};
 use soor_core::format::FORMAT_VERSION;
-use soor_core::seal::CompressionMode;
-use soor_core::{ChunkId, KeyRing, Kind, Sealed};
+use soor_core::{ChunkPtr, KeyRing, Sealed};
 use soor_proto::MAX_HAVE_IDS;
 use soor_proto::v1::hello_reply::SkewVerdict;
 use soor_proto::v1::{
@@ -48,19 +47,18 @@ pub struct GroupReport {
 }
 
 /// Uploads through a session: buffers chunk IDs, asks HaveChunks (which
-/// also pins what the DR has), and seals and sends only what is missing.
-struct Uploader<'a> {
+/// also pins what the DR has), and sends only copies the DR lacks.
+struct Uploader {
     rt: Handle,
     rpc: Backup,
     addr: String,
-    ring: &'a KeyRing,
     session: Vec<u8>,
     /// Every chunk the snapshot references.
-    all: Vec<ChunkId>,
-    seen: HashSet<ChunkId>,
-    data: Vec<(ChunkId, Vec<u8>)>,
+    all: Vec<ChunkPtr>,
+    seen: HashSet<ChunkPtr>,
+    data: Vec<(Sealed, u32)>,
     data_bytes: usize,
-    reuse: Vec<ChunkId>,
+    reuse: Vec<ChunkPtr>,
     catalogue: Vec<Sealed>,
     catalogue_bytes: usize,
     /// A reused (cached) chunk is not on the DR: the cache cannot be trusted.
@@ -70,7 +68,7 @@ struct Uploader<'a> {
     uploaded_catalogue: u64,
 }
 
-impl Uploader<'_> {
+impl Uploader {
     fn status(&self, s: tonic::Status) -> Error {
         Error::Dr {
             addr: self.addr.clone(),
@@ -78,7 +76,7 @@ impl Uploader<'_> {
         }
     }
 
-    fn track(&mut self, id: ChunkId) -> bool {
+    fn track(&mut self, id: ChunkPtr) -> bool {
         if self.seen.insert(id) {
             self.all.push(id);
             true
@@ -88,11 +86,11 @@ impl Uploader<'_> {
     }
 
     /// Indexes of `ids` the DR does not have; pins the rest to the session.
-    fn missing(&mut self, ids: &[ChunkId]) -> Result<Vec<usize>, Error> {
+    fn missing(&mut self, ids: &[ChunkPtr]) -> Result<Vec<usize>, Error> {
         let mut out = Vec::new();
         for (n, part) in ids.chunks(MAX_HAVE_IDS).enumerate() {
             let req = HaveChunksReq {
-                ids: part.iter().map(|c| (*c).into()).collect(),
+                chunks: part.iter().map(|c| (*c).into()).collect(),
                 session_id: self.session.clone(),
             };
             let mut rpc = self.rpc.clone();
@@ -148,14 +146,14 @@ impl Uploader<'_> {
         if pending.is_empty() {
             return Ok(());
         }
-        let ids: Vec<ChunkId> = pending.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<ChunkPtr> = pending.iter().map(|(s, _)| s.ptr()).collect();
         let missing = self.missing(&ids)?;
         let mut frames = Vec::with_capacity(missing.len());
+        let mut pending: Vec<Option<(Sealed, u32)>> = pending.into_iter().map(Some).collect();
         for i in missing {
-            if let Some((_, plain)) = pending.get(i) {
-                let s = self.ring.seal(Kind::Data, plain, CompressionMode::Auto)?;
+            if let Some((s, plain_len)) = pending.get_mut(i).and_then(Option::take) {
                 self.uploaded_chunks += 1;
-                self.uploaded_bytes += plain.len() as u64;
+                self.uploaded_bytes += u64::from(plain_len);
                 frames.push(s.framed);
             }
         }
@@ -176,7 +174,7 @@ impl Uploader<'_> {
         if pending.is_empty() {
             return Ok(());
         }
-        let ids: Vec<ChunkId> = pending.iter().map(|s| s.chunk_id).collect();
+        let ids: Vec<ChunkPtr> = pending.iter().map(Sealed::ptr).collect();
         let missing = self.missing(&ids)?;
         let mut frames = Vec::with_capacity(missing.len());
         let mut pending: Vec<Option<Sealed>> = pending.into_iter().map(Some).collect();
@@ -197,20 +195,20 @@ impl Uploader<'_> {
     }
 }
 
-impl Sink for Uploader<'_> {
-    fn data(&mut self, id: ChunkId, plain: Vec<u8>) -> Result<(), Error> {
-        if !self.track(id) {
+impl Sink for Uploader {
+    fn data(&mut self, chunk: Sealed, plain_len: u32) -> Result<(), Error> {
+        if !self.track(chunk.ptr()) {
             return Ok(());
         }
-        self.data_bytes += plain.len();
-        self.data.push((id, plain));
+        self.data_bytes += chunk.framed.len();
+        self.data.push((chunk, plain_len));
         if self.data_bytes >= BATCH_BYTES || self.data.len() >= MAX_HAVE_IDS {
             self.flush_data()?;
         }
         Ok(())
     }
 
-    fn reuse(&mut self, ids: &[ChunkId]) -> Result<(), Error> {
+    fn reuse(&mut self, ids: &[ChunkPtr]) -> Result<(), Error> {
         for id in ids {
             if self.track(*id) {
                 self.reuse.push(*id);
@@ -223,7 +221,7 @@ impl Sink for Uploader<'_> {
     }
 
     fn catalogue(&mut self, chunk: Sealed) -> Result<(), Error> {
-        if !self.track(chunk.chunk_id) {
+        if !self.track(chunk.ptr()) {
             return Ok(());
         }
         // Catalogue chunks are uploaded only after all data they refer to.
@@ -356,7 +354,6 @@ impl Run<'_> {
                     rt,
                     rpc,
                     addr,
-                    ring,
                     session,
                     all: Vec::new(),
                     seen: HashSet::new(),
@@ -422,7 +419,7 @@ impl Run<'_> {
             key_id: self.ring.current_key_id(),
         };
         let sealed = self.ring.seal_snapshot_record(&record)?;
-        let record_id = sealed.chunk_id;
+        let record_id = sealed.ptr();
         let mut all = up.all;
         all.push(record_id);
         let put = PutChunk {
@@ -443,7 +440,7 @@ impl Run<'_> {
             .enumerate()
             .map(|(i, ids)| ManifestPart {
                 session_id: session.clone(),
-                ids: ids.iter().map(|c| (*c).into()).collect(),
+                chunks: ids.iter().map(|c| (*c).into()).collect(),
                 reset: i == 0,
             })
             .collect();
@@ -479,14 +476,14 @@ impl Run<'_> {
 
 /// Totals an uploader hands back after a scan.
 pub struct UploadTotals {
-    pub all: Vec<ChunkId>,
+    pub all: Vec<ChunkPtr>,
     pub stale_cache: bool,
     pub uploaded_chunks: u64,
     pub uploaded_bytes: u64,
     pub uploaded_catalogue: u64,
 }
 
-impl Uploader<'_> {
+impl Uploader {
     fn totals(self) -> UploadTotals {
         UploadTotals {
             all: self.all,
