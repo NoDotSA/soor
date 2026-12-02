@@ -1,4 +1,10 @@
 //! The SOOR agent: configuration, scanning, backup and restore.
 
 pub mod cli;
+pub mod client;
 pub mod config;
+mod error;
+pub mod setup;
+pub mod state;
+
+pub use error::Error;

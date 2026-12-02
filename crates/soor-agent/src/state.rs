@@ -1,0 +1,134 @@
+//! The agent's local state directory: node key, master key, state database.
+//!
+//! The directory is restricted to its owner (Unix mode 0700; on Windows the
+//! ACL grants only SYSTEM, Administrators and the current user).
+
+use std::path::{Path, PathBuf};
+
+use soor_core::{KeyRing, MasterKey, NodeKey, secret_file};
+
+use crate::Error;
+
+pub const NODE_KEY: &str = "node.key";
+pub const MASTER_KEY: &str = "master.key";
+
+pub struct StateDir {
+    path: PathBuf,
+}
+
+impl StateDir {
+    /// Opens an existing state directory without changing it.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        if !path.is_dir() {
+            return Err(Error::NotInitialized(path.to_path_buf()));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Creates the directory if needed and restricts it to its owner.
+    pub fn prepare(path: &Path) -> Result<Self, Error> {
+        std::fs::create_dir_all(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
+        restrict(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn node_key_path(&self) -> PathBuf {
+        self.path.join(NODE_KEY)
+    }
+
+    pub fn master_key_path(&self) -> PathBuf {
+        self.path.join(MASTER_KEY)
+    }
+
+    /// Loads the node key, creating it first if absent. Returns the key and
+    /// whether it was created.
+    pub fn ensure_node_key(&self) -> Result<(NodeKey, bool), Error> {
+        let p = self.node_key_path();
+        if p.exists() {
+            return Ok((self.node_key()?, false));
+        }
+        let k = NodeKey::create_file(&p).map_err(|e| Error::Io(p, e))?;
+        Ok((k, true))
+    }
+
+    pub fn node_key(&self) -> Result<NodeKey, Error> {
+        let p = self.node_key_path();
+        if !p.exists() {
+            return Err(Error::NotInitialized(p));
+        }
+        NodeKey::load_file(&p).map_err(|e| Error::Io(p, e))
+    }
+
+    /// Generates a new master key; refuses to replace an existing one.
+    pub fn create_master_key(&self) -> Result<(), Error> {
+        let p = self.master_key_path();
+        if p.exists() {
+            return Err(Error::Exists(p));
+        }
+        MasterKey::create_file(&p).map_err(|e| Error::Io(p, e))?;
+        Ok(())
+    }
+
+    /// Copies a master key file from another machine.
+    pub fn import_master_key(&self, from: &Path) -> Result<(), Error> {
+        let p = self.master_key_path();
+        if p.exists() {
+            return Err(Error::Exists(p));
+        }
+        let key = secret_file::read(from).map_err(|e| Error::Io(from.to_path_buf(), e))?;
+        secret_file::create(&p, &key).map_err(|e| Error::Io(p, e))
+    }
+
+    pub fn key_ring(&self) -> Result<KeyRing, Error> {
+        let p = self.master_key_path();
+        if !p.exists() {
+            return Err(Error::NoMasterKey(p));
+        }
+        let k = MasterKey::load_file(&p).map_err(|e| Error::Io(p, e))?;
+        Ok(KeyRing::new(k))
+    }
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| Error::Io(path.to_path_buf(), e))
+}
+
+#[cfg(windows)]
+fn restrict(path: &Path) -> Result<(), Error> {
+    // SYSTEM and Administrators by SID, so the command works in any language.
+    let mut cmd = std::process::Command::new("icacls");
+    cmd.arg(path)
+        .arg("/inheritance:r")
+        .args(["/grant:r", "*S-1-5-18:(OI)(CI)F"])
+        .args(["/grant:r", "*S-1-5-32-544:(OI)(CI)F"]);
+    if let (Ok(domain), Ok(user)) = (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        cmd.args(["/grant:r", &format!("{domain}\\{user}:(OI)(CI)F")]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| Error::Permissions(path.to_path_buf(), e.to_string()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(Error::Permissions(
+            path.to_path_buf(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restrict(_path: &Path) -> Result<(), Error> {
+    Ok(())
+}

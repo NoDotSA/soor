@@ -10,11 +10,14 @@ pub mod compress;
 mod error;
 pub mod format;
 pub mod keys;
+pub mod node;
 pub mod seal;
+pub mod secret_file;
 
 pub use error::Error;
 pub use format::{ChunkId, Compression, Kind};
 pub use keys::{KeyRing, MasterKey};
+pub use node::NodeKey;
 pub use seal::{Opened, Sealed};
 
 /// DR-side integrity hash of a framed chunk: plain BLAKE3, no key needed.

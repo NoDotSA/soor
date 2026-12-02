@@ -1,0 +1,115 @@
+//! A DR running in-process on loopback, and config-file helpers.
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use soor_store::store::StoreConfig;
+use tokio::sync::oneshot;
+
+pub struct TestDr {
+    pub addr: String,
+    /// Added to the DR's clock, in milliseconds.
+    pub offset: Arc<AtomicI64>,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub dir: Option<tempfile::TempDir>,
+}
+
+impl TestDr {
+    pub fn start(offset_ms: i64) -> Self {
+        Self::start_in(tempfile::tempdir().unwrap(), offset_ms)
+    }
+
+    /// Starts a DR on an existing data directory (for restarts).
+    pub fn start_in(dir: tempfile::TempDir, offset_ms: i64) -> Self {
+        let offset = Arc::new(AtomicI64::new(offset_ms));
+        let o = Arc::clone(&offset);
+        let now: soor_dr::Now = Arc::new(move || {
+            (soor_agent::client::now_ms() as i64 + o.load(Ordering::SeqCst)) as u64
+        });
+        if !soor_dr::NodeKey::path(dir.path()).exists() {
+            soor_dr::init(dir.path(), now()).unwrap();
+        }
+        let (dr, _) = soor_dr::open(dir.path(), StoreConfig::default(), now).unwrap();
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(l.local_addr().unwrap().to_string()).unwrap();
+                soor_dr::serve(dr, l, async {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .unwrap();
+            });
+        });
+        let addr = addr_rx.recv().unwrap();
+        Self {
+            addr,
+            offset,
+            stop: Some(stop_tx),
+            thread: Some(thread),
+            dir: Some(dir),
+        }
+    }
+
+    /// Stops the server and hands back its data directory for a restart.
+    pub fn stop(mut self) -> tempfile::TempDir {
+        self.halt();
+        self.dir.take().unwrap()
+    }
+
+    fn halt(&mut self) {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+    }
+}
+
+impl Drop for TestDr {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+/// TOML string literal for a path.
+pub fn lit(p: &Path) -> String {
+    format!("{:?}", p.to_str().unwrap())
+}
+
+/// Writes an agent config with its state under `dir`; returns its path.
+pub fn write_config(dir: &Path, drs: &[&str], folders: &str) -> PathBuf {
+    let mut s = format!(
+        "config_version = 1\nstate_dir = {}\n",
+        lit(&dir.join("state"))
+    );
+    for d in drs {
+        s.push_str(&format!("[[dr]]\naddress = \"{d}\"\n"));
+    }
+    s.push_str(folders);
+    let p = dir.join("agent.toml");
+    std::fs::write(&p, s).unwrap();
+    p
+}
+
+/// Runs the CLI with `input` on stdin; returns (exit code, stdout).
+pub fn soor(args: &[&str], input: &str) -> (i32, String) {
+    let mut argv = vec!["soor"];
+    argv.extend_from_slice(args);
+    let mut out = Vec::new();
+    let code = soor_agent::cli::run_io(argv, &mut input.as_bytes(), &mut out);
+    (code, String::from_utf8(out).unwrap())
+}

@@ -1436,12 +1436,21 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "croner",
+ "hex",
  "ignore",
  "jiff",
  "serde",
  "serde_json",
+ "soor-core",
+ "soor-dr",
+ "soor-proto",
+ "soor-store",
  "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
  "toml",
+ "tonic",
 ]
 
 [[package]]
@@ -1454,6 +1463,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
+ "ed25519-dalek",
  "fastcdc",
  "getrandom",
  "hex",
@@ -1464,6 +1474,7 @@ dependencies = [
  "serde_json",
  "soor-core",
  "subtle",
+ "tempfile",
  "thiserror",
  "zeroize",
  "zstd",
@@ -1473,10 +1484,7 @@ dependencies = [
 name = "soor-dr"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "clap",
- "ed25519-dalek",
- "getrandom",
  "hex",
  "soor-core",
  "soor-log",
@@ -1489,7 +1497,6 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]

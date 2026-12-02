@@ -78,6 +78,18 @@ impl MasterKey {
         Ok(key)
     }
 
+    /// Generates a key and stores it in a new file at `path` (development
+    /// key storage until the passphrase-protected key file exists).
+    pub fn create_file(path: &std::path::Path) -> std::io::Result<Self> {
+        let key = Self::generate().map_err(std::io::Error::other)?;
+        crate::secret_file::create(path, &key.0.0)?;
+        Ok(key)
+    }
+
+    pub fn load_file(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self::from_bytes(*crate::secret_file::read(path)?))
+    }
+
     /// `blake3::derive_key(context, key)`, with the hasher state wiped.
     pub(crate) fn derive(&self, context: &str) -> Secret32 {
         let mut h = Zeroizing::new(blake3::Hasher::new_derive_key(context));

@@ -20,6 +20,4 @@ pub enum Error {
     Store(#[from] soor_store::Error),
     #[error("gRPC server: {0}")]
     Transport(#[from] tonic::transport::Error),
-    #[error("the operating system's random source failed")]
-    Random,
 }
