@@ -78,6 +78,73 @@ jobs:
       - name: cargo deny
         run: cargo deny check
 
+  fuzz:
+    name: fuzz (30 s per target)
+    runs-on: [self-hosted]
+    needs: checks
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Ensure C toolchain on runner
+        run: |
+          need() { for t in cc c++ make pkg-config; do command -v "$t" >/dev/null 2>&1 || echo "$t"; done; }
+          missing=$(need | xargs)
+          if [ -n "$missing" ]; then
+            echo "Missing: $missing - installing"
+            if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif sudo -n true 2>/dev/null; then SUDO="sudo -n"; else
+              echo "::error::Missing $missing and the runner user has no passwordless sudo. Install once on the runner host: Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config | RHEL: sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config"
+              exit 1
+            fi
+            if command -v apt-get >/dev/null 2>&1; then
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -q
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q build-essential pkg-config
+            elif command -v dnf >/dev/null 2>&1; then
+              $SUDO dnf install -y -q gcc gcc-c++ make pkgconf-pkg-config
+            else
+              echo "::error::No apt-get or dnf found; install a C toolchain (cc, c++, make, pkg-config) manually."
+              exit 1
+            fi
+            missing=$(need | xargs)
+            [ -z "$missing" ] || { echo "::error::Still missing after install: $missing"; exit 1; }
+          fi
+          cc --version | head -1
+
+      - name: Ensure rustup and pinned nightly
+        working-directory: fuzz
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install   # reads fuzz/rust-toolchain.toml
+          rustc --version
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Fuzz every target
+        working-directory: fuzz
+        run: |
+          set -e
+          for t in $(cargo fuzz list); do
+            corpus="$HOME/.cache/soor-ci/fuzz-corpus/$t"   # kept between runs
+            mkdir -p "$corpus"
+            case "$t" in chunking|seal_roundtrip) max_len=1048576 ;; *) max_len=65536 ;; esac
+            echo "::group::$t"
+            cargo fuzz run -O "$t" "$corpus" -- -max_total_time=30 -max_len="$max_len"
+            echo "::endgroup::"
+          done
+
+      - name: Keep crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
   build:
     name: release build (x86-64, ARM64)
     runs-on: [self-hosted]

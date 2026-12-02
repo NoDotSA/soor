@@ -1,0 +1,45 @@
+[package]
+name = "soor-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "BUSL-1.1"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+soor-core = { path = "../crates/soor-core" }
+
+# Separate workspace: fuzzing needs nightly, the main build does not.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "framed_chunk"
+path = "fuzz_targets/framed_chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalogue"
+path = "fuzz_targets/catalogue.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunking"
+path = "fuzz_targets/chunking.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seal_roundtrip"
+path = "fuzz_targets/seal_roundtrip.rs"
+test = false
+doc = false
+bench = false
