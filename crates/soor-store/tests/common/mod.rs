@@ -22,18 +22,30 @@ pub struct Rig {
     pub data: tempfile::TempDir,
     pub disks: Vec<tempfile::TempDir>,
     pub ids: Vec<DiskId>,
+    /// The DR's node ID.
+    pub node: [u8; 32],
 }
 
 impl Rig {
     pub fn new(n: usize) -> Self {
+        Self::for_node(n, DR)
+    }
+
+    /// Disks labelled for the DR with this node ID.
+    pub fn for_node(n: usize, node: [u8; 32]) -> Self {
         let data = tempfile::tempdir().unwrap();
         let disks: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
-        let mut set = DiskSet::open(DR, &[], &HashMap::new(), T0);
+        let mut set = DiskSet::open(node, &[], &HashMap::new(), T0);
         let ids = disks
             .iter()
             .map(|d| set.add(d.path(), None, data.path(), true, T0).unwrap())
             .collect();
-        Self { data, disks, ids }
+        Self {
+            data,
+            disks,
+            ids,
+            node,
+        }
     }
 
     pub fn cfg(&self, segment_max_bytes: u64) -> StoreConfig {
@@ -54,7 +66,7 @@ impl Rig {
     }
 
     pub fn open(&self, segment_max_bytes: u64) -> Store {
-        Store::open(self.data.path(), DR, self.cfg(segment_max_bytes), T0).unwrap()
+        Store::open(self.data.path(), self.node, self.cfg(segment_max_bytes), T0).unwrap()
     }
 
     pub fn path_of(&self, id: &DiskId) -> &Path {

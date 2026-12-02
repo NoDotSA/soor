@@ -51,6 +51,8 @@ pub trait ShardStore: Send + Sync {
     /// Removes a shard (clearing its immutable flag first).
     fn delete(&self, name: &str) -> Result<(), Error>;
     fn exists(&self, name: &str) -> bool;
+    /// Size of a shard file in bytes.
+    fn len(&self, name: &str) -> Result<u64, Error>;
     /// Every shard file name on the store.
     fn list(&self) -> Result<Vec<String>, Error>;
     fn space(&self) -> Result<Space, Error>;
@@ -212,6 +214,10 @@ impl ShardStore for LocalDisk {
 
     fn exists(&self, name: &str) -> bool {
         self.path_of(name).is_ok_and(|p| p.is_file())
+    }
+
+    fn len(&self, name: &str) -> Result<u64, Error> {
+        Ok(fs::metadata(self.path_of(name)?)?.len())
     }
 
     fn list(&self) -> Result<Vec<String>, Error> {
@@ -418,6 +424,8 @@ impl DiskSet {
             node_id: self.node.to_vec(),
             created_ms: now_ms,
             enclosure: enclosure.clone().unwrap_or_default(),
+            index_seq: 0,
+            index_head: None,
         })?;
         let config = DiskConfig {
             path: path.to_path_buf(),

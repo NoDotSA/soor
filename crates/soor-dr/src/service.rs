@@ -40,6 +40,8 @@ const PUT_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const REBUILD_CHECK_MS: u64 = 5 * 60 * 1000;
 /// How often garbage is collected.
 const GC_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+/// How often the index is snapshotted.
+const INDEX_SNAPSHOT_MS: u64 = 60 * 60 * 1000;
 
 /// Milliseconds since the Unix epoch.
 pub type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -69,10 +71,15 @@ pub struct Dr {
     gc_at: Arc<AtomicU64>,
     /// Last fill alert level logged (percent; 0 none).
     fill_alert: Arc<AtomicU64>,
+    /// Signs index snapshots.
+    key: Arc<soor_core::NodeKey>,
+    /// When the index is snapshotted next.
+    snapshot_at: Arc<AtomicU64>,
 }
 
 impl Dr {
-    pub fn new(store: Store, now: Now) -> Self {
+    pub fn new(store: Store, key: soor_core::NodeKey, now: Now) -> Self {
+        let first_snapshot = now().saturating_add(INDEX_SNAPSHOT_MS);
         Self {
             store: Arc::new(Mutex::new(Some(store))),
             now,
@@ -80,6 +87,8 @@ impl Dr {
             rebuild_at: Arc::new(AtomicU64::new(0)),
             gc_at: Arc::new(AtomicU64::new(0)),
             fill_alert: Arc::new(AtomicU64::new(0)),
+            key: Arc::new(key),
+            snapshot_at: Arc::new(AtomicU64::new(first_snapshot)),
         }
     }
 
@@ -120,6 +129,8 @@ impl Dr {
         let rebuild_at = Arc::clone(&self.rebuild_at);
         let gc_at = Arc::clone(&self.gc_at);
         let fill_alert = Arc::clone(&self.fill_alert);
+        let key = Arc::clone(&self.key);
+        let snapshot_at = Arc::clone(&self.snapshot_at);
         self.with_store(move |s, now| {
             let changed = s.refresh_disks(now).map_err(store_status)?;
             for (i, state) in &changed {
@@ -198,6 +209,18 @@ impl Dr {
                     moved = c.moved_chunks,
                     "segment compacted"
                 );
+            }
+            if now >= snapshot_at.load(Ordering::Relaxed) {
+                snapshot_at.store(now + INDEX_SNAPSHOT_MS, Ordering::Relaxed);
+                match s.write_index_snapshot(&key, now) {
+                    Ok(r) => tracing::info!(
+                        seq = r.seq,
+                        parts = r.parts,
+                        rows = r.rows,
+                        "index snapshot written"
+                    ),
+                    Err(e) => tracing::error!(error = %e, "index snapshot failed"),
+                }
             }
             let r = s.scrub(now).map_err(store_status)?;
             if !r.repaired.is_empty() {

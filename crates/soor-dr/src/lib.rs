@@ -54,8 +54,9 @@ pub fn open(data: &Path, mut cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]
     if cfg.disks.is_empty() {
         cfg.disks = disks::load(data)?;
     }
-    let store = Store::open(data, key.node_id(), cfg, now())?;
-    Ok((Dr::new(store, now), key.node_id()))
+    let id = key.node_id();
+    let store = Store::open(data, id, cfg, now())?;
+    Ok((Dr::new(store, key.into_inner(), now), id))
 }
 
 /// Refuses non-loopback addresses unless `insecure_dev` is set.

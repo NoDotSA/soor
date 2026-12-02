@@ -232,7 +232,17 @@ pub fn open_shard(file: &[u8]) -> Result<(ShardInfo, &[u8]), Error> {
         return Err(Error::Corrupt("shard checksum mismatch"));
     }
     let (bytes, footer) = body.split_at(body.len() - FOOTER_LEN);
-    if footer.get(..8) != Some(SHARD_MAGIC.as_slice()) {
+    let info = parse_footer(footer)?;
+    if bytes.len() != info.shard_size as usize {
+        return Err(Error::Corrupt("shard footer is inconsistent"));
+    }
+    Ok((info, bytes))
+}
+
+/// Parses a shard footer alone (without checking the shard's checksum),
+/// to learn what a shard file holds without reading all of it.
+pub fn parse_footer(footer: &[u8]) -> Result<ShardInfo, Error> {
+    if footer.len() != FOOTER_LEN || footer.get(..8) != Some(SHARD_MAGIC.as_slice()) {
         return Err(Error::Corrupt("bad shard magic"));
     }
     let [k, m, index, zero] = arr::<4>(footer, 24);
@@ -245,7 +255,6 @@ pub fn open_shard(file: &[u8]) -> Result<(ShardInfo, &[u8]), Error> {
     };
     if zero != 0
         || footer.get(40..48) != Some([0u8; 8].as_slice())
-        || bytes.len() != info.shard_size as usize
         || usize::from(index) >= info.layout.width()
         || info
             .layout
@@ -254,5 +263,5 @@ pub fn open_shard(file: &[u8]) -> Result<(ShardInfo, &[u8]), Error> {
     {
         return Err(Error::Corrupt("shard footer is inconsistent"));
     }
-    Ok((info, bytes))
+    Ok(info)
 }

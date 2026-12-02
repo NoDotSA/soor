@@ -157,7 +157,7 @@ impl Store {
             return Ok(Vec::new());
         };
         let policy = self.series_policy(&agent, &series, newest.retention)?;
-        if !self.cfg.cleanup {
+        if !self.cfg.cleanup || self.manifests_missing()? {
             return Ok(Vec::new());
         }
         let candidates: Vec<Candidate> = snaps

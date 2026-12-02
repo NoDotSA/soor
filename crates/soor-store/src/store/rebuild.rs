@@ -513,7 +513,7 @@ impl Store {
     }
 }
 
-fn parse_segment(hex: &str) -> Option<SegmentId> {
+pub(super) fn parse_segment(hex: &str) -> Option<SegmentId> {
     if hex.len() != 32 {
         return None;
     }

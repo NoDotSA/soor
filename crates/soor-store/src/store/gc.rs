@@ -100,6 +100,12 @@ impl Store {
         if !self.cfg.cleanup {
             return Ok(GcReport::default());
         }
+        if self.manifests_missing()? {
+            return Err(Error::InvalidConfig(
+                "snapshot manifests were lost with the index; cleanup stays off until they are restored",
+            ));
+        }
+        let index_chunks = self.index_snapshot_chunks()?;
         let longest = self.longest_recent_backup_ms(now_ms)?;
         if self.cfg.gc_grace_ms <= longest.saturating_mul(2) {
             return Err(Error::InvalidConfig(
@@ -115,6 +121,9 @@ impl Store {
         let tx = self.db.begin_write()?;
         {
             let mut marks = tx.open_table(MARKS)?;
+            for k in &index_chunks {
+                marks.insert(k, ())?;
+            }
             for table in [MANIFESTS, PINS, STAGED] {
                 let t = tx.open_table(table)?;
                 for row in t.iter()? {

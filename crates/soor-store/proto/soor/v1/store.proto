@@ -68,6 +68,55 @@ message DiskLabel {
   bytes node_id = 2;              // the DR that owns the disk
   uint64 created_ms = 3;
   string enclosure = 4;           // failure domain above the disk; empty = none
+  uint64 index_seq = 5;           // the DR's latest index snapshot (0: none)
+  ChunkPlace index_head = 6;      // where its head chunk is stored
+}
+
+// Where one chunk copy is stored, readable without the index.
+message ChunkPlace {
+  ChunkPtr ptr = 1;
+  bytes segment = 2;              // 16 bytes
+  uint64 offset = 3;
+  uint32 framed_len = 4;
+}
+
+// Payload of a signed index snapshot part (kind 2): rows of the DR's index
+// tables. Starts with the DR, sequence number and HLC like every DR chunk.
+message IndexPart {
+  bytes dr_id = 1;
+  uint64 seq = 2;
+  uint64 hlc_wall_ms = 3;
+  uint32 hlc_logical = 4;
+  uint32 part = 5;                // 0-based position in the snapshot
+  repeated IndexRow rows = 6;
+}
+
+// One row: table 1 chunk_copies, 2 segment_records, 3 snapshots,
+// 4 manifest_copies, 5 series_policies, 6 meta (key = name).
+message IndexRow {
+  uint32 table = 1;
+  bytes key = 2;
+  bytes value = 3;
+}
+
+// Payload of the head of an index snapshot (kind 2).
+message IndexHead {
+  bytes dr_id = 1;
+  uint64 seq = 2;
+  uint64 hlc_wall_ms = 3;
+  uint32 hlc_logical = 4;
+  repeated ChunkPlace parts = 5;
+  uint64 rows = 6;
+}
+
+// The index snapshots kept (the newest two), as GC roots.
+message IndexSnapshots {
+  repeated IndexSnapshotRef kept = 1;
+}
+message IndexSnapshotRef {
+  uint64 seq = 1;
+  ChunkPlace head = 2;
+  repeated ChunkPtr chunks = 3;   // head and parts
 }
 
 // What the index knows about one segment.

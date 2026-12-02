@@ -35,4 +35,9 @@ impl NodeKey {
     pub fn node_id(&self) -> [u8; 32] {
         self.0.node_id()
     }
+
+    /// The key itself, for signing what the DR writes.
+    pub fn into_inner(self) -> soor_core::NodeKey {
+        self.0
+    }
 }

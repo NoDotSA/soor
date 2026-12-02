@@ -239,6 +239,7 @@ pub struct Store {
     compaction: gc::Pacer,
     tz: jiff::tz::TimeZone,
     probe: Option<space::SpaceProbe>,
+    node: [u8; 32],
 }
 
 // ---- encoding helpers --------------------------------------------------------
@@ -400,11 +401,13 @@ fn shards_dir(root: &Path) -> PathBuf {
 }
 
 mod gc;
+mod index_snapshot;
 mod rebuild;
 mod retention;
 mod scrub;
 mod space;
 pub use gc::{CompactReport, GcReport};
+pub use index_snapshot::{IndexSnapshotReport, RestoreReport};
 pub use rebuild::{RebuildReport, SweepReport};
 pub use retention::{Candidate as RetentionCandidate, kept_snapshots};
 pub use scrub::ScrubReport;
@@ -503,7 +506,11 @@ impl Store {
             compaction: gc::Pacer::default(),
             tz,
             probe: None,
+            node,
         };
+        if store.index_lost()? {
+            store.restore_index(now_ms)?;
+        }
         store.recover(now_ms)?;
         Ok(store)
     }
