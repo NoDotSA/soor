@@ -88,6 +88,7 @@ impl Dr {
             wall_clock_ms: now_ms,
             transports: vec![],
             features: vec![],
+            cluster_id: vec![],
         };
         match self.rpc.handshake(hello).await {
             Ok(r) => Ok(r.into_inner()),

@@ -77,6 +77,11 @@ fn ed25519_key(cert: &CertificateDer<'_>) -> Option<(Vec<u8>, [u8; 32])> {
     Some((spki.raw.to_vec(), key))
 }
 
+/// The Ed25519 public key a certificate carries.
+pub fn public_key_of(cert: &CertificateDer<'_>) -> Option<[u8; 32]> {
+    ed25519_key(cert).map(|(_, k)| k)
+}
+
 /// The node ID a certificate names: BLAKE3 of its Ed25519 public key.
 pub fn node_of(cert: &CertificateDer<'_>) -> Option<[u8; 32]> {
     ed25519_key(cert).map(|(_, k)| *blake3::hash(&k).as_bytes())

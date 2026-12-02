@@ -1771,6 +1771,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "clap",
+ "data-encoding",
  "getrandom 0.4.3",
  "hex",
  "hyper-util",

@@ -20,6 +20,8 @@ pub(super) const LOG: TableDefinition<[u8; 40], [u8; 64]> = TableDefinition::new
 pub(super) const LOG_MEMBERSHIP: TableDefinition<[u8; 52], [u8; 64]> =
     TableDefinition::new("log_membership");
 
+const META_REMOVED: &str = "removed_from_cluster";
+
 /// How a pulled entry was handled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerEntry {
@@ -186,6 +188,42 @@ impl Store {
         self.save_clock(&tx)?;
         tx.commit()?;
         Ok(PeerEntry::Stored)
+    }
+
+    /// Records that a peer showed this DR its removal from the cluster
+    /// (the signed `DrRemoved` entry).
+    pub fn set_removed(&mut self, removal: &[u8]) -> Result<(), Error> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(super::META)?.insert(META_REMOVED, removal)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The entry that removed this DR from the cluster, if a peer showed it.
+    pub fn removal(&self) -> Result<Option<Vec<u8>>, Error> {
+        let tx = self.db.begin_read()?;
+        Ok(tx
+            .open_table(super::META)?
+            .get(META_REMOVED)?
+            .map(|v| v.value().to_vec()))
+    }
+
+    /// Every membership entry held, as stored, in HLC order.
+    pub fn membership_chunks(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let keys: Vec<[u8; 64]> = {
+            let tx = self.db.begin_read()?;
+            let mut v = Vec::new();
+            for r in tx.open_table(LOG_MEMBERSHIP)?.iter()? {
+                v.push(r?.1.value());
+            }
+            v
+        };
+        keys.iter()
+            .map(|k| {
+                self.get(&ChunkPtr::from_key(k))?
+                    .ok_or(Error::Corrupt("log entry chunk missing"))
+            })
+            .collect()
     }
 
     /// Every membership entry held, in HLC order.

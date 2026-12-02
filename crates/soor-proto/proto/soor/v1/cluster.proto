@@ -1,0 +1,72 @@
+syntax = "proto3";
+package soor.v1;
+
+import "soor/v1/common.proto";
+import "soor/v1/backup.proto";
+
+// DR <-> DR. Served over TLS where each side's certificate carries its
+// node key; the caller's node ID is the key in its certificate. Every call
+// except Join and JoinStatus is for current members only.
+service Cluster {
+  rpc Handshake(Hello) returns (HelloReply);
+  // Entries of any DR's log after a sequence number, as stored (signed
+  // chunks); verified by the reader over these bytes.
+  rpc LogFetch(LogFetchReq) returns (stream LogChunk);
+  rpc Notify(Hint) returns (Ack);
+  rpc GetChunks(GetChunksReq) returns (stream GotChunk);
+  rpc HaveChunks(HaveChunksReq) returns (HaveChunksResp);
+  // A committed snapshot's chunk list, checked by the reader against the
+  // manifest hash in its SnapshotCommitted entry.
+  rpc GetManifest(GetManifestReq) returns (stream ManifestPart);
+  rpc Join(JoinReq) returns (JoinResp);
+  rpc JoinStatus(JoinStatusReq) returns (JoinStatusResp);
+}
+
+message LogFetchReq {
+  NodeId log_owner = 1;
+  uint64 after_seq = 2;            // 0: from the start
+  uint32 limit = 3;                // 0: 1,000; at most 10,000
+}
+message LogChunk { bytes framed = 1; }
+message Hint { NodeId from = 1; NodeId log_owner = 2; uint64 latest_seq = 3; }
+message GetManifestReq { bytes snapshot_id = 1; }
+
+// Sent by a joining DR, whose key is its TLS certificate.
+message JoinReq {
+  bytes secret = 1;                // from the join token
+  string address = 2;              // host:port where peers reach the new DR
+  bytes placement_seed_hash = 3;   // BLAKE3 of its placement seed
+}
+message JoinResp { bytes cluster_id = 1; }
+message JoinStatusReq {}
+message JoinStatusResp {
+  bool member = 1;                 // the caller has been admitted
+  bool refused = 2;                // the token was burned or expired
+}
+
+// Local administration on loopback; each call carries the data
+// directory's admin secret in metadata "soor-admin-secret" (hex).
+service Admin {
+  rpc CreateJoinToken(CreateJoinTokenReq) returns (CreateJoinTokenResp);
+  rpc ApproveJoin(ApproveJoinReq) returns (ApproveJoinResp);
+  rpc RemoveDr(RemoveDrReq) returns (Ack);
+  rpc ClusterStatus(ClusterStatusReq) returns (ClusterStatusResp);
+}
+message CreateJoinTokenReq {}
+message CreateJoinTokenResp { string token = 1; uint64 expires_ms = 2; }
+message ApproveJoinReq { string code = 1; bool immutable = 2; }
+message ApproveJoinResp { NodeId node = 1; string address = 2; }
+message RemoveDrReq { NodeId node = 1; string reason = 2; }
+message ClusterStatusReq {}
+message ClusterMember {
+  NodeId node = 1;
+  string address = 2;
+  bool immutable = 3;
+  bool removed = 4;
+  uint64 log_seq = 5;              // entries of its log held here
+}
+message ClusterStatusResp {
+  bytes cluster_id = 1;
+  repeated ClusterMember members = 2;
+  uint32 pending_joins = 3;
+}

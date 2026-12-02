@@ -142,6 +142,7 @@ fn hello(agent: [u8; 32], wall: u64) -> Hello {
         wall_clock_ms: wall,
         transports: vec![],
         features: vec![],
+        cluster_id: vec![],
     }
 }
 

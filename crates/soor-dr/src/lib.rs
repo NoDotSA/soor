@@ -3,10 +3,14 @@
 //! A DR data directory holds `node.key` (the node's Ed25519 key) and the
 //! chunk store (`index.redb`, `shards/`).
 
+pub mod admin;
 pub mod cluster;
 pub mod disks;
 mod error;
 pub mod identity;
+pub mod join;
+pub mod peer;
+pub mod replicate;
 pub mod service;
 pub mod tls;
 
@@ -79,14 +83,65 @@ pub async fn serve(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), Error> {
+    serve_all(
+        dr,
+        Listeners {
+            backup: listener,
+            peers: None,
+            admin: None,
+        },
+        shutdown,
+    )
+    .await
+}
+
+/// Where a DR listens: agents (`backup`), peers over TLS (`peers`) and the
+/// local admin service (`admin`, loopback only, with the data directory
+/// whose admin secret it checks).
+pub struct Listeners {
+    pub backup: TcpListener,
+    pub peers: Option<TcpListener>,
+    pub admin: Option<(TcpListener, PathBuf)>,
+}
+
+/// Serves agents, peers and the admin service until `shutdown`, with
+/// maintenance running in the background.
+pub async fn serve_all(
+    dr: Dr,
+    l: Listeners,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<(), Error> {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|v| *v).await;
+    };
     let maint = tokio::spawn(maintenance(dr.clone()));
+    let peers = l.peers.map(|p| {
+        let (dr, rx) = (dr.clone(), stop_rx.clone());
+        tokio::spawn(async move { peer::serve_peers(dr, p, stopped(rx)).await })
+    });
+    let admin = l.admin.map(|(a, data)| {
+        let (dr, rx) = (dr.clone(), stop_rx.clone());
+        tokio::spawn(async move { admin::serve_admin(dr, &data, a, stopped(rx)).await })
+    });
     let svc = BackupServer::new(dr.clone())
         .max_decoding_message_size(MAX_GRPC_MESSAGE)
         .max_encoding_message_size(MAX_GRPC_MESSAGE);
     let res = Server::builder()
         .add_service(svc)
-        .serve_with_incoming_shutdown(TcpIncoming::from(listener), shutdown)
+        .serve_with_incoming_shutdown(TcpIncoming::from(l.backup), async {
+            shutdown.await;
+            let _ = stop_tx.send(true);
+        })
         .await;
+    let _ = stop_tx.send(true);
+    for task in [peers, admin].into_iter().flatten() {
+        match task.await {
+            Ok(Err(e)) => tracing::error!(error = %e, "server stopped with an error"),
+            Err(e) => tracing::error!(error = %e, "server task failed"),
+            Ok(Ok(())) => {}
+        }
+    }
     maint.abort();
     // Wait until the task is gone so it no longer holds the store.
     let _ = maint.await;
@@ -143,6 +198,12 @@ enum Cmd {
         /// deleted; must exceed twice the longest backup.
         #[arg(long, default_value_t = 48)]
         cleanup_grace_hours: u64,
+        /// Where peers connect (TLS, pinned to node keys).
+        #[arg(long, default_value = peer::DEFAULT_PEER_LISTEN)]
+        peer_listen: SocketAddr,
+        /// The local admin service (loopback only).
+        #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
+        admin_listen: SocketAddr,
     },
     /// Manage data disks.
     Disk {
@@ -158,11 +219,11 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ClusterCmd {
-    /// Found a new cluster with this DR as its first member.
+    /// Found a new cluster with this DR as its first member (DR stopped).
     Init {
         #[arg(long)]
         data: PathBuf,
-        /// host:port where the other DRs reach this one.
+        /// host:port where the other DRs reach this one (its peer port).
         #[arg(long)]
         address: String,
     },
@@ -170,6 +231,51 @@ enum ClusterCmd {
     Status {
         #[arg(long)]
         data: PathBuf,
+        /// Ask the running DR at this admin address instead of reading
+        /// the stopped DR's data directory.
+        #[arg(long)]
+        admin: Option<SocketAddr>,
+    },
+    /// Create a one-time join token on a running member.
+    Token {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
+        admin: SocketAddr,
+    },
+    /// Join this (stopped) DR to a cluster with a token from a member.
+    Join {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        token: String,
+        /// host:port where the other DRs reach this one (its peer port).
+        #[arg(long)]
+        address: String,
+    },
+    /// Admit a joining DR on a running member by the code it shows.
+    Approve {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        code: String,
+        /// The new DR keeps every backup (never deletes).
+        #[arg(long)]
+        immutable: bool,
+        #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
+        admin: SocketAddr,
+    },
+    /// Remove a DR from the cluster, from a running member.
+    Remove {
+        #[arg(long)]
+        data: PathBuf,
+        /// Node ID (hex) of the DR to remove.
+        #[arg(long)]
+        node: String,
+        #[arg(long, default_value = "removed by admin")]
+        reason: String,
+        #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
+        admin: SocketAddr,
     },
 }
 
@@ -258,7 +364,107 @@ fn exec(cli: Cli) -> Result<(), Error> {
             Ok(())
         }
         Cmd::Cluster {
-            cmd: ClusterCmd::Status { data },
+            cmd:
+                ClusterCmd::Status {
+                    data,
+                    admin: Some(admin),
+                },
+        } => runtime(&data)?.block_on(async {
+            let s = admin::AdminConn::connect(&data, admin)
+                .await?
+                .status()
+                .await?;
+            if s.cluster_id.is_empty() {
+                println!("not in a cluster");
+                return Ok(());
+            }
+            println!("cluster {}", hex::encode(&s.cluster_id));
+            for m in s.members {
+                println!(
+                    "{} {} {} log {}{}",
+                    hex::encode(m.node.map(|n| n.id).unwrap_or_default()),
+                    m.address,
+                    if m.removed { "removed" } else { "member" },
+                    m.log_seq,
+                    if m.immutable { " immutable" } else { "" }
+                );
+            }
+            if s.pending_joins > 0 {
+                println!("{} join request(s) waiting for a code", s.pending_joins);
+            }
+            Ok(())
+        }),
+        Cmd::Cluster {
+            cmd: ClusterCmd::Token { data, admin },
+        } => runtime(&data)?.block_on(async {
+            let t = admin::AdminConn::connect(&data, admin)
+                .await?
+                .create_token()
+                .await?;
+            println!("{}", t.token);
+            println!("valid for 15 minutes; enter it on the new DR with `soor-dr cluster join`");
+            Ok(())
+        }),
+        Cmd::Cluster {
+            cmd:
+                ClusterCmd::Join {
+                    data,
+                    token,
+                    address,
+                },
+        } => runtime(&data)?.block_on(async {
+            let id = cluster::join(&data, &token, &address, now, |code| {
+                println!(
+                    "join code {} {} - type it on the member with `soor-dr cluster approve --code`",
+                    &code[..4],
+                    &code[4..]
+                );
+            })
+            .await?;
+            println!("joined cluster {}", hex::encode(id));
+            Ok(())
+        }),
+        Cmd::Cluster {
+            cmd:
+                ClusterCmd::Approve {
+                    data,
+                    code,
+                    immutable,
+                    admin,
+                },
+        } => runtime(&data)?.block_on(async {
+            let r = admin::AdminConn::connect(&data, admin)
+                .await?
+                .approve(&code, immutable)
+                .await?;
+            println!(
+                "admitted {} at {}",
+                hex::encode(r.node.map(|n| n.id).unwrap_or_default()),
+                r.address
+            );
+            Ok(())
+        }),
+        Cmd::Cluster {
+            cmd:
+                ClusterCmd::Remove {
+                    data,
+                    node,
+                    reason,
+                    admin,
+                },
+        } => runtime(&data)?.block_on(async {
+            let mut id = [0u8; 32];
+            hex::decode_to_slice(&node, &mut id)
+                .map_err(|_| Error::Cluster("--node must be 64 hex characters"))?;
+            admin::AdminConn::connect(&data, admin)
+                .await?
+                .remove(id, &reason)
+                .await?;
+            println!("removed {node}");
+            Ok(())
+        }),
+        Cmd::Cluster {
+            cmd: ClusterCmd::Status { data, admin: None },
         } => {
             let c = cluster::status(&data, now())?;
             match c.cluster_id {
@@ -305,6 +511,8 @@ fn exec(cli: Cli) -> Result<(), Error> {
             time_zone,
             no_cleanup,
             cleanup_grace_hours,
+            peer_listen,
+            admin_listen,
         } => {
             check_listen(listen, insecure_dev)?;
             let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.clone(), e))?;
@@ -319,6 +527,15 @@ fn exec(cli: Cli) -> Result<(), Error> {
                 let listener = TcpListener::bind(listen)
                     .await
                     .map_err(|e| Error::Io(data.clone(), e))?;
+                let peers = TcpListener::bind(peer_listen)
+                    .await
+                    .map_err(|e| Error::Io(data.clone(), e))?;
+                if !admin_listen.ip().is_loopback() {
+                    return Err(Error::Cluster("the admin service only listens on loopback"));
+                }
+                let admin = TcpListener::bind(admin_listen)
+                    .await
+                    .map_err(|e| Error::Io(data.clone(), e))?;
                 if !listen.ip().is_loopback() {
                     tracing::warn!(
                         %listen,
@@ -326,11 +543,23 @@ fn exec(cli: Cli) -> Result<(), Error> {
                     );
                 }
                 tracing::info!(node = %hex::encode(id), %listen, "serving");
-                serve(dr, listener, async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
+                serve_all(
+                    dr,
+                    Listeners {
+                        backup: listener,
+                        peers: Some(peers),
+                        admin: Some((admin, data.clone())),
+                    },
+                    async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    },
+                )
                 .await
             })
         }
     }
+}
+
+fn runtime(data: &Path) -> Result<tokio::runtime::Runtime, Error> {
+    tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.to_path_buf(), e))
 }

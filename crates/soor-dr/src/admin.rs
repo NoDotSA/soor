@@ -1,0 +1,332 @@
+//! Local administration of a running DR: the `Admin` service on loopback,
+//! and the CLI side that calls it.
+//!
+//! Each call carries the data directory's admin secret (`admin.secret`,
+//! 32 random bytes, owner-only), so only someone who can read the data
+//! directory can administer the DR.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use prost::Message;
+use soor_core::catalogue::pb::NodeId as PbNodeId;
+use soor_log::entry::types;
+use soor_proto::v1::admin_client::AdminClient;
+use soor_proto::v1::admin_server::{Admin, AdminServer};
+use soor_proto::v1::{
+    Ack, ApproveJoinReq, ApproveJoinResp, ClusterMember, ClusterStatusReq, ClusterStatusResp,
+    CreateJoinTokenReq, CreateJoinTokenResp, RemoveDrReq,
+};
+use tokio::net::TcpListener;
+use tonic::metadata::MetadataValue;
+use tonic::transport::Channel;
+use tonic::{Request, Response, Status};
+
+use crate::join::{TOKEN_LIFETIME_MS, Token};
+use crate::service::{Dr, store_status};
+use crate::{Error, NodeKey};
+
+/// Metadata key carrying the admin secret (hex).
+pub const SECRET_METADATA: &str = "soor-admin-secret";
+/// Default address of the admin service.
+pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:7444";
+const SECRET_FILE: &str = "admin.secret";
+
+pub fn secret_path(data: &Path) -> PathBuf {
+    data.join(SECRET_FILE)
+}
+
+/// The data directory's admin secret, created on first use.
+pub fn secret(data: &Path) -> Result<[u8; 32], Error> {
+    let p = secret_path(data);
+    if !p.exists() {
+        let mut s = [0u8; 32];
+        getrandom::fill(&mut s).map_err(|_| Error::Cluster("the random source failed"))?;
+        soor_core::secret_file::create(&p, &s).map_err(|e| Error::Io(p.clone(), e))?;
+    }
+    Ok(*soor_core::secret_file::read(&p).map_err(|e| Error::Io(p, e))?)
+}
+
+/// The `Admin` service of one DR.
+#[derive(Clone)]
+pub struct AdminService {
+    dr: Dr,
+    secret: [u8; 32],
+}
+
+impl AdminService {
+    fn check<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        let given = req
+            .metadata()
+            .get(SECRET_METADATA)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| hex::decode(s).ok())
+            .unwrap_or_default();
+        let expected = self.secret;
+        let ok = given.len() == expected.len()
+            && given
+                .iter()
+                .zip(expected.iter())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0;
+        if ok {
+            Ok(())
+        } else {
+            Err(Status::unauthenticated("wrong admin secret"))
+        }
+    }
+}
+
+fn node(id: &[u8; 32]) -> PbNodeId {
+    PbNodeId { id: id.to_vec() }
+}
+
+#[tonic::async_trait]
+impl Admin for AdminService {
+    async fn create_join_token(
+        &self,
+        req: Request<CreateJoinTokenReq>,
+    ) -> Result<Response<CreateJoinTokenResp>, Status> {
+        self.check(&req)?;
+        let me = self.dr.key.node_id();
+        let cluster = self
+            .dr
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?;
+        let cluster_id = cluster
+            .cluster_id
+            .ok_or_else(|| Status::failed_precondition("this DR is not in a cluster"))?;
+        let address = cluster
+            .members
+            .get(&me)
+            .filter(|m| m.removed.is_none())
+            .map(|m| m.address.clone())
+            .ok_or_else(|| Status::failed_precondition("this DR is not a member"))?;
+        let mut secret = [0u8; 16];
+        getrandom::fill(&mut secret).map_err(|_| Status::internal("random source failed"))?;
+        let expires_ms = self.dr.now_ms() + TOKEN_LIFETIME_MS;
+        self.dr
+            .joins
+            .lock()
+            .map_err(|_| Status::internal("lock poisoned"))?
+            .issue(&secret, expires_ms);
+        let token = Token {
+            cluster_id,
+            dr1: me,
+            secret,
+            expires_ms,
+            address,
+        };
+        Ok(Response::new(CreateJoinTokenResp {
+            token: token.encode(),
+            expires_ms,
+        }))
+    }
+
+    async fn approve_join(
+        &self,
+        req: Request<ApproveJoinReq>,
+    ) -> Result<Response<ApproveJoinResp>, Status> {
+        self.check(&req)?;
+        let r = req.into_inner();
+        let now = self.dr.now_ms();
+        let p = self
+            .dr
+            .joins
+            .lock()
+            .map_err(|_| Status::internal("lock poisoned"))?
+            .approve(&r.code, now)
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
+        let entry = soor_log::pb::DrJoined {
+            node: Some(node(&p.node)),
+            public_key: p.public_key.to_vec(),
+            address: p.address.clone(),
+            immutable: r.immutable,
+            placement_seed_hash: p.placement_seed_hash.clone(),
+        };
+        self.dr
+            .with_store(move |s, now| {
+                s.append_log(types::DR_JOINED, entry.encode_to_vec(), now)
+                    .map_err(store_status)
+            })
+            .await?;
+        tracing::warn!(node = %hex::encode(p.node), address = %p.address, "DR joined the cluster");
+        Ok(Response::new(ApproveJoinResp {
+            node: Some(node(&p.node)),
+            address: p.address,
+        }))
+    }
+
+    async fn remove_dr(&self, req: Request<RemoveDrReq>) -> Result<Response<Ack>, Status> {
+        self.check(&req)?;
+        let r = req.into_inner();
+        let who: [u8; 32] = r
+            .node
+            .as_ref()
+            .and_then(|n| n.id.as_slice().try_into().ok())
+            .ok_or_else(|| Status::invalid_argument("node must be a 32-byte node ID"))?;
+        if who == self.dr.key.node_id() {
+            return Err(Status::invalid_argument(
+                "remove this DR from another member",
+            ));
+        }
+        let entry = soor_log::pb::DrRemoved {
+            node: Some(node(&who)),
+            reason: r.reason,
+        };
+        self.dr
+            .with_store(move |s, now| {
+                if !s.cluster().map_err(store_status)?.is_member(&who) {
+                    return Err(Status::not_found("not a current member"));
+                }
+                s.append_log(types::DR_REMOVED, entry.encode_to_vec(), now)
+                    .map_err(store_status)
+            })
+            .await?;
+        tracing::warn!(node = %hex::encode(who), "DR removed from the cluster");
+        Ok(Response::new(Ack {}))
+    }
+
+    async fn cluster_status(
+        &self,
+        req: Request<ClusterStatusReq>,
+    ) -> Result<Response<ClusterStatusResp>, Status> {
+        self.check(&req)?;
+        let (cluster_id, members) = self
+            .dr
+            .with_store(|s, _| {
+                let c = s.cluster().map_err(store_status)?;
+                let mut members = Vec::new();
+                for m in c.members.values() {
+                    members.push(ClusterMember {
+                        node: Some(node(&m.node)),
+                        address: m.address.clone(),
+                        immutable: m.immutable,
+                        removed: m.removed.is_some(),
+                        log_seq: s.log_head(&m.node).map_err(store_status)?,
+                    });
+                }
+                Ok((
+                    c.cluster_id.map(|i| i.to_vec()).unwrap_or_default(),
+                    members,
+                ))
+            })
+            .await?;
+        let pending = self
+            .dr
+            .joins
+            .lock()
+            .map_err(|_| Status::internal("lock poisoned"))?
+            .pending_count(self.dr.now_ms());
+        Ok(Response::new(ClusterStatusResp {
+            cluster_id,
+            members,
+            pending_joins: u32::try_from(pending).unwrap_or(u32::MAX),
+        }))
+    }
+}
+
+/// Serves the `Admin` service on a loopback `listener` until `shutdown`.
+pub async fn serve_admin(
+    dr: Dr,
+    data: &Path,
+    listener: TcpListener,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<(), Error> {
+    let addr = listener
+        .local_addr()
+        .map_err(|e| Error::Io(data.to_path_buf(), e))?;
+    if !addr.ip().is_loopback() {
+        return Err(Error::Cluster("the admin service only listens on loopback"));
+    }
+    let svc = AdminService {
+        dr,
+        secret: secret(data)?,
+    };
+    tonic::transport::Server::builder()
+        .add_service(AdminServer::new(svc))
+        .serve_with_incoming_shutdown(
+            tokio_stream::wrappers::TcpListenerStream::new(listener),
+            shutdown,
+        )
+        .await?;
+    Ok(())
+}
+
+/// A CLI connection to a running DR's admin service.
+pub struct AdminConn {
+    client: AdminClient<Channel>,
+    secret: String,
+}
+
+impl AdminConn {
+    pub async fn connect(data: &Path, addr: SocketAddr) -> Result<Self, Error> {
+        if !NodeKey::path(data).exists() {
+            return Err(Error::NotInitialized(data.to_path_buf()));
+        }
+        let secret = hex::encode(secret(data)?);
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .map_err(|e| Error::Peer(addr.to_string(), e.to_string()))?
+            .connect()
+            .await
+            .map_err(|e| Error::Peer(addr.to_string(), format!("is the DR running? ({e})")))?;
+        Ok(Self {
+            client: AdminClient::new(channel),
+            secret,
+        })
+    }
+
+    fn req<T>(&self, msg: T) -> Result<Request<T>, Error> {
+        let mut r = Request::new(msg);
+        let v = MetadataValue::try_from(self.secret.as_str())
+            .map_err(|_| Error::Cluster("bad admin secret"))?;
+        r.metadata_mut().insert(SECRET_METADATA, v);
+        Ok(r)
+    }
+
+    pub async fn create_token(&mut self) -> Result<CreateJoinTokenResp, Error> {
+        let r = self.req(CreateJoinTokenReq {})?;
+        Ok(self
+            .client
+            .create_join_token(r)
+            .await
+            .map_err(status)?
+            .into_inner())
+    }
+
+    pub async fn approve(&mut self, code: &str, immutable: bool) -> Result<ApproveJoinResp, Error> {
+        let r = self.req(ApproveJoinReq {
+            code: code.to_owned(),
+            immutable,
+        })?;
+        Ok(self
+            .client
+            .approve_join(r)
+            .await
+            .map_err(status)?
+            .into_inner())
+    }
+
+    pub async fn remove(&mut self, node_id: [u8; 32], reason: &str) -> Result<(), Error> {
+        let r = self.req(RemoveDrReq {
+            node: Some(node(&node_id)),
+            reason: reason.to_owned(),
+        })?;
+        self.client.remove_dr(r).await.map_err(status)?;
+        Ok(())
+    }
+
+    pub async fn status(&mut self) -> Result<ClusterStatusResp, Error> {
+        let r = self.req(ClusterStatusReq {})?;
+        Ok(self
+            .client
+            .cluster_status(r)
+            .await
+            .map_err(status)?
+            .into_inner())
+    }
+}
+
+fn status(s: Status) -> Error {
+    Error::Peer("admin".into(), s.message().to_owned())
+}

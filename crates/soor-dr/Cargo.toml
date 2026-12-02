@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 blake3 = "=1.8.9"
+data-encoding = "=2.11.1"
 clap = { version = "=4.6.10", features = ["derive"] }
 getrandom = "=0.4.3"
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
@@ -29,7 +30,7 @@ thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 tokio-stream = { version = "=0.1.19", features = ["net"] }
-tonic = { version = "=0.14.9", features = ["tls-connect-info"] }
+tonic = { version = "=0.14.9", features = ["tls-ring"] }
 tower = { version = "=0.5.3", features = ["util"] }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde", "display"] }
 tracing = "=0.1.44"

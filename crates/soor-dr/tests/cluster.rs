@@ -1,0 +1,247 @@
+//! Joining DRs into a cluster and removing them, end to end on loopback.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use soor_core::catalogue::pb::NodeId;
+use soor_dr::admin::AdminConn;
+use soor_dr::{Listeners, cluster, peer};
+use soor_proto::v1::LogFetchReq;
+use soor_store::store::StoreConfig;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+/// A DR serving agents, peers and admin on loopback.
+struct Node {
+    data: tempfile::TempDir,
+    peer_addr: SocketAddr,
+    admin_addr: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Node {
+    /// Initializes a data directory and binds its peer port (not serving).
+    async fn prepare() -> (tempfile::TempDir, TcpListener) {
+        let data = tempfile::tempdir().unwrap();
+        soor_dr::init(data.path(), soor_dr::system_now()()).unwrap();
+        let peers = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        (data, peers)
+    }
+
+    async fn start(data: tempfile::TempDir, peers: TcpListener) -> Self {
+        let peer_addr = peers.local_addr().unwrap();
+        let cfg = StoreConfig {
+            reserve: Some(0),
+            pause_at_percent: [u64::MAX; 3],
+            ..StoreConfig::default()
+        };
+        let (dr, _) = soor_dr::open(data.path(), cfg, soor_dr::system_now()).unwrap();
+        let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin_addr = admin.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let path = data.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            soor_dr::serve_all(
+                dr,
+                Listeners {
+                    backup,
+                    peers: Some(peers),
+                    admin: Some((admin, path)),
+                },
+                async {
+                    let _ = rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+        Self {
+            data,
+            peer_addr,
+            admin_addr,
+            stop: Some(tx),
+            task: Some(task),
+        }
+    }
+
+    async fn admin(&self) -> AdminConn {
+        AdminConn::connect(self.data.path(), self.admin_addr)
+            .await
+            .unwrap()
+    }
+
+    async fn stop(mut self) -> tempfile::TempDir {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        if let Some(t) = self.task.take() {
+            t.await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::mem::replace(&mut self.data, dir)
+    }
+}
+
+fn node_id(data: &Path) -> [u8; 32] {
+    soor_dr::NodeKey::load(data).unwrap().node_id()
+}
+
+/// A founded, running DR1.
+async fn founder() -> Node {
+    let (data, peers) = Node::prepare().await;
+    let addr = peers.local_addr().unwrap().to_string();
+    cluster::init(data.path(), &addr, soor_dr::system_now()()).unwrap();
+    Node::start(data, peers).await
+}
+
+/// Joins a new DR through `member`, typing `codes` (None = the right one)
+/// on the member. Returns the new DR's directory and peer listener.
+async fn join(
+    member: &Node,
+    codes: &[Option<&str>],
+) -> (
+    Result<[u8; 16], soor_dr::Error>,
+    tempfile::TempDir,
+    TcpListener,
+) {
+    let (data, peers) = Node::prepare().await;
+    let addr = peers.local_addr().unwrap().to_string();
+    let token = member.admin().await.create_token().await.unwrap().token;
+    let (code_tx, code_rx) = oneshot::channel::<String>();
+    let path = data.path().to_path_buf();
+    let joining = tokio::spawn(async move {
+        cluster::join(&path, &token, &addr, soor_dr::system_now(), move |c| {
+            let _ = code_tx.send(c.to_owned());
+        })
+        .await
+    });
+    let right = code_rx.await.unwrap();
+    let mut admin = member.admin().await;
+    for c in codes {
+        let typed = c.map_or_else(|| right.clone(), str::to_owned);
+        let _ = admin.approve(&typed, false).await;
+    }
+    (joining.await.unwrap(), data, peers)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dr_joins_with_the_code_it_shows() {
+    let dr1 = founder().await;
+    let (r, data2, _peers2) = join(&dr1, &[None]).await;
+    let cluster_id = r.unwrap();
+
+    // Both DRs see the same two members.
+    let c2 = cluster::status(data2.path(), 0).unwrap();
+    assert_eq!(c2.cluster_id, Some(cluster_id));
+    assert!(c2.is_member(&node_id(dr1.data.path())));
+    assert!(c2.is_member(&node_id(data2.path())));
+    let s1 = dr1.admin().await.status().await.unwrap();
+    assert_eq!(s1.cluster_id, cluster_id.to_vec());
+    assert_eq!(s1.members.len(), 2);
+    assert!(s1.members.iter().all(|m| !m.removed));
+    dr1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_wrong_codes_refuse_the_join() {
+    let dr1 = founder().await;
+    let (r, _data2, _p) = join(
+        &dr1,
+        &[Some("11111111"), Some("22222222"), Some("33333333")],
+    )
+    .await;
+    assert!(r.is_err(), "{r:?}");
+    let s1 = dr1.admin().await.status().await.unwrap();
+    assert_eq!(s1.members.len(), 1, "nobody was admitted");
+    dr1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_members_are_served() {
+    let dr1 = founder().await;
+    let dr1_id = node_id(dr1.data.path());
+    let stranger = soor_core::NodeKey::from_seed(&[0x5a; 32]);
+    let mut c = peer::connect(&stranger, dr1.peer_addr, dr1_id)
+        .await
+        .unwrap();
+    let e = c
+        .log_fetch(LogFetchReq {
+            log_owner: Some(NodeId {
+                id: dr1_id.to_vec(),
+            }),
+            after_seq: 0,
+            limit: 0,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::PermissionDenied);
+    // Pinning the wrong node ID fails at TLS.
+    assert!(
+        peer::connect(&stranger, dr1.peer_addr, [0; 32])
+            .await
+            .is_err()
+    );
+    dr1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_dr_learns_it_was_removed() {
+    let dr1 = founder().await;
+    let (r, data2, peers2) = join(&dr1, &[None]).await;
+    let cluster_id = r.unwrap();
+    let dr2_id = node_id(data2.path());
+    dr1.admin()
+        .await
+        .remove(dr2_id, "decommissioned")
+        .await
+        .unwrap();
+    let s1 = dr1.admin().await.status().await.unwrap();
+    assert!(
+        s1.members
+            .iter()
+            .any(|m| m.node.as_ref().unwrap().id == dr2_id.to_vec() && m.removed)
+    );
+
+    // DR2 comes back and shakes hands: it is told, with the signed entry.
+    let dr2 = Node::start(data2, peers2).await;
+    // DR2's own key, to dial DR1 with.
+    let key = Arc::new(
+        soor_dr::NodeKey::load(dr2.data.path())
+            .unwrap()
+            .into_inner(),
+    );
+    let mut c = peer::connect(&key, dr1.peer_addr, node_id(dr1.data.path()))
+        .await
+        .unwrap();
+    let reply = c
+        .handshake(soor_proto::v1::Hello {
+            min_version: 1,
+            max_version: 1,
+            node: Some(NodeId {
+                id: dr2_id.to_vec(),
+            }),
+            role: soor_proto::v1::hello::Role::Dr as i32,
+            wall_clock_ms: soor_dr::system_now()(),
+            transports: vec![],
+            features: vec![],
+            cluster_id: cluster_id.to_vec(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.removed);
+    let (e, _) = soor_log::entry::Entry::open(&reply.removal).unwrap();
+    assert_eq!(e.kind, soor_log::entry::types::DR_REMOVED);
+    assert!(reply.heads.is_empty(), "nothing else is shared");
+    dr2.stop().await;
+    dr1.stop().await;
+}

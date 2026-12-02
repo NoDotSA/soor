@@ -60,7 +60,7 @@ type Agent = [u8; 32];
 #[derive(Clone)]
 pub struct Dr {
     /// `None` once closed.
-    store: Arc<Mutex<Option<Store>>>,
+    pub(crate) store: Arc<Mutex<Option<Store>>>,
     now: Now,
     /// Last clock verdict per agent; agents whose clock is refused cannot
     /// open sessions until a handshake within limits.
@@ -71,8 +71,12 @@ pub struct Dr {
     gc_at: Arc<AtomicU64>,
     /// Last fill alert level logged (percent; 0 none).
     fill_alert: Arc<AtomicU64>,
-    /// Signs index snapshots.
-    key: Arc<soor_core::NodeKey>,
+    /// Signs index snapshots and log entries; the DR's TLS identity.
+    pub(crate) key: Arc<soor_core::NodeKey>,
+    /// Join tokens issued and join requests waiting for a code.
+    pub(crate) joins: Arc<Mutex<crate::join::Joins>>,
+    /// Woken by a peer's hint: pull now instead of at the next period.
+    pub(crate) pull_now: Arc<tokio::sync::Notify>,
     /// When the index is snapshotted next.
     snapshot_at: Arc<AtomicU64>,
 }
@@ -88,6 +92,8 @@ impl Dr {
             gc_at: Arc::new(AtomicU64::new(0)),
             fill_alert: Arc::new(AtomicU64::new(0)),
             key,
+            joins: Arc::new(Mutex::new(crate::join::Joins::default())),
+            pull_now: Arc::new(tokio::sync::Notify::new()),
             snapshot_at: Arc::new(AtomicU64::new(first_snapshot)),
         }
     }
@@ -262,18 +268,18 @@ impl Dr {
     }
 }
 
-fn closed() -> Status {
+pub(crate) fn closed() -> Status {
     Status::unavailable("the DR is shutting down")
 }
 
 /// A status with the machine-readable error string in `soor-error`.
-fn coded(code: Code, soor: &'static str, msg: impl Into<String>) -> Status {
+pub(crate) fn coded(code: Code, soor: &'static str, msg: impl Into<String>) -> Status {
     let mut md = MetadataMap::new();
     md.insert(errors::METADATA_KEY, MetadataValue::from_static(soor));
     Status::with_metadata(code, msg, md)
 }
 
-fn store_status(e: soor_store::Error) -> Status {
+pub(crate) fn store_status(e: soor_store::Error) -> Status {
     use soor_store::Error as E;
     match e {
         E::SessionUnknown | E::SessionExpired => {
@@ -318,7 +324,7 @@ fn agent_of(md: &MetadataMap) -> Result<Agent, Status> {
     Ok(id)
 }
 
-fn id16(b: &[u8], what: &str) -> Result<[u8; 16], Status> {
+pub(crate) fn id16(b: &[u8], what: &str) -> Result<[u8; 16], Status> {
     b.try_into()
         .map_err(|_| Status::invalid_argument(format!("{what} must be 16 bytes")))
 }
@@ -346,11 +352,11 @@ fn chunk_ptr(p: Option<&PbChunkPtr>, what: &str) -> Result<ChunkPtr, Status> {
     })
 }
 
-fn chunk_ptrs(ps: &[PbChunkPtr]) -> Result<Vec<ChunkPtr>, Status> {
+pub(crate) fn chunk_ptrs(ps: &[PbChunkPtr]) -> Result<Vec<ChunkPtr>, Status> {
     ps.iter().map(|p| chunk_ptr(Some(p), "chunk")).collect()
 }
 
-fn check_count(n: usize) -> Result<(), Status> {
+pub(crate) fn check_count(n: usize) -> Result<(), Status> {
     if n > MAX_HAVE_IDS {
         return Err(coded(
             Code::InvalidArgument,
@@ -367,7 +373,7 @@ fn claimed_id(framed: &[u8]) -> Option<ChunkId> {
     Some(ChunkId::from_bytes(b))
 }
 
-fn pb_hlc(h: soor_log::hlc::Hlc) -> PbHlc {
+pub(crate) fn pb_hlc(h: soor_log::hlc::Hlc) -> PbHlc {
     PbHlc {
         wall_ms: h.wall_ms,
         logical: h.logical,
@@ -479,6 +485,7 @@ impl Backup for Dr {
             skew_ms,
             skew: verdict as i32,
             log_lag: 0,
+            ..HelloReply::default()
         }))
     }
 
