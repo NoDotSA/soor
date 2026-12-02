@@ -1,0 +1,165 @@
+//! Admin key files: an Ed25519 admin key locked by a passphrase.
+//!
+//! ```text
+//! magic "SOORADM1" | salt 16 | m_cost u32 LE | t_cost u32 LE | p u32 LE
+//!   | nonce 24 | wrapped 48 | admin_id 32
+//! wrap_key = argon2id(passphrase NFC-normalised, salt, params)
+//! wrapped  = XChaCha20-Poly1305(wrap_key, nonce, aad = "soor admin key v1", seed)
+//! admin_id = BLAKE3(public key)
+//! ```
+//!
+//! A distinct magic and AAD keep admin key files from being mistaken for
+//! other key files.
+
+use std::path::Path;
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ed25519_dalek::SigningKey;
+use unicode_normalization::UnicodeNormalization;
+use zeroize::Zeroizing;
+
+use crate::Error;
+use crate::action::admin_id;
+
+const MAGIC: &[u8; 8] = b"SOORADM1";
+const AAD: &[u8] = b"soor admin key v1";
+const LEN: usize = 8 + 16 + 12 + 24 + 48 + 32;
+const MIN_PASSPHRASE: usize = 12;
+const MAX_PASSPHRASE: usize = 1024;
+
+/// Argon2id cost of the passphrase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cost {
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p: u32,
+}
+
+impl Default for Cost {
+    /// 256 MiB, 3 passes, 1 lane.
+    fn default() -> Self {
+        Self {
+            m_cost_kib: 262_144,
+            t_cost: 3,
+            p: 1,
+        }
+    }
+}
+
+fn wrap_key(passphrase: &str, salt: &[u8; 16], cost: Cost) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let chars = passphrase.chars().count();
+    if !(MIN_PASSPHRASE..=MAX_PASSPHRASE).contains(&chars) {
+        return Err(Error::Passphrase);
+    }
+    let normal: Zeroizing<String> = Zeroizing::new(passphrase.nfc().collect());
+    let params = argon2::Params::new(cost.m_cost_kib, cost.t_cost, cost.p, Some(32))
+        .map_err(|_| Error::Malformed("argon2 parameters"))?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = Zeroizing::new([0u8; 32]);
+    argon
+        .hash_password_into(normal.as_bytes(), salt, out.as_mut_slice())
+        .map_err(|_| Error::Malformed("argon2 parameters"))?;
+    Ok(out)
+}
+
+fn random<const N: usize>() -> Result<[u8; N], Error> {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).map_err(|_| Error::Random)?;
+    Ok(b)
+}
+
+/// Encodes `key` as an admin key file locked by `passphrase`.
+pub fn lock(key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u8>, Error> {
+    let salt: [u8; 16] = random()?;
+    let nonce: [u8; 24] = random()?;
+    let wk = wrap_key(passphrase, &salt, cost)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(wk.as_slice()).map_err(|_| Error::Random)?;
+    let seed = Zeroizing::new(key.to_bytes());
+    let wrapped = cipher
+        .encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: seed.as_slice(),
+                aad: AAD,
+            },
+        )
+        .map_err(|_| Error::Random)?;
+    let mut out = Vec::with_capacity(LEN);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&salt);
+    for v in [cost.m_cost_kib, cost.t_cost, cost.p] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&wrapped);
+    out.extend_from_slice(&admin_id(&key.verifying_key().to_bytes()));
+    Ok(out)
+}
+
+fn take<const N: usize>(b: &[u8], at: usize) -> Result<[u8; N], Error> {
+    b.get(at..at + N)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(Error::Malformed("admin key file"))
+}
+
+/// The admin ID a key file holds, without unlocking it.
+pub fn admin_of(file: &[u8]) -> Result<[u8; 32], Error> {
+    if file.len() != LEN || file.get(..8) != Some(MAGIC.as_slice()) {
+        return Err(Error::Malformed("not an admin key file"));
+    }
+    take::<32>(file, LEN - 32)
+}
+
+/// Unlocks an admin key file.
+pub fn unlock(file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
+    let id = admin_of(file)?;
+    let salt: [u8; 16] = take(file, 8)?;
+    let u32_at = |at| take::<4>(file, at).map(u32::from_le_bytes);
+    let cost = Cost {
+        m_cost_kib: u32_at(24)?,
+        t_cost: u32_at(28)?,
+        p: u32_at(32)?,
+    };
+    let nonce: [u8; 24] = take(file, 36)?;
+    let wrapped = file
+        .get(60..108)
+        .ok_or(Error::Malformed("admin key file"))?;
+    let wk = wrap_key(passphrase, &salt, cost)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(wk.as_slice()).map_err(|_| Error::Random)?;
+    let seed = Zeroizing::new(
+        cipher
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: wrapped,
+                    aad: AAD,
+                },
+            )
+            .map_err(|_| Error::WrongPassphrase)?,
+    );
+    let seed: [u8; 32] = seed
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Malformed("admin key file"))?;
+    let key = SigningKey::from_bytes(&seed);
+    if admin_id(&key.verifying_key().to_bytes()) != id {
+        return Err(Error::Malformed("admin key file does not match its ID"));
+    }
+    Ok(key)
+}
+
+/// Writes a new admin key file, owner-only; fails if it exists.
+pub fn create(path: &Path, file: &[u8]) -> Result<(), Error> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o.open(path).map_err(Error::Io)?;
+    f.write_all(file).map_err(Error::Io)?;
+    f.sync_all().map_err(Error::Io)
+}

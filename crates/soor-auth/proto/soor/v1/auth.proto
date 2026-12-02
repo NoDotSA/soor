@@ -1,0 +1,49 @@
+syntax = "proto3";
+package soor.v1;
+
+// Admin actions and their signatures. Fields are declared in tag order;
+// an action is signed (or hashed into a passkey challenge) over its exact
+// encoded bytes, which must be the canonical encoding of the message.
+
+// What an admin authorises.
+message AdminAction {
+  string action_type = 1;          // the log entry type it authorises, e.g. "DrJoined"
+  bytes target = 2;                // what it acts on (node ID, snapshot ID, ...)
+  bytes params = 3;                // BLAKE3 of the authorised entry's payload
+  bytes requester = 4;             // admin ID (32 bytes)
+  bytes nonce = 5;                 // 16 random bytes
+  uint64 not_after_ms = 6;         // the signature is good until then (at most 10 minutes ahead)
+}
+
+// A signed action, as stored in a log entry's `admin_sigs`.
+message AdminAssertion {
+  bytes action = 1;                // canonical AdminAction bytes
+  oneof signer {
+    Ed25519Signature ed25519 = 2;
+    WebAuthnAssertion webauthn = 3;
+  }
+}
+
+// An admin key (key file or recovery key) signing
+// "soor v1 AdminAction\0" || action.
+message Ed25519Signature {
+  bytes public_key = 1;            // 32 bytes; admin ID = BLAKE3 of it
+  bytes signature = 2;             // 64 bytes
+}
+
+// A passkey assertion over challenge = BLAKE3("soor v1 admin-action" || action).
+message WebAuthnAssertion {
+  bytes credential_id = 1;
+  bytes authenticator_data = 2;
+  bytes client_data_json = 3;
+  bytes signature = 4;
+}
+
+// A registered passkey.
+message WebAuthnCredential {
+  bytes credential_id = 1;
+  int32 alg = 2;                   // COSE: -7 ES256, -8 EdDSA
+  bytes public_key = 3;            // ES256: SEC1 uncompressed (65 bytes); EdDSA: 32 bytes
+  string rp_id = 4;                // the management domain
+  string origin = 5;               // e.g. "https://manage.example.com"
+}
