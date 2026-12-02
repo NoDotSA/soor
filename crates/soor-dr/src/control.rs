@@ -12,13 +12,18 @@ use soor_auth::pb::AdminAssertion;
 use soor_log::entry::{Entry, types};
 use soor_log::hlc::Hlc;
 use soor_proto::v1::control_server::Control;
-use soor_proto::v1::{PendingJoinReq, PendingJoinResp, SubmitReq, SubmitResp};
+use soor_proto::v1::{
+    PendingJoinReq, PendingJoinResp, PendingShrinksReq, PendingShrinksResp, SubmitReq, SubmitResp,
+};
 use tonic::{Request, Response, Status};
 
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 7] = [
+const SUBMITTABLE: [&str; 10] = [
+    types::SETTING_CHANGED,
+    types::SNAPSHOT_DELETED,
+    types::RETENTION_SHRINK_APPROVED,
     types::ADMINS_INITIALIZED,
     types::ADMIN_ADDED,
     types::ADMIN_REMOVED,
@@ -159,5 +164,22 @@ impl Control for Dr {
         Ok(Response::new(PendingJoinResp {
             payload: payload.encode_to_vec(),
         }))
+    }
+
+    async fn pending_shrinks(
+        &self,
+        _req: Request<PendingShrinksReq>,
+    ) -> Result<Response<PendingShrinksResp>, Status> {
+        let shrinks = self
+            .with_store(|s, _| s.pending_shrinks().map_err(store_status))
+            .await?
+            .into_iter()
+            .map(|p| soor_proto::v1::PendingShrink {
+                agent: p.agent.to_vec(),
+                series: p.series.to_vec(),
+                policy: Some(p.policy.into()),
+            })
+            .collect();
+        Ok(Response::new(PendingShrinksResp { shrinks }))
     }
 }

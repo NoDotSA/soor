@@ -95,6 +95,11 @@ fn zoned(ms: u64, tz: &TimeZone) -> Option<jiff::ZonedDateTime> {
     Some(ts.to_zoned_datetime(tz.clone()))
 }
 
+/// agent || series -> a shorter policy the agent asked for, awaiting an
+/// admin's approval.
+pub(super) const PENDING_SHRINKS: redb::TableDefinition<[u8; 48], &[u8]> =
+    redb::TableDefinition::new("pending_shrinks");
+
 fn series_key(agent: &[u8; 32], series: &[u8; 16]) -> [u8; 48] {
     let mut k = [0u8; 48];
     k[..32].copy_from_slice(agent);
@@ -126,13 +131,28 @@ impl Store {
                 .transpose()
                 .map_err(|_| Error::Corrupt("malformed series policy"))?
                 .map(Policy::from);
-            let applied = match before {
-                Some(b) if newest.keeps_less_than(&b) => {
+            let approved = self
+                .cluster()?
+                .retention_approvals
+                .get(&(*agent, *series))
+                .map(|p| Policy::from(*p));
+            let applied = match (approved, before) {
+                // An admin let this series keep less.
+                (Some(a), _) if a == newest => a,
+                (_, Some(b)) if newest.keeps_less_than(&b) => {
                     tracing::warn!("retention shrink needs approval; keeping the longer policy");
+                    let mut p = tx.open_table(PENDING_SHRINKS)?;
+                    p.insert(
+                        &key,
+                        RetentionPolicy::from(newest).encode_to_vec().as_slice(),
+                    )?;
                     newest.union(&b)
                 }
                 _ => newest,
             };
+            if approved.is_some_and(|a| a == newest) {
+                tx.open_table(PENDING_SHRINKS)?.remove(&key)?;
+            }
             if before != Some(applied) {
                 t.insert(
                     &key,
@@ -163,7 +183,10 @@ impl Store {
             return Ok(Vec::new());
         };
         let policy = self.series_policy(&agent, &series, newest.retention)?;
-        if !self.cfg.cleanup || self.manifests_missing()? {
+        if !self.cfg.cleanup
+            || self.manifests_missing()?
+            || self.cluster()?.is_immutable(&self.node, now_ms)
+        {
             return Ok(Vec::new());
         }
         let candidates: Vec<Candidate> = snaps
@@ -208,5 +231,96 @@ impl Store {
             )?;
         }
         Ok(drop)
+    }
+}
+
+/// A retention shrink waiting for an admin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingShrink {
+    pub agent: [u8; 32],
+    pub series: [u8; 16],
+    pub policy: Policy,
+}
+
+impl Store {
+    /// Shrinks agents asked for that an admin has not approved yet.
+    pub fn pending_shrinks(&self) -> Result<Vec<PendingShrink>, Error> {
+        use redb::ReadableDatabase;
+        let tx = self.db.begin_read()?;
+        let mut v = Vec::new();
+        for r in tx.open_table(PENDING_SHRINKS)?.iter()? {
+            let (k, val) = r?;
+            let k = k.value();
+            let mut agent = [0u8; 32];
+            agent.copy_from_slice(&k[..32]);
+            let mut series = [0u8; 16];
+            series.copy_from_slice(&k[32..]);
+            let policy = RetentionPolicy::decode(val.value())
+                .map_err(|_| Error::Corrupt("malformed pending shrink"))?
+                .into();
+            v.push(PendingShrink {
+                agent,
+                series,
+                policy,
+            });
+        }
+        Ok(v)
+    }
+
+    /// Deletes the snapshots admins deleted that are still held here
+    /// (not on an immutable DR). Returns their IDs.
+    pub fn apply_admin_deletions(&mut self, now_ms: u64) -> Result<Vec<[u8; 16]>, Error> {
+        let c = self.cluster()?;
+        if c.is_immutable(&self.node, now_ms) || c.deletions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let held: Vec<[u8; 16]> = c
+            .deletions
+            .keys()
+            .filter(|id| self.has_snapshot(id).unwrap_or(false))
+            .copied()
+            .collect();
+        if held.is_empty() {
+            return Ok(held);
+        }
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(SNAPSHOTS)?;
+            let mut m = tx.open_table(MANIFESTS)?;
+            for id in &held {
+                t.remove(id)?;
+                m.retain_in(prefix_range(id), |_, _| false)?;
+            }
+        }
+        tx.commit()?;
+        for id in &held {
+            let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            tracing::warn!(snapshot = %hex, "snapshot deleted by an admin");
+        }
+        Ok(held)
+    }
+
+    /// Applies admin-controlled settings: the time zone and the cleanup
+    /// grace period. Returns what could not be applied.
+    pub fn apply_settings(&mut self) -> Result<Vec<String>, Error> {
+        use soor_log::entry::types::settings;
+        let c = self.cluster()?;
+        let mut problems = Vec::new();
+        if let Some(tz) = c.settings.get(settings::TIME_ZONE) {
+            match jiff::tz::TimeZone::get(tz) {
+                Ok(z) => {
+                    self.cfg.time_zone = tz.clone();
+                    self.tz = z;
+                }
+                Err(_) => problems.push(format!("unknown time zone `{tz}`")),
+            }
+        }
+        if let Some(h) = c.settings.get(settings::CLEANUP_GRACE_HOURS) {
+            match h.parse::<u64>() {
+                Ok(h) => self.cfg.gc_grace_ms = h.saturating_mul(3_600_000),
+                Err(_) => problems.push(format!("bad cleanup grace `{h}`")),
+            }
+        }
+        Ok(problems)
     }
 }

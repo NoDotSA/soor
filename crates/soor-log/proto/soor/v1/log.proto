@@ -25,6 +25,7 @@ message ClusterGenesis {
   NodeId founder = 2;
   bytes founder_public_key = 3;   // Ed25519, 32 bytes
   string founder_address = 4;     // host:port peers reach it on
+  bool founder_immutable = 5;     // the founding DR never deletes (but by legal deletion)
 }
 
 message DrJoined {
@@ -56,6 +57,21 @@ message AdminAdded {
 message AdminRemoved {
   bytes admin_id = 1;
   string reason = 2;
+}
+
+// An admin-controlled setting (keys: cluster.time_zone,
+// cluster.cleanup_grace_hours, cluster.formats, cluster.links,
+// dr.<node hex>.immutable, dr.<node hex>.address).
+message SettingChanged {
+  string key = 1;
+  string value = 2;
+}
+
+// An admin lets a series keep less than before.
+message RetentionShrinkApproved {
+  bytes agent = 1;
+  bytes series = 2;
+  RetentionPolicy policy = 3;
 }
 
 message RecoveryKeyRotated {

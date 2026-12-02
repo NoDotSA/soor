@@ -36,6 +36,7 @@ fn genesis(k: &NodeKey) -> Entry {
         }),
         founder_public_key: k.public_key().to_vec(),
         founder_address: "dr1:7443".into(),
+        founder_immutable: false,
     };
     entry(k, 1, 100, types::CLUSTER_GENESIS, g.encode_to_vec())
 }
@@ -137,6 +138,7 @@ fn genesis_must_name_its_signer() {
         }),
         founder_public_key: b.public_key().to_vec(),
         founder_address: String::new(),
+        founder_immutable: false,
     };
     let e = entry(&a, 1, 1, types::CLUSTER_GENESIS, g.encode_to_vec());
     assert_eq!(Cluster::default().apply(&e), Err(Refused::BadGenesis));

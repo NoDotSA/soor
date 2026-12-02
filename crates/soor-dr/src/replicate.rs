@@ -250,7 +250,9 @@ impl Dr {
                 if removed_at.is_some_and(|r| e.hlc > r) {
                     continue;
                 }
-                if let Some(a) = soor_store::store::announced(&e).map_err(Error::Store)? {
+                if let Some(a) = soor_store::store::announced(&e).map_err(Error::Store)?
+                    && !cluster.deletions.contains_key(&a.meta.snapshot_id)
+                {
                     todo.push((owner, a));
                 }
             }

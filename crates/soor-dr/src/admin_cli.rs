@@ -12,7 +12,7 @@ use soor_core::catalogue::pb::NodeId;
 use soor_log::entry::types;
 use soor_log::pb;
 use soor_proto::v1::control_client::ControlClient;
-use soor_proto::v1::{PendingJoinReq, SubmitReq};
+use soor_proto::v1::{PendingJoinReq, PendingShrinksReq, SubmitReq};
 use tonic::transport::Channel;
 
 use crate::Error;
@@ -75,6 +75,44 @@ impl Conn {
         pb::DrJoined::decode(r.into_inner().payload.as_slice())
             .map_err(|_| Error::Cluster("malformed join request"))
     }
+}
+
+impl Conn {
+    /// Retention shrinks waiting for an admin.
+    pub async fn pending_shrinks(&mut self) -> Result<Vec<soor_proto::v1::PendingShrink>, Error> {
+        let r = self
+            .client
+            .pending_shrinks(PendingShrinksReq {})
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?;
+        Ok(r.into_inner().shrinks)
+    }
+}
+
+pub fn setting(key: &str, value: &str) -> Vec<u8> {
+    pb::SettingChanged {
+        key: key.to_owned(),
+        value: value.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub fn snapshot_deleted(id: &[u8; 16], reason: &str) -> Vec<u8> {
+    pb::SnapshotDeleted {
+        snapshot_id: id.to_vec(),
+        reason: reason.to_owned(),
+        request_id: Vec::new(),
+    }
+    .encode_to_vec()
+}
+
+pub fn retention_approved(s: &soor_proto::v1::PendingShrink) -> Vec<u8> {
+    pb::RetentionShrinkApproved {
+        agent: s.agent.clone(),
+        series: s.series.clone(),
+        policy: s.policy,
+    }
+    .encode_to_vec()
 }
 
 /// Signs `payload` as an entry of `kind` with `key`.
@@ -189,6 +227,32 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
             },
         ),
         types::RECOVERY_KEY_ROTATED => "replace the recovery admin key".into(),
+        types::SETTING_CHANGED => pb::SettingChanged::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |p| format!("set {} = {}", p.key, p.value),
+        ),
+        types::SNAPSHOT_DELETED => pb::SnapshotDeleted::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |p| format!("delete snapshot {} ({})", hex::encode(&p.snapshot_id), p.reason),
+        ),
+        types::RETENTION_SHRINK_APPROVED => pb::RetentionShrinkApproved::decode(payload)
+            .map_or_else(
+                |_| "malformed".into(),
+                |p| {
+                    let k = p.policy.unwrap_or_default();
+                    format!(
+                        "let series {} of agent {} keep less: last {}, hourly {}, daily {}, weekly {}, monthly {}, yearly {}",
+                        hex::encode(&p.series),
+                        short(&p.agent),
+                        k.keep_last,
+                        k.hourly,
+                        k.daily,
+                        k.weekly,
+                        k.monthly,
+                        k.yearly
+                    )
+                },
+            ),
         other => format!("{other} (unknown)"),
     }
 }

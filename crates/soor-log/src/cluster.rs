@@ -25,6 +25,9 @@ use crate::pb;
 
 /// Slack between a signature's expiry and the entry carrying it.
 pub const SKEW_MS: u64 = 300_000;
+/// Delay before turning a DR's immutability off takes effect, outside
+/// Quorum mode.
+pub const SLOW_TRACK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// One DR the cluster knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +65,16 @@ pub struct Cluster {
     pub nonces: HashSet<([u8; 32], [u8; 16])>,
     /// Highest signature counter seen per passkey.
     pub counters: HashMap<Vec<u8>, u32>,
+    /// Admin-controlled settings in force.
+    pub settings: BTreeMap<String, String>,
+    /// Snapshots admins deleted, and when.
+    pub deletions: BTreeMap<[u8; 16], Hlc>,
+    /// Retention shrinks admins approved, by (agent, series).
+    pub retention_approvals:
+        BTreeMap<([u8; 32], [u8; 16]), soor_core::catalogue::pb::RetentionPolicy>,
+    /// When an admin turned a DR's immutability off (effective after the
+    /// slow-track period).
+    pub immutable_off: BTreeMap<[u8; 32], Hlc>,
 }
 
 /// What an applied signature used (recorded by the fold).
@@ -101,6 +114,23 @@ fn key32(b: &[u8]) -> Result<[u8; 32], Refused> {
     b.try_into().map_err(|_| Refused::Malformed)
 }
 
+/// Decodes 64 hex characters into `out`.
+fn hex_into(s: &str, out: &mut [u8; 32]) -> bool {
+    if s.len() != 64 {
+        return false;
+    }
+    for (i, b) in out.iter_mut().enumerate() {
+        match s
+            .get(i * 2..i * 2 + 2)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            Some(v) => *b = v,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// Node ID of an Ed25519 public key.
 fn node_id_of(public_key: &[u8; 32]) -> [u8; 32] {
     *blake3::hash(public_key).as_bytes()
@@ -128,6 +158,18 @@ impl Cluster {
     /// Whether the cluster has admins (control entries need their signatures).
     pub fn has_admins(&self) -> bool {
         !self.admins.is_empty()
+    }
+
+    /// Whether DR `node` is immutable at `now_ms`.
+    pub fn is_immutable(&self, node: &[u8; 32], now_ms: u64) -> bool {
+        let Some(m) = self.members.get(node) else {
+            return false;
+        };
+        m.immutable
+            && !self
+                .immutable_off
+                .get(node)
+                .is_some_and(|h| now_ms >= h.wall_ms.saturating_add(SLOW_TRACK_MS))
     }
 
     /// Current admins.
@@ -291,7 +333,7 @@ impl Cluster {
                         node: founder,
                         public_key,
                         address: g.founder_address,
-                        immutable: false,
+                        immutable: g.founder_immutable,
                         joined: e.hlc,
                         removed: None,
                     },
@@ -420,6 +462,77 @@ impl Cluster {
                 }
                 Ok(())
             }
+            types::SETTING_CHANGED => {
+                let s = pb::SettingChanged::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let node_key = |suffix: &str| {
+                    s.key
+                        .strip_prefix("dr.")
+                        .and_then(|k| k.strip_suffix(suffix))
+                        .map(|h| {
+                            let mut id = [0u8; 32];
+                            hex_into(h, &mut id).then_some(id)
+                        })
+                };
+                let immutable_of = node_key(types::settings::IMMUTABLE_SUFFIX);
+                let address_of = node_key(types::settings::ADDRESS_SUFFIX);
+                let used = self.authorised(e, By::Admin)?.1;
+                // Where peers reach a DR (it moved to another host or port).
+                if let Some(target) = address_of {
+                    let node = target.ok_or(Refused::Malformed)?;
+                    let valid = s.value.rsplit_once(':').is_some_and(|(h, p)| {
+                        !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p != 0)
+                    });
+                    if !valid {
+                        return Err(Refused::Malformed);
+                    }
+                    let m = self.members.get_mut(&node).ok_or(Refused::Malformed)?;
+                    m.address = s.value;
+                    self.record(Some(used));
+                    return Ok(());
+                }
+                match immutable_of {
+                    // Immutability is chosen at join and only turned off.
+                    Some(Some(node)) if s.value == "false" => {
+                        self.record(Some(used));
+                        self.immutable_off.entry(node).or_insert(e.hlc);
+                    }
+                    Some(_) => return Err(Refused::Malformed),
+                    None => {
+                        self.record(Some(used));
+                        self.settings.insert(s.key, s.value);
+                    }
+                }
+                Ok(())
+            }
+            types::SNAPSHOT_DELETED => {
+                let d = pb::SnapshotDeleted::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let id: [u8; 16] = d
+                    .snapshot_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refused::Malformed)?;
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.deletions.entry(id).or_insert(e.hlc);
+                Ok(())
+            }
+            types::RETENTION_SHRINK_APPROVED => {
+                let r = pb::RetentionShrinkApproved::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let agent = key32(&r.agent)?;
+                let series: [u8; 16] = r
+                    .series
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refused::Malformed)?;
+                let policy = r.policy.ok_or(Refused::Malformed)?;
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.retention_approvals.insert((agent, series), policy);
+                Ok(())
+            }
             types::RECOVERY_KEY_ROTATED => {
                 let r = pb::RecoveryKeyRotated::decode(e.payload.as_slice())
                     .map_err(|_| Refused::Malformed)?;
@@ -435,10 +548,7 @@ impl Cluster {
 
     /// Folds control entries (any order; sorted by HLC here).
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Self {
-        let mut v: Vec<&Entry> = entries
-            .into_iter()
-            .filter(|e| types::is_membership(&e.kind))
-            .collect();
+        let mut v: Vec<&Entry> = entries.into_iter().filter(|e| e.is_control()).collect();
         v.sort_by_key(|e| (e.hlc, e.dr_id, e.seq));
         let mut c = Self::default();
         for e in v {

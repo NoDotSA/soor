@@ -53,7 +53,16 @@ service Control {
   // The DrJoined payload of a join request waiting for `code`, for an
   // admin to sign.
   rpc PendingJoin(PendingJoinReq) returns (PendingJoinResp);
+  // Retention shrinks agents asked for, waiting for an admin.
+  rpc PendingShrinks(PendingShrinksReq) returns (PendingShrinksResp);
 }
+message PendingShrinksReq {}
+message PendingShrink {
+  bytes agent = 1;
+  bytes series = 2;
+  RetentionPolicy policy = 3;
+}
+message PendingShrinksResp { repeated PendingShrink shrinks = 1; }
 message SubmitReq {
   string entry_type = 1;
   bytes payload = 2;

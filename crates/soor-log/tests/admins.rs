@@ -59,6 +59,7 @@ fn genesis(founder: &NodeKey) -> Entry {
         }),
         founder_public_key: founder.public_key().to_vec(),
         founder_address: "dr1".into(),
+        founder_immutable: false,
     };
     entry(founder, T, types::CLUSTER_GENESIS, g.encode_to_vec(), &[])
 }
@@ -407,4 +408,168 @@ fn a_passkey_admin_signs_control_entries() {
     e.admin_sigs = vec![assertion.encode_to_vec()];
     c.apply(&e).unwrap();
     assert!(!c.is_member(&dr(1).node_id()));
+}
+
+fn setting(key: &str, value: &str) -> Vec<u8> {
+    pb::SettingChanged {
+        key: key.into(),
+        value: value.into(),
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn settings_immutability_and_addresses() {
+    let mut c = with_admin();
+    let a = admin(10);
+    c.apply(&entry(
+        &dr(1),
+        T + 5,
+        types::SETTING_CHANGED,
+        setting("cluster.time_zone", "Asia/Riyadh"),
+        &[&a],
+    ))
+    .unwrap();
+    assert_eq!(c.settings["cluster.time_zone"], "Asia/Riyadh");
+    // A DR alone cannot change settings.
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 6,
+            types::SETTING_CHANGED,
+            setting("cluster.time_zone", "UTC"),
+            &[]
+        ))
+        .is_err()
+    );
+
+    // An immutable DR joins; turning immutability off waits 7 days.
+    let j = pb::DrJoined {
+        node: Some(NodeId {
+            id: dr(2).node_id().to_vec(),
+        }),
+        public_key: dr(2).public_key().to_vec(),
+        address: "dr2:7445".into(),
+        immutable: true,
+        placement_seed_hash: vec![],
+    };
+    c.apply(&entry(
+        &dr(1),
+        T + 7,
+        types::DR_JOINED,
+        j.encode_to_vec(),
+        &[&a],
+    ))
+    .unwrap();
+    let id2 = dr(2).node_id();
+    assert!(c.is_immutable(&id2, T + 8));
+    let key = format!("dr.{}.immutable", hex(&id2));
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 9,
+            types::SETTING_CHANGED,
+            setting(&key, "true"),
+            &[&a]
+        ))
+        .is_err(),
+        "only turned off"
+    );
+    c.apply(&entry(
+        &dr(1),
+        T + 10,
+        types::SETTING_CHANGED,
+        setting(&key, "false"),
+        &[&a],
+    ))
+    .unwrap();
+    assert!(c.is_immutable(&id2, T + 10 + 7 * 86_400_000 - 1));
+    assert!(!c.is_immutable(&id2, T + 10 + 7 * 86_400_000));
+
+    // DR 2 moves to another port.
+    let key = format!("dr.{}.address", hex(&id2));
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 11,
+            types::SETTING_CHANGED,
+            setting(&key, "no-port"),
+            &[&a]
+        ))
+        .is_err()
+    );
+    c.apply(&entry(
+        &dr(1),
+        T + 12,
+        types::SETTING_CHANGED,
+        setting(&key, "dr2.example:9445"),
+        &[&a],
+    ))
+    .unwrap();
+    assert_eq!(c.members[&id2].address, "dr2.example:9445");
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[test]
+fn admin_deletions_and_retention_approvals() {
+    let mut c = with_admin();
+    let a = admin(10);
+    let del = pb::SnapshotDeleted {
+        snapshot_id: vec![0x33; 16],
+        reason: "customer request".into(),
+        request_id: vec![],
+    }
+    .encode_to_vec();
+    // A DR's own retention deletion is not a control entry.
+    let own = entry(&dr(1), T + 5, types::SNAPSHOT_DELETED, del.clone(), &[]);
+    assert!(!own.is_control());
+    let signed = entry(&dr(1), T + 6, types::SNAPSHOT_DELETED, del, &[&a]);
+    assert!(signed.is_control());
+    c.apply(&signed).unwrap();
+    assert!(c.deletions.contains_key(&[0x33; 16]));
+
+    let appr = pb::RetentionShrinkApproved {
+        agent: vec![0xa1; 32],
+        series: vec![0x5e; 16],
+        policy: Some(soor_core::catalogue::pb::RetentionPolicy {
+            keep_last: 1,
+            daily: 1,
+            ..Default::default()
+        }),
+    };
+    c.apply(&entry(
+        &dr(1),
+        T + 7,
+        types::RETENTION_SHRINK_APPROVED,
+        appr.encode_to_vec(),
+        &[&a],
+    ))
+    .unwrap();
+    assert_eq!(c.retention_approvals[&([0xa1; 32], [0x5e; 16])].daily, 1);
+}
+
+#[test]
+fn the_founder_may_be_immutable() {
+    let g = pb::ClusterGenesis {
+        cluster_id: vec![1; 16],
+        founder: Some(NodeId {
+            id: dr(1).node_id().to_vec(),
+        }),
+        founder_public_key: dr(1).public_key().to_vec(),
+        founder_address: "dr1".into(),
+        founder_immutable: true,
+    };
+    let mut c = Cluster::default();
+    c.apply(&entry(
+        &dr(1),
+        T,
+        types::CLUSTER_GENESIS,
+        g.encode_to_vec(),
+        &[],
+    ))
+    .unwrap();
+    assert!(c.is_immutable(&dr(1).node_id(), T));
 }

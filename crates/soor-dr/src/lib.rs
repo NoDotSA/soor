@@ -388,6 +388,54 @@ enum AdminCmd {
         #[arg(long)]
         key: PathBuf,
     },
+    /// Change a cluster setting (cluster.time_zone,
+    /// cluster.cleanup_grace_hours, cluster.links, cluster.formats,
+    /// dr.<node>.immutable = false).
+    Set {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        value: String,
+    },
+    /// Record where peers now reach a DR (it moved host or port).
+    SetAddress {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The DR's node ID (hex).
+        #[arg(long)]
+        node: String,
+        /// Its new peer address, host:port.
+        #[arg(long)]
+        address: String,
+    },
+    /// Delete a snapshot on every DR (immutable DRs keep theirs).
+    DeleteSnapshot {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The snapshot ID (hex).
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// List retention shrinks waiting for approval, or approve one.
+    ApproveRetention {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The series to approve (hex); without it, list the pending ones.
+        #[arg(long)]
+        series: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -399,6 +447,9 @@ enum ClusterCmd {
         /// host:port where the other DRs reach this one (its peer port).
         #[arg(long)]
         address: String,
+        /// This DR never deletes backups (but by legal deletion).
+        #[arg(long)]
+        immutable: bool,
     },
     /// Show the cluster and its members.
     Status {
@@ -573,9 +624,14 @@ fn exec(cli: Cli) -> Result<(), Error> {
             Ok(())
         }),
         Cmd::Cluster {
-            cmd: ClusterCmd::Init { data, address },
+            cmd:
+                ClusterCmd::Init {
+                    data,
+                    address,
+                    immutable,
+                },
         } => {
-            let id = cluster::init(&data, &address, now())?;
+            let id = cluster::init_with(&data, &address, immutable, now())?;
             println!("founded cluster {}", hex::encode(id));
             Ok(())
         }
@@ -1023,6 +1079,113 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             )
             .await?;
             println!("admin added with the recovery key; every admin is alerted");
+            Ok(())
+        }),
+        AdminCmd::Set {
+            to,
+            key,
+            name,
+            value,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(
+                &to,
+                &k,
+                types::SETTING_CHANGED,
+                admin_cli::setting(&name, &value),
+                "",
+                "",
+            )
+            .await?;
+            println!("setting changed");
+            Ok(())
+        }),
+        AdminCmd::SetAddress {
+            to,
+            key,
+            node,
+            address,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let id = hex32(&node, "--node must be 64 hex characters")?;
+            let name = format!(
+                "dr.{}{}",
+                hex::encode(id),
+                soor_log::entry::types::settings::ADDRESS_SUFFIX
+            );
+            send(
+                &to,
+                &k,
+                types::SETTING_CHANGED,
+                admin_cli::setting(&name, &address),
+                "",
+                "",
+            )
+            .await?;
+            println!("peers now reach {node} at {address}");
+            Ok(())
+        }),
+        AdminCmd::DeleteSnapshot {
+            to,
+            key,
+            id,
+            reason,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let mut sid = [0u8; 16];
+            hex::decode_to_slice(id.trim(), &mut sid)
+                .map_err(|_| Error::Cluster("--id must be 32 hex characters"))?;
+            send(
+                &to,
+                &k,
+                types::SNAPSHOT_DELETED,
+                admin_cli::snapshot_deleted(&sid, &reason),
+                "",
+                "",
+            )
+            .await?;
+            println!("snapshot deleted");
+            Ok(())
+        }),
+        AdminCmd::ApproveRetention { to, key, series } => rt.block_on(async {
+            let addr = tokio::net::lookup_host(to.dr.as_str())
+                .await
+                .map_err(|e| Error::Peer(to.dr.clone(), e.to_string()))?
+                .next()
+                .ok_or_else(|| Error::Peer(to.dr.clone(), "no address".into()))?;
+            let dr_id = hex32(&to.dr_id, "--dr-id must be 64 hex characters")?;
+            let pending = admin_cli::Conn::connect(addr, dr_id)
+                .await?
+                .pending_shrinks()
+                .await?;
+            let Some(series) = series else {
+                if pending.is_empty() {
+                    println!("no retention shrinks are waiting");
+                }
+                for p in &pending {
+                    println!(
+                        "series {} of agent {}",
+                        hex::encode(&p.series),
+                        hex::encode(&p.agent)
+                    );
+                }
+                return Ok(());
+            };
+            let p = pending
+                .iter()
+                .find(|p| hex::encode(&p.series) == series.trim().to_ascii_lowercase())
+                .ok_or(Error::Cluster("no shrink is waiting for that series"))?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(
+                &to,
+                &k,
+                types::RETENTION_SHRINK_APPROVED,
+                admin_cli::retention_approved(p),
+                "",
+                "",
+            )
+            .await?;
+            println!("retention shrink approved");
             Ok(())
         }),
         AdminCmd::RotateRecovery { to, key } => rt.block_on(async {

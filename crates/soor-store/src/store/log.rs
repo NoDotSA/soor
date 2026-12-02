@@ -124,7 +124,7 @@ impl Store {
         {
             tx.open_table(LOG)?
                 .insert(log_key(&e.dr_id, e.seq), ptr.key())?;
-            if types::is_membership(&e.kind) {
+            if e.is_control() {
                 tx.open_table(LOG_MEMBERSHIP)?
                     .insert(membership_key(e), ptr.key())?;
             }
@@ -400,7 +400,7 @@ pub(super) fn index_log_frames(
         let key = log_key(&entry.dr_id, entry.seq);
         if log.get(key)?.is_none() {
             log.insert(key, ptr.key())?;
-            if types::is_membership(&entry.kind) {
+            if entry.is_control() {
                 membership.insert(membership_key(&entry), ptr.key())?;
             }
         }

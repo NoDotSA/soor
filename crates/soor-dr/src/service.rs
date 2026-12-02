@@ -188,6 +188,7 @@ impl Dr {
         let key = Arc::clone(&self.key);
         let snapshot_at = Arc::clone(&self.snapshot_at);
         let needs_repair = Arc::clone(&self.needs_repair);
+        let links = Arc::clone(&self.links);
         let pull_now = Arc::clone(&self.pull_now);
         self.with_store(move |s, now| {
             let changed = s.refresh_disks(now).map_err(store_status)?;
@@ -247,6 +248,26 @@ impl Dr {
                     tracing::warn!(percent = fill.percent, "alert: the DR is {level} % full");
                 } else if level < before {
                     tracing::info!(percent = fill.percent, "DR fill back below {before} %");
+                }
+            }
+            // Admin-controlled settings and deletions.
+            for p in s.apply_settings().map_err(store_status)? {
+                tracing::error!(problem = %p, "an admin setting could not be applied");
+            }
+            s.apply_admin_deletions(now).map_err(store_status)?;
+            if let Some(text) = s
+                .cluster()
+                .map_err(store_status)?
+                .settings
+                .get(soor_log::entry::types::settings::LINKS)
+            {
+                match crate::links::Links::parse(text) {
+                    Ok(l) => {
+                        if let Ok(mut cur) = links.lock() {
+                            *cur = l;
+                        }
+                    }
+                    Err(e) => tracing::error!(error = %e, "the admin link setting is invalid"),
                 }
             }
             if now >= gc_at.load(Ordering::Relaxed) {

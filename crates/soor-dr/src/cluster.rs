@@ -32,6 +32,17 @@ pub(crate) fn open_store(
 /// Founds a cluster with this DR as its first member, reachable by peers
 /// at `address`. Returns the new cluster ID.
 pub fn init(data: &Path, address: &str, now_ms: u64) -> Result<[u8; 16], Error> {
+    init_with(data, address, false, now_ms)
+}
+
+/// Like [`init`]; `immutable`: the founding DR never deletes (but by
+/// legal deletion).
+pub fn init_with(
+    data: &Path,
+    address: &str,
+    immutable: bool,
+    now_ms: u64,
+) -> Result<[u8; 16], Error> {
     let (mut store, key) = open_store(data, now_ms)?;
     if store.cluster()?.cluster_id.is_some() {
         return Err(Error::Cluster("this DR is already in a cluster"));
@@ -45,6 +56,7 @@ pub fn init(data: &Path, address: &str, now_ms: u64) -> Result<[u8; 16], Error> 
         }),
         founder_public_key: key.public_key().to_vec(),
         founder_address: address.to_owned(),
+        founder_immutable: immutable,
     };
     store.append_log(types::CLUSTER_GENESIS, genesis.encode_to_vec(), now_ms)?;
     Ok(id)

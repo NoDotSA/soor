@@ -421,7 +421,7 @@ pub use index_snapshot::{IndexSnapshotReport, RestoreReport};
 pub use log::PeerEntry;
 pub use rebuild::{RebuildReport, SweepReport};
 pub use replica::{Announced, announced};
-pub use retention::{Candidate as RetentionCandidate, kept_snapshots};
+pub use retention::{Candidate as RetentionCandidate, PendingShrink, kept_snapshots};
 pub use scrub::ScrubReport;
 pub use space::{ALERT_AT_PERCENT, Fill, PAUSE_AT_PERCENT, SpaceProbe};
 
@@ -457,6 +457,7 @@ impl Store {
             tx.open_table(log::LOG_MEMBERSHIP)?;
             tx.open_table(replica::CURSORS)?;
             tx.open_table(versions::VERSIONS)?;
+            tx.open_table(retention::PENDING_SHRINKS)?;
             for t in [PINS, STAGED, MANIFESTS] {
                 tx.open_table(t)?;
             }

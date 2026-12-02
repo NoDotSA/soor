@@ -26,6 +26,20 @@ pub mod types {
     pub const ADMIN_REMOVED: &str = "AdminRemoved";
     pub const RECOVERY_KEY_USED: &str = "RecoveryKeyUsed";
     pub const RECOVERY_KEY_ROTATED: &str = "RecoveryKeyRotated";
+    pub const SETTING_CHANGED: &str = "SettingChanged";
+    pub const RETENTION_SHRINK_APPROVED: &str = "RetentionShrinkApproved";
+
+    /// Setting keys (unknown keys are kept and ignored).
+    pub mod settings {
+        pub const TIME_ZONE: &str = "cluster.time_zone";
+        pub const CLEANUP_GRACE_HOURS: &str = "cluster.cleanup_grace_hours";
+        pub const FORMATS: &str = "cluster.formats";
+        pub const LINKS: &str = "cluster.links";
+        /// `dr.<node hex>.immutable`
+        pub const IMMUTABLE_SUFFIX: &str = ".immutable";
+        /// `dr.<node hex>.address`: where peers reach that DR (host:port).
+        pub const ADDRESS_SUFFIX: &str = ".address";
+    }
 
     /// Types that change who is in the cluster or who administers it.
     pub fn is_membership(t: &str) -> bool {
@@ -39,7 +53,19 @@ pub mod types {
                 | ADMIN_REMOVED
                 | RECOVERY_KEY_USED
                 | RECOVERY_KEY_ROTATED
+                | SETTING_CHANGED
+                | RETENTION_SHRINK_APPROVED
         )
+    }
+}
+
+impl Entry {
+    /// Whether the entry belongs in the control fold: membership, admins,
+    /// settings, and admin-signed deletions (a DR's own retention deletions
+    /// are informational).
+    pub fn is_control(&self) -> bool {
+        types::is_membership(&self.kind)
+            || (self.kind == types::SNAPSHOT_DELETED && !self.admin_sigs.is_empty())
     }
 }
 

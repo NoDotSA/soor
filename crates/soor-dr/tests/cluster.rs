@@ -716,3 +716,166 @@ async fn an_admin_admits_a_dr_by_its_code_and_the_recovery_key_adds_an_admin() {
     dr2.stop().await;
     dr1.stop().await;
 }
+
+/// Commits one snapshot on `n` and tells its peers.
+async fn commit_on(n: &Node, snap: u8, base: u32, policy: Option<soor_core::retention::Policy>) {
+    use soor_store::store::{CommitInput, SessionKind};
+    let chunks: Vec<_> = (base..base + 5).map(chunk).collect();
+    n.dr.with_store(move |s, now| {
+        let frames: Vec<&[u8]> = chunks.iter().map(|(_, f)| f.as_slice()).collect();
+        s.put_batch(&frames, 1, now).unwrap();
+        let ptrs: Vec<_> = chunks.iter().map(|(p, _)| *p).collect();
+        let sess = s
+            .open_session([0xa7; 32], SessionKind::Backup, 1, &[], None, now)
+            .unwrap();
+        s.pin([0xa7; 32], &sess.id, &ptrs, now).unwrap();
+        s.commit(
+            [0xa7; 32],
+            CommitInput {
+                session: sess.id,
+                snapshot_id: [snap; 16],
+                snapshot_record: ptrs[0],
+                root: ptrs[0],
+                all_chunks: ptrs,
+                partial: false,
+                series_id: [0x5e; 16],
+                retention: policy,
+                logical_bytes: 1,
+            },
+            now,
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    n.dr.announce();
+}
+
+async fn has(n: &Node, snap: u8) -> bool {
+    n.dr.with_store(move |s, _| Ok(s.has_snapshot(&[snap; 16]).unwrap()))
+        .await
+        .unwrap()
+}
+
+async fn wait_until(what: &str, mut f: impl AsyncFnMut() -> bool) {
+    for _ in 0..150 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("timed out: {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_deletions_spare_immutable_drs_and_a_moved_dr_is_found() {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    // DR1 is founded immutable; DR2 joins; then the first admin.
+    let (data1, peers1) = Node::prepare().await;
+    let addr = peers1.local_addr().unwrap().to_string();
+    cluster::init_with(data1.path(), &addr, true, soor_dr::system_now()()).unwrap();
+    let dr1 = Node::start(data1, peers1).await;
+    let (r, data2, peers2) = join(&dr1, &[None]).await;
+    r.unwrap();
+    let dr2 = Node::start(data2, peers2).await;
+    let setup = dr1.admin().await.setup_code().await.unwrap().code;
+    let k = admin_key(1);
+    let p = cli::admins_initialized(&k, "first", &admin_key(99));
+    let sig = cli::sign(&k, types::ADMINS_INITIALIZED, vec![], &p).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::ADMINS_INITIALIZED, p, vec![sig], &setup, "")
+        .await
+        .unwrap();
+
+    // A snapshot on both; the admin deletes it: DR2 does, DR1 keeps its own.
+    commit_on(&dr1, 0x61, 300, None).await;
+    wait_until("DR2 to replicate", async || has(&dr2, 0x61).await).await;
+    let del = cli::snapshot_deleted(&[0x61; 16], "customer request");
+    let sig = cli::sign(&k, types::SNAPSHOT_DELETED, vec![], &del).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::SNAPSHOT_DELETED, del, vec![sig], "", "")
+        .await
+        .unwrap();
+    wait_until("DR2 to delete it", async || !has(&dr2, 0x61).await).await;
+    assert!(has(&dr1, 0x61).await, "the immutable DR keeps it");
+
+    // DR2 moves to another peer port; once the admin records it, DR1
+    // finds it there.
+    let dr2_id = node_id(dr2.data.path());
+    let data2 = dr2.stop().await;
+    let peers2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new_addr = peers2.local_addr().unwrap().to_string();
+    let dr2 = Node::start(data2, peers2).await;
+    let key = format!("dr.{}.address", hex::encode(dr2_id));
+    let set = cli::setting(&key, &new_addr);
+    let sig = cli::sign(&k, types::SETTING_CHANGED, vec![], &set).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::SETTING_CHANGED, set, vec![sig], "", "")
+        .await
+        .unwrap();
+    commit_on(&dr2, 0x62, 400, None).await;
+    wait_until("DR1 to pull from DR2's new address", async || {
+        has(&dr1, 0x62).await
+    })
+    .await;
+    dr2.stop().await;
+    dr1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retention_shrink_takes_effect_once_approved() {
+    use soor_core::retention::Policy;
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (dr1, dr2) = with_admin().await;
+    let long = Policy {
+        keep_last: 3,
+        ..Policy::default()
+    };
+    let short = Policy {
+        keep_last: 1,
+        ..Policy::default()
+    };
+    for (i, snap) in [0x71u8, 0x72, 0x73].iter().enumerate() {
+        commit_on(&dr1, *snap, 500 + i as u32 * 10, Some(long)).await;
+    }
+    // The agent now asks to keep only one: refused until approved.
+    commit_on(&dr1, 0x74, 540, Some(short)).await;
+    let mut c = control(&dr1).await;
+    let pending = c.pending_shrinks().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(has(&dr1, 0x72).await, "nothing dropped yet");
+    let appr = cli::retention_approved(&pending[0]);
+    let sig = cli::sign(
+        &admin_key(1),
+        types::RETENTION_SHRINK_APPROVED,
+        vec![],
+        &appr,
+    )
+    .unwrap();
+    c.submit(types::RETENTION_SHRINK_APPROVED, appr, vec![sig], "", "")
+        .await
+        .unwrap();
+    commit_on(&dr1, 0x75, 560, Some(short)).await;
+    let left = dr1
+        .dr
+        .with_store(|s, _| Ok(s.list_snapshots(None).unwrap().len()))
+        .await
+        .unwrap();
+    assert_eq!(left, 1, "only the newest is kept");
+    assert!(
+        control(&dr1)
+            .await
+            .pending_shrinks()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    dr2.stop().await;
+    dr1.stop().await;
+}
