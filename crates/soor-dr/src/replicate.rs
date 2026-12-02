@@ -26,6 +26,8 @@ pub struct LogSync {
     pub conflicts: Vec<[u8; 32]>,
     /// The peer says this DR was removed from the cluster.
     pub removed: bool,
+    /// Entries the peer holds that this DR still lacks afterwards.
+    pub remaining: u64,
 }
 
 fn peer_err(s: tonic::Status) -> Error {
@@ -51,12 +53,26 @@ impl Dr {
                 transports: vec!["tls".into()],
                 features: vec![],
                 cluster_id: cluster_id.to_vec(),
+                software: crate::SOFTWARE.to_owned(),
             })
             .await
             .map_err(peer_err)?
             .into_inner();
         if reply.cluster_id != cluster_id {
             return Err(Error::Cluster("the peer is in another cluster"));
+        }
+        if let Some(peer) = reply
+            .node
+            .as_ref()
+            .and_then(|n| <[u8; 32]>::try_from(n.id.as_slice()).ok())
+        {
+            let software = reply.software.clone();
+            self.with_store(move |s, now| {
+                s.note_version(&peer, false, &software, now)
+                    .map_err(store_status)
+            })
+            .await
+            .map_err(peer_err)?;
         }
         let mut sync = LogSync::default();
         if reply.removed {
@@ -87,6 +103,7 @@ impl Dr {
             );
             return Err(Error::Cluster("the clocks differ too much to pull"));
         }
+        let heads = reply.heads.clone();
         for head in reply.heads {
             let Some(owner): Option<[u8; 32]> = head
                 .owner
@@ -151,6 +168,20 @@ impl Dr {
                 }
             }
         }
+        for head in heads {
+            let Some(owner): Option<[u8; 32]> = head
+                .owner
+                .as_ref()
+                .and_then(|n| n.id.as_slice().try_into().ok())
+            else {
+                continue;
+            };
+            let have = self
+                .with_store(move |s, _| s.log_head(&owner).map_err(store_status))
+                .await
+                .map_err(peer_err)?;
+            sync.remaining += head.seq.saturating_sub(have);
+        }
         Ok(sync)
     }
 }
@@ -179,7 +210,9 @@ enum Pulled {
 
 impl Dr {
     /// Replicates the snapshots announced in every peer's log held here,
-    /// pulling manifests and chunks from `client`.
+    /// pulling manifests and chunks from `client`: high priority first,
+    /// oldest first within a priority. A log's cursor moves only past
+    /// entries fully acted on.
     pub async fn replicate_snapshots(
         &self,
         client: &mut ClusterClient<Channel>,
@@ -190,44 +223,69 @@ impl Dr {
             .await
             .map_err(peer_err)?;
         let mut sync = SnapshotSync::default();
+        // Each log's next entries, and the snapshots they announce.
+        struct Log {
+            owner: [u8; 32],
+            cursor: u64,
+            seqs: Vec<u64>,
+        }
+        let mut logs = Vec::new();
+        let mut todo = Vec::new();
         for m in cluster.members.values().filter(|m| m.node != me) {
             let owner = m.node;
             let removed_at = m.removed;
-            let mut blocked = false;
-            while !blocked {
-                let (cursor, frames) = self
-                    .with_store(move |s, _| {
-                        let c = s.replication_cursor(&owner).map_err(store_status)?;
-                        Ok((c, s.log_entries(&owner, c, 100).map_err(store_status)?))
-                    })
-                    .await
-                    .map_err(peer_err)?;
-                if frames.is_empty() {
-                    break;
+            let (cursor, frames) = self
+                .with_store(move |s, _| {
+                    let c = s.replication_cursor(&owner).map_err(store_status)?;
+                    Ok((c, s.log_entries(&owner, c, 1000).map_err(store_status)?))
+                })
+                .await
+                .map_err(peer_err)?;
+            let mut seqs = Vec::with_capacity(frames.len());
+            for framed in frames {
+                let (e, _) = Entry::open(&framed)
+                    .map_err(|_| Error::Cluster("a stored log entry does not verify"))?;
+                seqs.push(e.seq);
+                if removed_at.is_some_and(|r| e.hlc > r) {
+                    continue;
                 }
-                let mut done = cursor;
-                for framed in frames {
-                    let (e, _) = Entry::open(&framed)
-                        .map_err(|_| Error::Cluster("a stored log entry does not verify"))?;
-                    let after_removal = removed_at.is_some_and(|r| e.hlc > r);
-                    let announced = if after_removal {
-                        None
-                    } else {
-                        soor_store::store::announced(&e).map_err(Error::Store)?
-                    };
-                    if let Some(a) = announced {
-                        match self.pull_snapshot(client, &a, &mut sync).await? {
-                            Pulled::Done => sync.snapshots += 1,
-                            Pulled::NotThere => {
-                                sync.waiting += 1;
-                                blocked = true;
-                                break;
-                            }
-                        }
-                    }
-                    done = e.seq;
+                if let Some(a) = soor_store::store::announced(&e).map_err(Error::Store)? {
+                    todo.push((owner, a));
                 }
-                self.set_cursor(owner, done).await?;
+            }
+            logs.push(Log {
+                owner,
+                cursor,
+                seqs,
+            });
+        }
+        todo.sort_by_key(|(_, a)| (a.meta.priority, a.meta.committed_at));
+        // Entries whose snapshot could not be pulled yet, per log.
+        let mut blocked: std::collections::HashMap<[u8; 32], u64> =
+            std::collections::HashMap::new();
+        for (owner, a) in &todo {
+            match self.pull_snapshot(client, a, &mut sync).await? {
+                Pulled::Done => sync.snapshots += 1,
+                Pulled::NotThere => {
+                    sync.waiting += 1;
+                    let b = blocked.entry(*owner).or_insert(a.seq);
+                    *b = (*b).min(a.seq);
+                }
+            }
+        }
+        for log in logs {
+            let done = match blocked.get(&log.owner) {
+                Some(first_blocked) => log
+                    .seqs
+                    .iter()
+                    .copied()
+                    .take_while(|s| s < first_blocked)
+                    .last()
+                    .unwrap_or(log.cursor),
+                None => log.seqs.last().copied().unwrap_or(log.cursor),
+            };
+            if done > log.cursor {
+                self.set_cursor(log.owner, done).await?;
             }
         }
         Ok(sync)
@@ -289,12 +347,15 @@ impl Dr {
             .with_store(move |s, _| s.has(&want).map_err(store_status))
             .await
             .map_err(peer_err)?;
-        let missing: Vec<soor_core::ChunkPtr> = chunks
+        let mut missing: Vec<soor_core::ChunkPtr> = chunks
             .iter()
             .zip(&have)
             .filter(|(_, h)| !**h)
             .map(|(c, _)| *c)
             .collect();
+        // The snapshot record and the root tree first.
+        let first = [a.meta.snapshot_record, a.meta.root];
+        missing.sort_by_key(|c| !first.contains(c));
         let priority = a.meta.priority;
         for batch in missing.chunks(PULL_BATCH) {
             let mut stream = client
@@ -358,10 +419,14 @@ impl Dr {
         if removed || !cluster.is_member(&me) {
             return;
         }
+        let mut lag = 0u64;
+        let mut reached = false;
         for m in cluster.current().filter(|m| m.node != me) {
             let peer = hex::encode(m.node);
             match self.pull_from(&m.address, m.node, cluster_id).await {
                 Ok((logs, snaps)) => {
+                    reached = true;
+                    lag = lag.max(logs.remaining);
                     if logs.stored > 0 || snaps.snapshots > 0 {
                         tracing::info!(
                             %peer,
@@ -379,6 +444,21 @@ impl Dr {
                     }
                 }
                 Err(e) => tracing::warn!(%peer, error = %e, "pull failed"),
+            }
+        }
+        // Alone (no peer reachable), a DR keeps working; once a peer is
+        // reached it must catch up.
+        if reached {
+            use std::sync::atomic::Ordering;
+            self.lag.store(lag, Ordering::Relaxed);
+            if lag == 0 {
+                self.unsynced_since.store(0, Ordering::Relaxed);
+            } else if self.unsynced_since.load(Ordering::Relaxed) == 0 {
+                self.unsynced_since
+                    .store(self.now_ms().max(1), Ordering::Relaxed);
+            }
+            if self.refusing_agents() {
+                tracing::warn!(lag, "catching up with peers: agent sessions refused");
             }
         }
     }

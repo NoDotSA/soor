@@ -131,3 +131,11 @@ message SegmentRecord {
   uint32 shard_size = 8;
   repeated bytes shard_disks = 9; // sealed: disk of shard i
 }
+
+// The release a node (peer DR, agent, or this DR) runs, as last reported.
+message VersionRecord {
+  bool agent = 1;
+  string software = 2;            // "x.y.z"
+  uint64 since_ms = 3;            // first seen with this release
+  uint64 seen_ms = 4;             // last seen
+}

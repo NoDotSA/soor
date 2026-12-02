@@ -69,4 +69,16 @@ message ClusterStatusResp {
   bytes cluster_id = 1;
   repeated ClusterMember members = 2;
   uint32 pending_joins = 3;
+  string software = 4;             // this DR's release
+  repeated SeenVersion versions = 5;
+  uint64 log_lag = 6;              // entries peers hold that this DR lacks
+  bool refusing_agents = 7;        // catching up: agent sessions refused
+}
+// The release a peer or agent last reported, and since when it runs it.
+message SeenVersion {
+  NodeId node = 1;
+  bool agent = 2;
+  string software = 3;
+  uint64 since_ms = 4;             // first seen with this release
+  uint64 seen_ms = 5;              // last seen
 }

@@ -89,6 +89,7 @@ impl Dr {
             transports: vec![],
             features: vec![],
             cluster_id: vec![],
+            software: env!("CARGO_PKG_VERSION").to_owned(),
         };
         match self.rpc.handshake(hello).await {
             Ok(r) => Ok(r.into_inner()),

@@ -29,7 +29,7 @@ use crate::{Error, NodeKey};
 /// Metadata key carrying the admin secret (hex).
 pub const SECRET_METADATA: &str = "soor-admin-secret";
 /// Default address of the admin service.
-pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:7444";
+pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:7446";
 const SECRET_FILE: &str = "admin.secret";
 
 pub fn secret_path(data: &Path) -> PathBuf {
@@ -194,9 +194,9 @@ impl Admin for AdminService {
         req: Request<ClusterStatusReq>,
     ) -> Result<Response<ClusterStatusResp>, Status> {
         self.check(&req)?;
-        let (cluster_id, members) = self
+        let (cluster_id, members, versions, own) = self
             .dr
-            .with_store(|s, _| {
+            .with_store(|s, now| {
                 let c = s.cluster().map_err(store_status)?;
                 let mut members = Vec::new();
                 for m in c.members.values() {
@@ -208,9 +208,24 @@ impl Admin for AdminService {
                         log_seq: s.log_head(&m.node).map_err(store_status)?,
                     });
                 }
+                let versions = s
+                    .versions()
+                    .map_err(store_status)?
+                    .into_iter()
+                    .map(|(n, v)| soor_proto::v1::SeenVersion {
+                        node: Some(node(&n)),
+                        agent: v.agent,
+                        software: v.software,
+                        since_ms: v.since_ms,
+                        seen_ms: v.seen_ms,
+                    })
+                    .collect();
+                let own = s.own_version(crate::SOFTWARE, now).map_err(store_status)?;
                 Ok((
                     c.cluster_id.map(|i| i.to_vec()).unwrap_or_default(),
                     members,
+                    versions,
+                    own,
                 ))
             })
             .await?;
@@ -224,6 +239,10 @@ impl Admin for AdminService {
             cluster_id,
             members,
             pending_joins: u32::try_from(pending).unwrap_or(u32::MAX),
+            software: own.software,
+            versions,
+            log_lag: self.dr.lag.load(std::sync::atomic::Ordering::Relaxed),
+            refusing_agents: self.dr.refusing_agents(),
         }))
     }
 }
@@ -331,4 +350,103 @@ impl AdminConn {
 
 fn status(s: Status) -> Error {
     Error::Peer("admin".into(), s.message().to_owned())
+}
+
+/// How long a DR runs a new release before the next DR is upgraded.
+pub const SOAK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+fn minor(v: &str) -> Option<(u64, u64)> {
+    let mut it = v.split('.');
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+}
+
+/// Upgrade warnings for a cluster status: anything a minor release or more
+/// behind the newest release seen, and DRs still in their soak period.
+pub fn version_warnings(s: &ClusterStatusResp, now_ms: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let releases =
+        std::iter::once(s.software.as_str()).chain(s.versions.iter().map(|v| v.software.as_str()));
+    let Some(newest) = releases.filter_map(minor).max() else {
+        return out;
+    };
+    let name = |v: &soor_proto::v1::SeenVersion| {
+        let id = v
+            .node
+            .as_ref()
+            .map(|n| hex::encode(&n.id))
+            .unwrap_or_default();
+        format!(
+            "{} {}",
+            if v.agent { "agent" } else { "DR" },
+            id.get(..16).unwrap_or(&id)
+        )
+    };
+    if minor(&s.software).is_some_and(|m| m < newest) {
+        out.push(format!(
+            "this DR runs {} while {}.{} is in use: upgrade it",
+            s.software, newest.0, newest.1
+        ));
+    }
+    for v in &s.versions {
+        if minor(&v.software).is_some_and(|m| m < newest) {
+            out.push(format!(
+                "{} runs {}, behind {}.{}",
+                name(v),
+                v.software,
+                newest.0,
+                newest.1
+            ));
+        }
+        if !v.agent && now_ms.saturating_sub(v.since_ms) < SOAK_MS {
+            out.push(format!(
+                "{} started {} {} day(s) ago: wait for its 7-day soak before upgrading another DR",
+                name(v),
+                v.software,
+                now_ms.saturating_sub(v.since_ms) / (24 * 60 * 60 * 1000)
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+    use super::*;
+    use soor_proto::v1::SeenVersion;
+
+    fn seen(agent: bool, software: &str, since_ms: u64) -> SeenVersion {
+        SeenVersion {
+            node: Some(PbNodeId { id: vec![1; 32] }),
+            agent,
+            software: software.into(),
+            since_ms,
+            seen_ms: since_ms,
+        }
+    }
+
+    #[test]
+    fn warnings_for_old_releases_and_soak() {
+        let day = 24 * 60 * 60 * 1000;
+        let s = ClusterStatusResp {
+            software: "1.4.0".into(),
+            versions: vec![
+                seen(true, "1.3.9", 0),
+                seen(false, "1.4.2", 100 * day - 2 * day),
+                seen(false, "1.4.0", 0),
+            ],
+            ..ClusterStatusResp::default()
+        };
+        let w = version_warnings(&s, 100 * day);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("agent") && w[0].contains("1.3.9"));
+        assert!(w[1].contains("soak") && w[1].contains("2 day"));
+        // All current and soaked: quiet.
+        let quiet = ClusterStatusResp {
+            software: "1.4.0".into(),
+            versions: vec![seen(false, "1.4.1", 0)],
+            ..ClusterStatusResp::default()
+        };
+        assert!(version_warnings(&quiet, 100 * day).is_empty());
+    }
 }

@@ -31,6 +31,9 @@ pub use error::Error;
 pub use identity::NodeKey;
 pub use service::{Dr, Now, system_now};
 
+/// This DR's release.
+pub const SOFTWARE: &str = env!("CARGO_PKG_VERSION");
+
 /// Default control-lane address in development mode.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7443";
 /// How often open segments are checked for sealing.
@@ -64,6 +67,7 @@ pub fn open(data: &Path, mut cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]
     let key = std::sync::Arc::new(key.into_inner());
     let mut store = Store::open(data, id, cfg, now())?;
     store.set_signer(std::sync::Arc::clone(&key));
+    store.own_version(SOFTWARE, now())?;
     Ok((Dr::new(store, key, now), id))
 }
 
@@ -387,10 +391,10 @@ fn exec(cli: Cli) -> Result<(), Error> {
                 return Ok(());
             }
             println!("cluster {}", hex::encode(&s.cluster_id));
-            for m in s.members {
+            for m in &s.members {
                 println!(
                     "{} {} {} log {}{}",
-                    hex::encode(m.node.map(|n| n.id).unwrap_or_default()),
+                    hex::encode(m.node.as_ref().map(|n| n.id.clone()).unwrap_or_default()),
                     m.address,
                     if m.removed { "removed" } else { "member" },
                     m.log_seq,
@@ -399,6 +403,24 @@ fn exec(cli: Cli) -> Result<(), Error> {
             }
             if s.pending_joins > 0 {
                 println!("{} join request(s) waiting for a code", s.pending_joins);
+            }
+            println!("software {}", s.software);
+            for v in &s.versions {
+                println!(
+                    "  {} {} runs {}",
+                    if v.agent { "agent" } else { "DR" },
+                    hex::encode(v.node.as_ref().map(|n| n.id.clone()).unwrap_or_default()),
+                    v.software
+                );
+            }
+            if s.log_lag > 0 {
+                println!("behind peers by {} log entries", s.log_lag);
+            }
+            if s.refusing_agents {
+                println!("catching up: agent sessions are refused");
+            }
+            for w in admin::version_warnings(&s, now()) {
+                println!("warning: {w}");
             }
             Ok(())
         }),

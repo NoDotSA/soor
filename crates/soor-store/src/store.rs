@@ -410,6 +410,7 @@ mod replica;
 mod retention;
 mod scrub;
 mod space;
+mod versions;
 pub use gc::{CompactReport, GcReport};
 pub use index_snapshot::{IndexSnapshotReport, RestoreReport};
 pub use log::PeerEntry;
@@ -450,6 +451,7 @@ impl Store {
             tx.open_table(log::LOG)?;
             tx.open_table(log::LOG_MEMBERSHIP)?;
             tx.open_table(replica::CURSORS)?;
+            tx.open_table(versions::VERSIONS)?;
             for t in [PINS, STAGED, MANIFESTS] {
                 tx.open_table(t)?;
             }

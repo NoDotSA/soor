@@ -114,13 +114,16 @@ impl Cluster for Dr {
         let me = self.key.node_id();
         let wall = hello.wall_clock_ms;
         let cluster_id = hello.cluster_id;
+        let software = hello.software;
         let (reply_cluster, heads, removed) = self
-            .with_store(move |s, _| {
+            .with_store(move |s, now| {
                 let c = s.cluster().map_err(store_status)?;
                 let ours = c.cluster_id.map(|i| i.to_vec()).unwrap_or_default();
                 if ours.is_empty() || cluster_id != ours {
                     return Err(Status::permission_denied("not the same cluster"));
                 }
+                s.note_version(&who, false, &software, now)
+                    .map_err(store_status)?;
                 let removed = match c.members.get(&who) {
                     Some(m) if m.removed.is_none() => None,
                     Some(_) => Some(removal_of(s, &who)?),
@@ -150,6 +153,7 @@ impl Cluster for Dr {
             heads: if removed.is_some() { Vec::new() } else { heads },
             removed: removed.is_some(),
             removal: removed.unwrap_or_default(),
+            software: crate::SOFTWARE.to_owned(),
         }))
     }
 

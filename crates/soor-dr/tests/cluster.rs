@@ -237,6 +237,7 @@ async fn a_removed_dr_learns_it_was_removed() {
             transports: vec![],
             features: vec![],
             cluster_id: cluster_id.to_vec(),
+            software: String::new(),
         })
         .await
         .unwrap()
@@ -447,6 +448,52 @@ async fn a_chunk_corrupted_on_one_dr_is_repaired_from_another() {
         assert_eq!(f, c);
     }
     assert!(!old, "the broken segment is retired");
+    dr2.stop().await;
+    dr1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_are_reported_and_a_lagging_dr_refuses_agents() {
+    let dr1 = founder().await;
+    let (r, data2, peers2) = join(&dr1, &[None]).await;
+    r.unwrap();
+    let dr2 = Node::start(data2, peers2).await;
+    let dr2_id = node_id(dr2.data.path());
+
+    // DR1 recorded the release DR2 reported when it joined.
+    let s1 = dr1.admin().await.status().await.unwrap();
+    assert_eq!(s1.software, soor_dr::SOFTWARE);
+    let v = s1
+        .versions
+        .iter()
+        .find(|v| v.node.as_ref().unwrap().id == dr2_id.to_vec())
+        .expect("DR2's release is known");
+    assert_eq!((v.software.as_str(), v.agent), (soor_dr::SOFTWARE, false));
+
+    // DR1 writes 1,500 entries stamped an hour ahead: DR2 holds them back,
+    // so it stays behind and refuses agents.
+    dr1.dr
+        .with_store(|s, now| {
+            for i in 0..1500u32 {
+                s.append_log("Test", i.to_le_bytes().to_vec(), now + 3_600_000)
+                    .unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    dr1.dr.announce();
+    let mut refusing = false;
+    for _ in 0..100 {
+        if dr2.dr.refusing_agents() {
+            refusing = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(refusing, "DR2 refuses agents while far behind");
+    let s2 = dr2.admin().await.status().await.unwrap();
+    assert!(s2.log_lag >= 1500 && s2.refusing_agents, "{s2:?}");
     dr2.stop().await;
     dr1.stop().await;
 }

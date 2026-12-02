@@ -78,12 +78,28 @@ pub struct Dr {
     /// Woken by a peer's hint: pull now instead of at the next period.
     pub(crate) pull_now: Arc<tokio::sync::Notify>,
     /// Segments the scrubber found unreadable: repaired from peers.
+    /// Entries peers hold that this DR lacks, as of the last log sync.
+    pub(crate) lag: Arc<AtomicU64>,
+    /// When catching up after reconnecting began (0: caught up).
+    pub(crate) unsynced_since: Arc<AtomicU64>,
     pub(crate) needs_repair: Arc<Mutex<std::collections::HashSet<soor_store::segment::SegmentId>>>,
     /// When the index is snapshotted next.
     snapshot_at: Arc<AtomicU64>,
 }
 
+/// Agents are refused while a DR lags this many entries behind its peers.
+pub const MAX_LAG: u64 = 1_000;
+/// ... or has not caught up this long after reconnecting.
+pub const MAX_UNSYNCED_MS: u64 = 15 * 60 * 1000;
+
 impl Dr {
+    /// Whether agent sessions are refused because this DR is behind.
+    pub fn refusing_agents(&self) -> bool {
+        let since = self.unsynced_since.load(Ordering::Relaxed);
+        self.lag.load(Ordering::Relaxed) > MAX_LAG
+            || (since != 0 && self.now_ms().saturating_sub(since) > MAX_UNSYNCED_MS)
+    }
+
     pub fn new(store: Store, key: Arc<soor_core::NodeKey>, now: Now) -> Self {
         let first_snapshot = now().saturating_add(INDEX_SNAPSHOT_MS);
         Self {
@@ -97,6 +113,8 @@ impl Dr {
             joins: Arc::new(Mutex::new(crate::join::Joins::default())),
             pull_now: Arc::new(tokio::sync::Notify::new()),
             needs_repair: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            lag: Arc::new(AtomicU64::new(0)),
+            unsynced_since: Arc::new(AtomicU64::new(0)),
             snapshot_at: Arc::new(AtomicU64::new(first_snapshot)),
         }
     }
@@ -488,12 +506,19 @@ impl Backup for Dr {
             .lock()
             .map_err(|_| Status::internal("lock poisoned"))?
             .insert(agent, verdict);
+        let software = hello.software.clone();
+        self.with_store(move |s, now| {
+            s.note_version(&agent, true, &software, now)
+                .map_err(store_status)
+        })
+        .await?;
         Ok(Response::new(HelloReply {
             version,
             wall_clock_ms: now,
             skew_ms,
             skew: verdict as i32,
-            log_lag: 0,
+            log_lag: self.lag.load(Ordering::Relaxed),
+            software: crate::SOFTWARE.to_owned(),
             ..HelloReply::default()
         }))
     }
@@ -503,6 +528,11 @@ impl Backup for Dr {
         req: Request<OpenSessionReq>,
     ) -> Result<Response<OpenSessionResp>, Status> {
         let agent = agent_of(req.metadata())?;
+        if self.refusing_agents() {
+            return Err(Status::unavailable(
+                "this DR is catching up with its peers; try another DR or later",
+            ));
+        }
         if self.skew_refused(&agent)? {
             return Err(coded(
                 Code::FailedPrecondition,

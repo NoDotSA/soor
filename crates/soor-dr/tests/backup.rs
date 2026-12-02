@@ -143,6 +143,7 @@ fn hello(agent: [u8; 32], wall: u64) -> Hello {
         transports: vec![],
         features: vec![],
         cluster_id: vec![],
+        software: String::new(),
     }
 }
 

@@ -26,6 +26,7 @@ message Hello {
   repeated string transports = 6;  // "ktls", "tls", "quic"
   repeated string features = 7;    // e.g. "ec", "restore-mode"
   bytes cluster_id = 8;            // DRs: the caller's cluster (16 bytes)
+  string software = 9;             // the caller's release, "x.y.z"
 }
 
 message HelloReply {
@@ -40,6 +41,7 @@ message HelloReply {
   repeated LogHead heads = 8;      // DRs: every log the responder holds
   bool removed = 9;                // DRs: the caller was removed from the cluster
   bytes removal = 10;              // DRs: the signed DrRemoved entry, when removed
+  string software = 11;            // the responder's release, "x.y.z"
 }
 
 // The highest entry of one DR's log held by the responder.
