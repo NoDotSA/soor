@@ -7,10 +7,15 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 
+use soor_core::ChunkId;
+use soor_proto::v1::{ListSnapshotsReq, SnapshotInfo};
+
 use crate::Error;
 use crate::backup;
+use crate::client::Dr;
 use crate::config::{self, Config, Options, Priority, Report, Severity, Source};
 use crate::db::StateDb;
+use crate::restore;
 use crate::setup;
 use crate::state::StateDir;
 
@@ -44,6 +49,44 @@ enum Cmd {
         /// Only these priority groups (high, normal, low).
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
+    },
+    /// List this machine's snapshots on the home DR.
+    Snapshots {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Restore a snapshot, a folder or single files.
+    Restore {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Snapshot ID (or a unique prefix), or `latest`.
+        #[arg(long)]
+        snapshot: String,
+        /// With `latest`: the newest snapshot of this priority group.
+        #[arg(long)]
+        priority: Option<String>,
+        /// Restore only these paths (as backed up); repeatable.
+        #[arg(long)]
+        path: Vec<PathBuf>,
+        /// Restore under this directory, keeping the original paths below it.
+        #[arg(
+            long,
+            conflicts_with = "original",
+            required_unless_present = "original"
+        )]
+        target: Option<PathBuf>,
+        /// Restore to the original location.
+        #[arg(long)]
+        original: bool,
+        /// Existing files: skip, overwrite, keep-both or overwrite-if-newer.
+        #[arg(long, default_value = "skip")]
+        existing: String,
+        /// Show what would happen without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask before replacing files in the original location.
+        #[arg(long)]
+        yes: bool,
     },
     /// Manage the master key.
     Key {
@@ -143,6 +186,39 @@ where
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
         Cmd::Key { cmd } => finish(key(cmd, out)),
         Cmd::Backup { config, only } => finish(backup(config.as_deref(), &only, out)),
+        Cmd::Snapshots { config } => finish(snapshots(config.as_deref(), out)),
+        Cmd::Restore {
+            config,
+            snapshot,
+            priority,
+            path,
+            target,
+            original,
+            existing,
+            dry_run,
+            yes,
+        } => {
+            let args = RestoreArgs {
+                snapshot,
+                priority,
+                paths: path,
+                target: match target {
+                    Some(t) if !original => restore::Target::Into(t),
+                    _ => restore::Target::Original,
+                },
+                existing,
+                dry_run,
+                yes,
+            };
+            match restore_cmd(config.as_deref(), &args, input, out) {
+                Ok(true) => 0,
+                Ok(false) => 1,
+                Err(e) => {
+                    eprintln!("soor: {e}");
+                    1
+                }
+            }
+        }
     }
 }
 
@@ -255,6 +331,195 @@ fn backup(path: Option<&Path>, only: &[String], out: &mut dyn Write) -> Result<(
         }
     }
     Ok(())
+}
+
+struct Machine {
+    cfg: Config,
+    state: StateDir,
+    node: [u8; 32],
+}
+
+fn machine(path: Option<&Path>) -> Result<Machine, Error> {
+    let cfg = load_config(path)?;
+    let state = StateDir::open(&cfg.state_dir.value)?;
+    let node = state.node_key()?.node_id();
+    Ok(Machine { cfg, state, node })
+}
+
+async fn list(dr: &mut Dr) -> Result<Vec<SnapshotInfo>, Error> {
+    match dr
+        .rpc
+        .list_snapshots(ListSnapshotsReq { agent: None })
+        .await
+    {
+        Ok(r) => Ok(r.into_inner().snapshots),
+        Err(s) => Err(dr.status(s)),
+    }
+}
+
+fn priority_name(p: u32) -> &'static str {
+    match p {
+        0 => "high",
+        1 => "normal",
+        _ => "low",
+    }
+}
+
+fn snapshots(path: Option<&Path>, out: &mut dyn Write) -> Result<(), Error> {
+    let m = machine(path)?;
+    let list = runtime()?.block_on(async {
+        let mut dr = Dr::connect_first(&m.cfg.drs, m.node).await?;
+        list(&mut dr).await
+    })?;
+    if list.is_empty() {
+        let _ = writeln!(out, "no snapshots");
+    }
+    for s in &list {
+        let at = s.committed_at.as_ref().map_or(0, |h| h.wall_ms);
+        let _ = writeln!(
+            out,
+            "{}  {:<6}  {}  {} bytes{}",
+            hex::encode(&s.snapshot_id),
+            priority_name(s.priority),
+            setup::local_time(at),
+            s.logical_bytes,
+            if s.partial { "  partial" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+struct RestoreArgs {
+    snapshot: String,
+    priority: Option<String>,
+    paths: Vec<PathBuf>,
+    target: restore::Target,
+    existing: String,
+    dry_run: bool,
+    yes: bool,
+}
+
+fn parse_priority(s: &str) -> Result<u32, Error> {
+    match s {
+        "high" => Ok(0),
+        "normal" => Ok(1),
+        "low" => Ok(2),
+        _ => Err(Error::Usage(format!("unknown priority `{s}`"))),
+    }
+}
+
+fn pick(list: &[SnapshotInfo], which: &str, priority: Option<u32>) -> Result<SnapshotInfo, Error> {
+    if which == "latest" {
+        return list
+            .iter()
+            .rev()
+            .find(|s| priority.is_none_or(|p| s.priority == p))
+            .cloned()
+            .ok_or_else(|| Error::Usage("no snapshot to restore".into()));
+    }
+    let want = which.to_ascii_lowercase();
+    let hits: Vec<&SnapshotInfo> = list
+        .iter()
+        .filter(|s| hex::encode(&s.snapshot_id).starts_with(&want))
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(Error::Usage(format!("no snapshot {which}"))),
+        _ => Err(Error::Usage(format!("{which} matches several snapshots"))),
+    }
+}
+
+/// Returns `Ok(false)` when some files failed or the user declined.
+fn restore_cmd(
+    path: Option<&Path>,
+    a: &RestoreArgs,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<bool, Error> {
+    let m = machine(path)?;
+    let ring = m.state.key_ring()?;
+    let existing: restore::Existing = a.existing.parse().map_err(Error::Usage)?;
+    let priority = a.priority.as_deref().map(parse_priority).transpose()?;
+    let scope: Vec<PathBuf> = a.paths.iter().map(|p| p.components().collect()).collect();
+    let rt = runtime()?;
+    let mut dr = rt.block_on(Dr::connect_first(&m.cfg.drs, m.node))?;
+    let snap = pick(&rt.block_on(list(&mut dr))?, &a.snapshot, priority)?;
+    let root = snap
+        .root
+        .as_ref()
+        .and_then(|r| ChunkId::try_from(r).ok())
+        .ok_or(Error::Protocol("snapshot without a root"))?;
+    let fetch = restore::Fetcher {
+        rt: rt.handle().clone(),
+        rpc: dr.rpc.clone(),
+    };
+    let stamp = jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string();
+    let items = restore::plan(&ring, &fetch, &root, &scope, &a.target)?;
+    if items.is_empty() {
+        return Err(Error::Usage("nothing in the snapshot matches".into()));
+    }
+    let restorer = |dry_run| restore::Restorer {
+        ring: &ring,
+        fetch: &fetch,
+        existing,
+        dry_run,
+        stamp: stamp.clone(),
+    };
+    let risky = a.target == restore::Target::Original
+        && matches!(
+            existing,
+            restore::Existing::Overwrite | restore::Existing::OverwriteIfNewer
+        );
+    if a.dry_run || (risky && !a.yes) {
+        let plan = restorer(true).run(&items);
+        let _ = writeln!(
+            out,
+            "{} files would be restored, {} of them replacing existing files; {} existing files skipped",
+            plan.restored,
+            plan.replaced,
+            plan.skipped.len()
+        );
+        if a.dry_run {
+            return Ok(plan.failed.is_empty());
+        }
+        if plan.replaced > 0 {
+            let _ = write!(out, "Replace {} files? [y/N] ", plan.replaced);
+            let _ = out.flush();
+            let mut answer = String::new();
+            let _ = input.read_line(&mut answer);
+            if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                let _ = writeln!(out, "nothing restored");
+                return Ok(false);
+            }
+        }
+    }
+    let r = restorer(false).run(&items);
+    let _ = writeln!(
+        out,
+        "restored {} files ({} verified) and {} directories; {} replaced; {} skipped; {} failed",
+        r.restored,
+        r.verified,
+        r.dirs,
+        r.replaced,
+        r.skipped.len(),
+        r.failed.len()
+    );
+    for p in &r.skipped {
+        let _ = writeln!(out, "  skipped (exists) {}", p.display());
+    }
+    for (p, why) in &r.failed {
+        let _ = writeln!(out, "  failed {}: {why}", p.display());
+    }
+    if r.inconsistent > 0 {
+        let _ = writeln!(
+            out,
+            "  {} files had changed while they were backed up",
+            r.inconsistent
+        );
+    }
+    Ok(r.failed.is_empty())
 }
 
 fn key(cmd: KeyCmd, out: &mut dyn Write) -> Result<(), Error> {

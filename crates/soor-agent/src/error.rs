@@ -39,6 +39,8 @@ pub enum Error {
     Rejected(usize),
     #[error("{0}")]
     Usage(String),
+    #[error("restore: {0}")]
+    Restore(String),
     #[error("protocol error: {0}")]
     Protocol(&'static str),
 }
