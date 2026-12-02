@@ -61,6 +61,8 @@ const META_SCRUB: &str = "scrub";
 const SEG_OPEN: u32 = 0;
 const SEG_SEALED: u32 = 1;
 const SEG_LOST: u32 = 2;
+/// No longer in use (compacted away, or never made live); a tombstone.
+const SEG_DELETED: u32 = 3;
 
 /// segment id 16 | offset 8 | framed_len 4 | storage_hash 32 | first_seen 8 | priority 1
 const LOC_LEN: usize = 69;
@@ -79,6 +81,10 @@ pub struct StoreConfig {
     pub time_zone: String,
     /// Retention and garbage collection delete nothing when false.
     pub cleanup: bool,
+    /// Unreferenced chunks younger than this are never collected.
+    pub gc_grace_ms: u64,
+    /// Most bytes per second compaction reads and writes.
+    pub compaction_rate: u64,
     /// The scrubber checks every sealed segment once per this period.
     pub scrub_interval_ms: u64,
     /// Most bytes per second the scrubber reads, per healthy disk.
@@ -94,6 +100,8 @@ impl Default for StoreConfig {
             reserve: None,
             time_zone: "UTC".to_owned(),
             cleanup: true,
+            gc_grace_ms: 48 * 60 * 60 * 1000,
+            compaction_rate: 100_000_000,
             scrub_interval_ms: 30 * 24 * 60 * 60 * 1000,
             scrub_rate_per_disk: 50_000_000,
         }
@@ -224,6 +232,7 @@ pub struct Store {
     /// disks (gone at startup, wiped, or removed), and since when.
     absent: HashMap<DiskId, u64>,
     scrub: scrub::Pacer,
+    compaction: gc::Pacer,
     tz: jiff::tz::TimeZone,
 }
 
@@ -385,9 +394,11 @@ fn shards_dir(root: &Path) -> PathBuf {
     root.join("soor").join("shards")
 }
 
+mod gc;
 mod rebuild;
 mod retention;
 mod scrub;
+pub use gc::{CompactReport, GcReport};
 pub use rebuild::{RebuildReport, SweepReport};
 pub use retention::{Candidate as RetentionCandidate, kept_snapshots};
 pub use scrub::ScrubReport;
@@ -482,6 +493,7 @@ impl Store {
             seed,
             absent,
             scrub: scrub::Pacer::default(),
+            compaction: gc::Pacer::default(),
             tz,
         };
         store.recover(now_ms)?;

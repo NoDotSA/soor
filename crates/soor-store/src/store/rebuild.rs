@@ -15,8 +15,8 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    CHUNKS, Error, LOC_LEN, SEG_OPEN, SEG_SEALED, SEGMENTS, Store, decode_record, disk_ids,
-    loc_segment,
+    CHUNKS, Error, LOC_LEN, SEG_DELETED, SEG_OPEN, SEG_SEALED, SEGMENTS, Store, decode_record,
+    disk_ids, loc_segment,
 };
 use crate::disk::{self, Candidate, DiskId, DiskState, MISSING_TIMEOUT_MS, ShardStore};
 use crate::ec::{self, Layout, ShardInfo};
@@ -301,7 +301,12 @@ impl Store {
     }
 
     /// Writes one shard file, replacing whatever is there under its name.
-    fn write_shard(&self, disk: &DiskId, info: &ShardInfo, bytes: &[u8]) -> Result<(), Error> {
+    pub(super) fn write_shard(
+        &self,
+        disk: &DiskId,
+        info: &ShardInfo,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
         let d = self
             .disks
             .get(disk)
@@ -495,6 +500,7 @@ impl Store {
                         Ok(i) => mine(&rec.shard_disks, Some(i)),
                         Err(_) => true,
                     },
+                    (SEG_DELETED, _) => false,
                     _ => true,
                 };
                 if !keep {

@@ -38,6 +38,8 @@ const PUT_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// How often the rebuild queue is checked when nothing changed.
 const REBUILD_CHECK_MS: u64 = 5 * 60 * 1000;
+/// How often garbage is collected.
+const GC_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Milliseconds since the Unix epoch.
 pub type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -63,6 +65,8 @@ pub struct Dr {
     skew: Arc<Mutex<HashMap<Agent, SkewVerdict>>>,
     /// When the rebuild queue is checked next (0: on the first tick).
     rebuild_at: Arc<AtomicU64>,
+    /// When garbage is collected next (0: on the first tick).
+    gc_at: Arc<AtomicU64>,
 }
 
 impl Dr {
@@ -72,6 +76,7 @@ impl Dr {
             now,
             skew: Arc::new(Mutex::new(HashMap::new())),
             rebuild_at: Arc::new(AtomicU64::new(0)),
+            gc_at: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -106,10 +111,11 @@ impl Dr {
         }
     }
 
-    /// Checks the disks, rebuilds what lost shards, scrubs, seals due
-    /// segments and drops expired sessions.
+    /// Checks the disks, rebuilds what lost shards, collects garbage,
+    /// compacts, scrubs, seals due segments and drops expired sessions.
     pub async fn maintain(&self, expire: bool) -> Result<(), Status> {
         let rebuild_at = Arc::clone(&self.rebuild_at);
+        let gc_at = Arc::clone(&self.gc_at);
         self.with_store(move |s, now| {
             let changed = s.refresh_disks(now).map_err(store_status)?;
             for (i, state) in &changed {
@@ -160,6 +166,25 @@ impl Dr {
                     now + REBUILD_CHECK_MS
                 };
                 rebuild_at.store(next.max(1), Ordering::Relaxed);
+            }
+            if now >= gc_at.load(Ordering::Relaxed) {
+                gc_at.store(now + GC_INTERVAL_MS, Ordering::Relaxed);
+                match s.collect_garbage(now) {
+                    Ok(_) => {}
+                    Err(soor_store::Error::InvalidConfig(why)) => {
+                        tracing::error!(%why, "garbage collection refused");
+                    }
+                    Err(e) => return Err(store_status(e)),
+                }
+            }
+            let c = s.compact_step(now).map_err(store_status)?;
+            if let Some((old, new)) = c.compacted {
+                tracing::info!(
+                    segment = %old.hex(),
+                    into = %new.map(|n| n.hex()).unwrap_or_default(),
+                    moved = c.moved_chunks,
+                    "segment compacted"
+                );
             }
             let r = s.scrub(now).map_err(store_status)?;
             if !r.repaired.is_empty() {

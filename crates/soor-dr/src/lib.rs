@@ -134,6 +134,10 @@ enum Cmd {
         /// Never delete snapshots or chunks (retention and cleanup off).
         #[arg(long)]
         no_cleanup: bool,
+        /// Unreferenced chunks younger than this many hours are never
+        /// deleted; must exceed twice the longest backup.
+        #[arg(long, default_value_t = 48)]
+        cleanup_grace_hours: u64,
     },
     /// Manage data disks.
     Disk {
@@ -241,6 +245,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
             insecure_dev,
             time_zone,
             no_cleanup,
+            cleanup_grace_hours,
         } => {
             check_listen(listen, insecure_dev)?;
             let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.clone(), e))?;
@@ -248,6 +253,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
                 let cfg = StoreConfig {
                     time_zone,
                     cleanup: !no_cleanup,
+                    gc_grace_ms: cleanup_grace_hours.saturating_mul(3_600_000),
                     ..StoreConfig::default()
                 };
                 let (dr, id) = open(&data, cfg, now)?;
