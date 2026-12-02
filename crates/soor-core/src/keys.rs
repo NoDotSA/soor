@@ -44,6 +44,14 @@ impl MasterKey {
         Self(Secret32(bytes))
     }
 
+    /// A new random key from the operating system's CSPRNG. Keys are never
+    /// typed by hand or derived from a password.
+    pub fn generate() -> Result<Self, Error> {
+        let mut key = Self(Secret32([0; 32]));
+        getrandom::fill(&mut key.0.0).map_err(|_| Error::Random)?;
+        Ok(key)
+    }
+
     pub(crate) fn derive(&self, context: &str) -> Secret32 {
         Secret32(blake3::derive_key(context, &self.0.0))
     }

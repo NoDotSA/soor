@@ -42,6 +42,8 @@ pub enum Error {
         expected: crate::Kind,
         found: crate::Kind,
     },
+    #[error("the operating system's random source failed")]
+    Random,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
