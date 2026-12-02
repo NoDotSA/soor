@@ -1,0 +1,107 @@
+syntax = "proto3";
+package soor.v1;
+
+import "soor/v1/common.proto";
+
+// Agent <-> DR and DR <-> DR control protocol. All IDs are raw bytes, never
+// hex strings. Field numbers never change; fields are declared in tag order.
+// Bulk chunk payloads normally travel on the data lane; the PutChunks and
+// GetChunks RPCs here are the fallback.
+
+message Hlc {
+  uint64 wall_ms = 1;
+  uint32 logical = 2;
+  NodeId node = 3;
+}
+
+message Hello {
+  uint32 min_version = 1;          // protocol versions supported
+  uint32 max_version = 2;
+  NodeId node = 3;
+  enum Role { ROLE_UNSPECIFIED = 0; AGENT = 1; DR = 2; MGMT = 3; }
+  Role role = 4;
+  uint64 wall_clock_ms = 5;        // sender's clock, for the skew check
+  repeated string transports = 6;  // "ktls", "tls", "quic"
+  repeated string features = 7;    // e.g. "ec", "restore-mode"
+}
+
+message HelloReply {
+  uint32 version = 1;              // chosen = min(max_a, max_b), >= both mins
+  uint64 wall_clock_ms = 2;
+  int64 skew_ms = 3;               // receiver's clock minus sender's
+  enum SkewVerdict { OK = 0; WARN = 1; REFUSE = 2; }
+  SkewVerdict skew = 4;
+  uint64 log_lag = 5;              // entries this DR is behind on admin logs
+}
+
+service Backup {
+  rpc Handshake(Hello) returns (HelloReply);
+  rpc OpenSession(OpenSessionReq) returns (OpenSessionResp);
+  rpc AbortSession(SessionRef) returns (Ack);
+  rpc HaveChunks(HaveChunksReq) returns (HaveChunksResp);
+  rpc PutChunks(stream PutChunk) returns (PutChunksResp);
+  rpc GetChunks(GetChunksReq) returns (stream GotChunk);
+  rpc CommitSnapshot(CommitReq) returns (CommitResp);
+  rpc ListSnapshots(ListSnapshotsReq) returns (ListSnapshotsResp);
+  rpc RestorePrepare(RestorePrepareReq) returns (stream RestoreStatus);
+}
+
+// Upload sessions. kind: 0 = backup, 1 = stream (database logs), 2 = seed.
+message OpenSessionReq {
+  uint32 priority = 1;
+  bytes resume_session_id = 2;     // resume after a crash while still valid
+  uint32 kind = 3;
+  bytes database_id = 4;           // stream sessions only
+}
+message OpenSessionResp { bytes session_id = 1; uint64 expires_ms = 2; }
+message SessionRef { bytes session_id = 1; }
+
+// Session required from agents, empty DR-to-DR. At most 10,000 IDs per call.
+message HaveChunksReq { repeated ChunkId ids = 1; bytes session_id = 2; }
+message HaveChunksResp { repeated uint32 missing_idx = 1; }  // indexes into the request
+
+message PutChunk {
+  bytes framed = 1;                // one complete framed chunk
+  uint32 priority = 2;             // 0 = high, 1 = normal, 2 = low
+  bytes session_id = 3;            // required from agents
+}
+message PutChunksResp { uint64 accepted = 1; repeated ChunkId rejected = 2; }
+
+message GetChunksReq { repeated ChunkId ids = 1; }
+message GotChunk { ChunkId id = 1; bytes framed = 2; bool missing = 3; }
+
+message CommitReq {
+  ChunkId snapshot_record = 1;     // encrypted SnapshotRecord chunk, uploaded in this session
+  ChunkId root = 2;                // root tree chunk
+  repeated ChunkId all_chunks = 3; // full chunk list incl. catalogue chunks; becomes the GC manifest
+  bytes session_id = 4;            // the commit closes the session
+  bytes snapshot_id = 5;           // 16 bytes, same ID as inside the SnapshotRecord
+  bool partial = 6;
+  uint64 logical_bytes = 7;
+}
+message CommitResp { bytes snapshot_id = 1; Hlc committed_at = 2; }
+
+message ListSnapshotsReq { NodeId agent = 1; }
+message SnapshotInfo {
+  bytes snapshot_id = 1;
+  NodeId agent = 2;
+  uint32 priority = 3;
+  Hlc committed_at = 4;
+  bool partial = 5;
+  ChunkId root = 6;
+  uint64 logical_bytes = 7;
+}
+message ListSnapshotsResp { repeated SnapshotInfo snapshots = 1; }
+
+message RestorePrepareReq { bytes snapshot_id = 1; }
+message RestoreStatus {
+  uint32 percent_ready = 1;
+  uint64 eta_s = 2;
+  bool ready = 3;
+  bool unavailable = 4;
+}
+
+message Ack {}
+
+// The DR-to-DR Cluster service (LogFetch, Notify, peer HaveChunks/GetChunks)
+// is added together with the signed log.
