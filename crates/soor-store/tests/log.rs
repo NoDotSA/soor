@@ -204,3 +204,28 @@ fn the_log_survives_losing_the_index() {
         Some(4)
     );
 }
+
+#[test]
+fn a_backdated_entry_is_refused() {
+    let rig = Rig::for_node(1, key().node_id());
+    let mut s = open(&rig);
+    let peer = NodeKey::from_seed(&[0x98; 32]);
+    s.store_peer_entry(&peer_entry(&peer, 1, T0 + 100, b"a"), T0 + 200)
+        .unwrap();
+    // Seq 2 claiming an earlier time than seq 1.
+    let back = peer_entry(&peer, 2, T0 + 50, b"b");
+    assert_eq!(
+        s.store_peer_entry(&back, T0 + 200).unwrap(),
+        PeerEntry::Backdated
+    );
+    let same = peer_entry(&peer, 2, T0 + 100, b"b");
+    assert_eq!(
+        s.store_peer_entry(&same, T0 + 200).unwrap(),
+        PeerEntry::Backdated
+    );
+    let ok = peer_entry(&peer, 2, T0 + 101, b"b");
+    assert_eq!(
+        s.store_peer_entry(&ok, T0 + 200).unwrap(),
+        PeerEntry::Stored
+    );
+}

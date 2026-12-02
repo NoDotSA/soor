@@ -36,6 +36,9 @@ pub enum PeerEntry {
     Conflict,
     /// Stamped too far ahead of our clock: kept back, retried later.
     Deferred,
+    /// Stamped no later than the log's previous entry: refused (a log's
+    /// clock never goes back, so this is a forged or broken log).
+    Backdated,
 }
 
 pub(super) fn log_key(dr: &[u8; 32], seq: u64) -> [u8; 40] {
@@ -179,6 +182,17 @@ impl Store {
         }
         if e.seq != head + 1 {
             return Ok(PeerEntry::Gap { expected: head + 1 });
+        }
+        if head > 0 {
+            let prev = self
+                .log_entries(&e.dr_id, head - 1, 1)?
+                .into_iter()
+                .next()
+                .ok_or(Error::Corrupt("log entry chunk missing"))?;
+            let (p, _) = Entry::open(&prev).map_err(|_| Error::Corrupt("invalid log entry"))?;
+            if e.hlc <= p.hlc {
+                return Ok(PeerEntry::Backdated);
+            }
         }
         if self.clock.observe(&e.hlc, now_ms).is_err() {
             return Ok(PeerEntry::Deferred);

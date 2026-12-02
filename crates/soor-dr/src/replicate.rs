@@ -155,7 +155,7 @@ impl Dr {
                             stop = true;
                             break;
                         }
-                        PeerEntry::Conflict => {
+                        PeerEntry::Conflict | PeerEntry::Backdated => {
                             tracing::error!(owner = %hex::encode(owner), "alert: two different entries under one sequence number");
                             sync.conflicts.push(owner);
                             stop = true;
