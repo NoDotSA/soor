@@ -145,6 +145,7 @@ fn approve(c: &mut Cluster, wall: u64) -> Result<(), Refused> {
         public_key: agent().verifying_key().to_bytes().to_vec(),
         hostname: "web1".into(),
         policy: vec![],
+        ..Default::default()
     };
     c.apply(&entry(
         &dr(1),
@@ -425,5 +426,248 @@ fn a_new_root_replaces_intermediates_and_needs_quorum_only_to_replace() {
                 true
             ))
             .is_err()
+    );
+}
+
+// ---- enrollment tokens, retiring and replacing agents ------------------------
+
+fn token_created(t: &soor_auth::token::Token, max_uses: u32, expires_ms: u64) -> Vec<u8> {
+    pb::EnrollmentTokenCreated {
+        token_id: t.id.to_vec(),
+        public_key: t.public_key().to_vec(),
+        max_uses,
+        expires_ms,
+        default_settings: vec![],
+        name: "rollout".into(),
+    }
+    .encode_to_vec()
+}
+
+fn token_approval(
+    t: &soor_auth::token::Token,
+    agent: &SigningKey,
+    sign_with: &soor_auth::token::Token,
+) -> Vec<u8> {
+    let pk = agent.verifying_key().to_bytes();
+    pb::AgentApproved {
+        node: node_id(*blake3::hash(&pk).as_bytes()),
+        public_key: pk.to_vec(),
+        hostname: "host".into(),
+        policy: vec![],
+        token_id: t.id.to_vec(),
+        token_signature: sign_with.sign(&pk).to_vec(),
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn tokens_admit_agents_up_to_their_limit_per_dr() {
+    let (mut c, _) = cluster();
+    let t = soor_auth::token::Token::generate().unwrap();
+    let now = T + 100;
+    c.apply(&entry(
+        &dr(1),
+        now,
+        types::ENROLLMENT_TOKEN_CREATED,
+        token_created(&t, 2, now + 1_000),
+        true,
+    ))
+    .unwrap();
+    let agents: Vec<SigningKey> = (70..76).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+    // Signed by another key: refused.
+    let other = soor_auth::token::Token::generate().unwrap();
+    assert_eq!(
+        c.apply(&entry(
+            &dr(1),
+            now + 1,
+            types::AGENT_APPROVED,
+            token_approval(&t, &agents[0], &other),
+            false
+        )),
+        Err(Refused::BadToken)
+    );
+    // Two uses on DR 1, a third refused there; DR 2 may still use it (its
+    // own count): the bounded overshoot.
+    for (i, a) in agents[..2].iter().enumerate() {
+        c.apply(&entry(
+            &dr(1),
+            now + 2 + i as u64,
+            types::AGENT_APPROVED,
+            token_approval(&t, a, &t),
+            false,
+        ))
+        .unwrap();
+    }
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            now + 5,
+            types::AGENT_APPROVED,
+            token_approval(&t, &agents[2], &t),
+            false
+        ))
+        .is_err()
+    );
+    c.apply(&entry(
+        &dr(2),
+        now + 6,
+        types::AGENT_APPROVED,
+        token_approval(&t, &agents[3], &t),
+        false,
+    ))
+    .unwrap();
+    let tok = &c.tokens[&t.id];
+    assert_eq!(tok.total_uses(), 3);
+    assert!(!tok.usable_by(&dr(2).node_id(), now + 7));
+    // An agent already known never re-enters with a token.
+    assert!(
+        c.apply(&entry(
+            &dr(2),
+            now + 8,
+            types::AGENT_APPROVED,
+            token_approval(&t, &agents[0], &t),
+            false
+        ))
+        .is_err()
+    );
+    // Expired.
+    let t2 = soor_auth::token::Token::generate().unwrap();
+    c.apply(&entry(
+        &dr(1),
+        now + 9,
+        types::ENROLLMENT_TOKEN_CREATED,
+        token_created(&t2, 5, now + 20),
+        true,
+    ))
+    .unwrap();
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            now + 30,
+            types::AGENT_APPROVED,
+            token_approval(&t2, &agents[4], &t2),
+            false
+        ))
+        .is_err()
+    );
+    // Revoked.
+    let t3 = soor_auth::token::Token::generate().unwrap();
+    c.apply(&entry(
+        &dr(1),
+        now + 31,
+        types::ENROLLMENT_TOKEN_CREATED,
+        token_created(&t3, 5, now + 10_000),
+        true,
+    ))
+    .unwrap();
+    let rev = pb::EnrollmentTokenRevoked {
+        token_id: t3.id.to_vec(),
+        reason: "leaked".into(),
+    };
+    c.apply(&entry(
+        &dr(1),
+        now + 32,
+        types::ENROLLMENT_TOKEN_REVOKED,
+        rev.encode_to_vec(),
+        true,
+    ))
+    .unwrap();
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            now + 33,
+            types::AGENT_APPROVED,
+            token_approval(&t3, &agents[5], &t3),
+            false
+        ))
+        .is_err()
+    );
+    // A token string round-trips.
+    let back = soor_auth::token::Token::decode(&t.encode()).unwrap();
+    assert_eq!((back.id, back.public_key()), (t.id, t.public_key()));
+    assert!(soor_auth::token::Token::decode("soortk1-AAAA").is_err());
+}
+
+#[test]
+fn a_successor_inherits_the_lineage_and_retired_agents_are_revoked() {
+    let (mut c, _) = cluster();
+    let now = T + 100;
+    approve(&mut c, now).unwrap();
+    let old = agent_node();
+    let new_key = SigningKey::from_bytes(&[61; 32]);
+    let new_pk = new_key.verifying_key().to_bytes();
+    let new = *blake3::hash(&new_pk).as_bytes();
+    let s = pb::AgentSucceeded {
+        old_node: node_id(old),
+        node: node_id(new),
+        public_key: new_pk.to_vec(),
+        hostname: "web1-new".into(),
+        reason: "hardware replaced".into(),
+    };
+    c.apply(&entry(
+        &dr(1),
+        now + 1,
+        types::AGENT_SUCCEEDED,
+        s.encode_to_vec(),
+        true,
+    ))
+    .unwrap();
+    assert!(c.approved_agent(&old).is_none());
+    assert!(c.approved_agent(&new).is_some());
+    assert_eq!(c.lineage_of(&new), old);
+    let mut members = c.lineage_members(&old);
+    members.sort_unstable();
+    let mut want = vec![old, new];
+    want.sort_unstable();
+    assert_eq!(members, want);
+    // Its successor replaced in turn: still the same lineage.
+    let third = SigningKey::from_bytes(&[62; 32]).verifying_key().to_bytes();
+    let s2 = pb::AgentSucceeded {
+        old_node: node_id(new),
+        node: node_id(*blake3::hash(&third).as_bytes()),
+        public_key: third.to_vec(),
+        hostname: "web1-3".into(),
+        reason: "again".into(),
+    };
+    c.apply(&entry(
+        &dr(1),
+        now + 2,
+        types::AGENT_SUCCEEDED,
+        s2.encode_to_vec(),
+        true,
+    ))
+    .unwrap();
+    assert_eq!(c.lineage_of(blake3::hash(&third).as_bytes()), old);
+    // Retired with its snapshots kept.
+    let r = pb::AgentRetired {
+        node: node_id(*blake3::hash(&third).as_bytes()),
+        reason: "decommissioned".into(),
+        keep_snapshots: true,
+    };
+    c.apply(&entry(
+        &dr(1),
+        now + 3,
+        types::AGENT_RETIRED,
+        r.encode_to_vec(),
+        true,
+    ))
+    .unwrap();
+    assert!(c.approved_agent(blake3::hash(&third).as_bytes()).is_none());
+    assert_eq!(c.kept_agents(), vec![*blake3::hash(&third).as_bytes()]);
+    // Unknown agents cannot be retired or succeeded.
+    let r = pb::AgentRetired {
+        node: node_id([9; 32]),
+        reason: "x".into(),
+        keep_snapshots: false,
+    };
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            now + 4,
+            types::AGENT_RETIRED,
+            r.encode_to_vec(),
+            true
+        ))
+        .is_err()
     );
 }

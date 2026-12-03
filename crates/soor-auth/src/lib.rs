@@ -7,6 +7,7 @@ pub mod keyfile;
 pub mod licence;
 pub mod recovery;
 pub mod tls;
+pub mod token;
 pub mod webauthn;
 
 /// Admin action records (`proto/soor/v1/auth.proto`).

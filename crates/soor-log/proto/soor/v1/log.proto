@@ -157,6 +157,45 @@ message AgentApproved {
   bytes public_key = 2;             // Ed25519, 32 bytes; node = BLAKE3 of it
   string hostname = 3;
   bytes policy = 4;                 // reserved; empty
+  // With an enrollment token instead of an admin signature: the token and
+  // the token key's signature over the agent's public key (written and
+  // signed by the DR the agent enrolled with).
+  bytes token_id = 5;
+  bytes token_signature = 6;
+}
+
+// A token for mass installs: agents holding it are approved without a
+// code, up to max_uses (per DR) until expires_ms.
+message EnrollmentTokenCreated {
+  bytes token_id = 1;               // 16 bytes
+  bytes public_key = 2;             // Ed25519, 32 bytes
+  uint32 max_uses = 3;
+  uint64 expires_ms = 4;
+  bytes default_settings = 5;       // reserved; empty
+  string name = 6;
+}
+
+message EnrollmentTokenRevoked {
+  bytes token_id = 1;
+  string reason = 2;
+}
+
+// An agent retired: revoked; its snapshots stay restorable and follow
+// retention, or are kept until an admin deletes them (keep_snapshots).
+message AgentRetired {
+  NodeId node = 1;
+  string reason = 2;
+  bool keep_snapshots = 3;
+}
+
+// A new agent replaces an old one: approved, inherits the old agent's
+// snapshot history and retention; the old one is revoked.
+message AgentSucceeded {
+  NodeId old_node = 1;
+  NodeId node = 2;
+  bytes public_key = 3;             // the successor's
+  string hostname = 4;
+  string reason = 5;
 }
 
 message AgentRevoked {

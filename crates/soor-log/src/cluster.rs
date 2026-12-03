@@ -72,6 +72,8 @@ pub struct Cluster {
     pub issued: BTreeMap<[u8; 32], Issued>,
     /// Revoked certificates: (node, serial).
     pub revoked: HashSet<([u8; 32], Vec<u8>)>,
+    /// Enrollment tokens, by ID.
+    pub tokens: BTreeMap<[u8; 16], EnrollmentToken>,
     /// Signed actions already applied (by hash).
     pub applied: HashSet<[u8; 32]>,
     /// Nonces used by applied actions, by requester.
@@ -111,6 +113,40 @@ pub struct AgentRecord {
     pub hostname: String,
     pub approved: Hlc,
     pub revoked: Option<Hlc>,
+    /// The first agent of its line (itself, or the predecessor's lineage
+    /// for a successor): snapshot history and retention are per lineage.
+    pub lineage: [u8; 32],
+    /// Retired, and whether its snapshots are kept until an admin decides.
+    pub retired: Option<(Hlc, bool)>,
+    /// The enrollment token it was approved with.
+    pub token: Option<[u8; 16]>,
+}
+
+/// An enrollment token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnrollmentToken {
+    pub id: [u8; 16],
+    pub public_key: [u8; 32],
+    pub max_uses: u32,
+    pub expires_ms: u64,
+    pub name: String,
+    pub revoked: bool,
+    /// Uses by the DR that wrote them.
+    pub uses: BTreeMap<[u8; 32], u32>,
+}
+
+impl EnrollmentToken {
+    pub fn total_uses(&self) -> u32 {
+        self.uses.values().sum()
+    }
+
+    /// Whether `dr` may still admit an agent with it at `now_ms`.
+    pub fn usable_by(&self, dr: &[u8; 32], now_ms: u64) -> bool {
+        !self.revoked
+            && now_ms < self.expires_ms
+            && self.uses.get(dr).copied().unwrap_or(0) < self.max_uses
+            && self.total_uses() < self.max_uses
+    }
 }
 
 /// A certificate a DR issued to an agent.
@@ -212,6 +248,8 @@ pub enum Refused {
     BadCertificate(String),
     #[error("the agent is not approved, or was revoked")]
     NotApproved,
+    #[error("the enrollment token is unknown, revoked, expired, used up or its signature is wrong")]
+    BadToken,
     #[error("malformed control entry")]
     Malformed,
 }
@@ -621,8 +659,43 @@ impl Cluster {
                 if self.licence.as_ref().is_some_and(|l| l.released) {
                     return Err(Refused::BadLicence);
                 }
-                let used = self.authorised(e, By::Admin)?.1;
-                self.record(Some(used));
+                let token = if e.admin_sigs.is_empty() && !a.token_id.is_empty() {
+                    // With a token: written by the DR the agent enrolled
+                    // with, proven by the token key's signature.
+                    let id: [u8; 16] = a
+                        .token_id
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Refused::Malformed)?;
+                    if !self.is_member(&e.dr_id) {
+                        return Err(Refused::NotAMember);
+                    }
+                    // Only new agents: a revoked or retired one never comes
+                    // back with a token (an admin may re-approve it).
+                    if self.agents.contains_key(&node) {
+                        return Err(Refused::BadToken);
+                    }
+                    let t = self.tokens.get(&id).ok_or(Refused::BadToken)?;
+                    // Each DR counts its own uses (they cannot be counted
+                    // exactly across DRs): at most max_uses per DR.
+                    if t.revoked
+                        || e.hlc.wall_ms >= t.expires_ms
+                        || t.uses.get(&e.dr_id).copied().unwrap_or(0) >= t.max_uses
+                    {
+                        return Err(Refused::BadToken);
+                    }
+                    soor_auth::token::verify(&t.public_key, &id, &public_key, &a.token_signature)
+                        .map_err(|_| Refused::BadToken)?;
+                    if let Some(t) = self.tokens.get_mut(&id) {
+                        *t.uses.entry(e.dr_id).or_insert(0) += 1;
+                    }
+                    Some(id)
+                } else {
+                    let used = self.authorised(e, By::Admin)?.1;
+                    self.record(Some(used));
+                    None
+                };
+                let lineage = self.agents.get(&node).map_or(node, |r| r.lineage);
                 self.agents.insert(
                     node,
                     AgentRecord {
@@ -631,6 +704,112 @@ impl Cluster {
                         hostname: a.hostname,
                         approved: e.hlc,
                         revoked: None,
+                        lineage,
+                        retired: None,
+                        token,
+                    },
+                );
+                Ok(())
+            }
+            types::ENROLLMENT_TOKEN_CREATED => {
+                let t = pb::EnrollmentTokenCreated::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let id: [u8; 16] = t
+                    .token_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refused::Malformed)?;
+                let public_key = key32(&t.public_key)?;
+                if t.max_uses == 0 || self.tokens.contains_key(&id) {
+                    return Err(Refused::BadToken);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.tokens.insert(
+                    id,
+                    EnrollmentToken {
+                        id,
+                        public_key,
+                        max_uses: t.max_uses,
+                        expires_ms: t.expires_ms,
+                        name: t.name,
+                        revoked: false,
+                        uses: BTreeMap::new(),
+                    },
+                );
+                Ok(())
+            }
+            types::ENROLLMENT_TOKEN_REVOKED => {
+                let r = pb::EnrollmentTokenRevoked::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let id: [u8; 16] = r
+                    .token_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refused::Malformed)?;
+                if !self.tokens.contains_key(&id) {
+                    return Err(Refused::BadToken);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                if let Some(t) = self.tokens.get_mut(&id) {
+                    t.revoked = true;
+                }
+                Ok(())
+            }
+            types::AGENT_RETIRED => {
+                let r = pb::AgentRetired::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let node = node_of(r.node.as_ref())?;
+                if !self.agents.contains_key(&node) {
+                    return Err(Refused::NotApproved);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                if let Some(a) = self.agents.get_mut(&node) {
+                    a.revoked.get_or_insert(e.hlc);
+                    a.retired = Some((e.hlc, r.keep_snapshots));
+                }
+                Ok(())
+            }
+            types::AGENT_SUCCEEDED => {
+                let s = pb::AgentSucceeded::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let old = node_of(s.old_node.as_ref())?;
+                let node = node_of(s.node.as_ref())?;
+                let public_key = key32(&s.public_key)?;
+                if node_id_of(&public_key) != node || old == node {
+                    return Err(Refused::Malformed);
+                }
+                if self.licence.as_ref().is_some_and(|l| l.released) {
+                    return Err(Refused::BadLicence);
+                }
+                let lineage = self
+                    .agents
+                    .get(&old)
+                    .map(|a| a.lineage)
+                    .ok_or(Refused::NotApproved)?;
+                if self.agents.contains_key(&node) {
+                    return Err(Refused::Malformed);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                if let Some(a) = self.agents.get_mut(&old) {
+                    a.revoked.get_or_insert(e.hlc);
+                    // Its history continues in the successor.
+                    a.retired = Some((e.hlc, false));
+                }
+                self.agents.insert(
+                    node,
+                    AgentRecord {
+                        node,
+                        public_key,
+                        hostname: s.hostname,
+                        approved: e.hlc,
+                        revoked: None,
+                        lineage,
+                        retired: None,
+                        token: None,
                     },
                 );
                 Ok(())
@@ -1174,6 +1353,34 @@ impl Cluster {
                 "the intermediate is not for a current DR".into(),
             )),
         }
+    }
+
+    /// The lineage an agent's snapshots belong to (itself when unknown).
+    pub fn lineage_of(&self, node: &[u8; 32]) -> [u8; 32] {
+        self.agents.get(node).map_or(*node, |a| a.lineage)
+    }
+
+    /// Every agent of a lineage (the agent and its predecessors).
+    pub fn lineage_members(&self, lineage: &[u8; 32]) -> Vec<[u8; 32]> {
+        let mut v: Vec<[u8; 32]> = self
+            .agents
+            .values()
+            .filter(|a| a.lineage == *lineage)
+            .map(|a| a.node)
+            .collect();
+        if !v.contains(lineage) {
+            v.push(*lineage);
+        }
+        v
+    }
+
+    /// Agents retired with their snapshots kept until an admin decides.
+    pub fn kept_agents(&self) -> Vec<[u8; 32]> {
+        self.agents
+            .values()
+            .filter(|a| a.retired.is_some_and(|(_, keep)| keep))
+            .map(|a| a.node)
+            .collect()
     }
 
     /// An approved, not revoked agent.

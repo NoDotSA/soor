@@ -37,6 +37,10 @@ pub mod types {
     pub const CERTIFICATE_REVOKED: &str = "CertificateRevoked";
     pub const AGENT_APPROVED: &str = "AgentApproved";
     pub const AGENT_REVOKED: &str = "AgentRevoked";
+    pub const AGENT_RETIRED: &str = "AgentRetired";
+    pub const AGENT_SUCCEEDED: &str = "AgentSucceeded";
+    pub const ENROLLMENT_TOKEN_CREATED: &str = "EnrollmentTokenCreated";
+    pub const ENROLLMENT_TOKEN_REVOKED: &str = "EnrollmentTokenRevoked";
     pub const REQUEST_CREATED: &str = "RequestCreated";
     pub const REQUEST_APPROVED: &str = "RequestApproved";
     pub const REQUEST_CANCELLED: &str = "RequestCancelled";
@@ -90,6 +94,10 @@ pub mod types {
                 | CERTIFICATE_REVOKED
                 | AGENT_APPROVED
                 | AGENT_REVOKED
+                | AGENT_RETIRED
+                | AGENT_SUCCEEDED
+                | ENROLLMENT_TOKEN_CREATED
+                | ENROLLMENT_TOKEN_REVOKED
                 | REQUEST_CREATED
                 | REQUEST_APPROVED
                 | REQUEST_CANCELLED

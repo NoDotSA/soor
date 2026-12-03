@@ -54,6 +54,7 @@ impl Pending {
             public_key: self.public_key.to_vec(),
             hostname: self.hostname.clone(),
             policy: Vec::new(),
+            ..Default::default()
         }
         .encode_to_vec()
     }
