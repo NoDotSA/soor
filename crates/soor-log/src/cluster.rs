@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use prost::Message;
 use soor_auth::action::{self, Signer, admin_id};
+use soor_auth::ca;
 use soor_auth::pb::{AdminAssertion, WebAuthnCredential};
 
 use crate::entry::{Entry, Error, types};
@@ -63,6 +64,14 @@ pub struct Cluster {
     pub admins: BTreeMap<[u8; 32], Admin>,
     pub recovery_key: Option<[u8; 32]>,
     pub root_ca: Vec<u8>,
+    /// Each current DR's intermediate certificate (DER), by node.
+    pub intermediates: BTreeMap<[u8; 32], Vec<u8>>,
+    /// Agents admins approved, by node.
+    pub agents: BTreeMap<[u8; 32], AgentRecord>,
+    /// The latest certificate issued to each agent.
+    pub issued: BTreeMap<[u8; 32], Issued>,
+    /// Revoked certificates: (node, serial).
+    pub revoked: HashSet<([u8; 32], Vec<u8>)>,
     /// Signed actions already applied (by hash).
     pub applied: HashSet<[u8; 32]>,
     /// Nonces used by applied actions, by requester.
@@ -92,6 +101,25 @@ pub struct Cluster {
     /// While a request is carried out: its requester (no new signature is
     /// needed for its action).
     executing: Option<[u8; 32]>,
+}
+
+/// An approved agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRecord {
+    pub node: [u8; 32],
+    pub public_key: [u8; 32],
+    pub hostname: String,
+    pub approved: Hlc,
+    pub revoked: Option<Hlc>,
+}
+
+/// A certificate a DR issued to an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issued {
+    pub serial: Vec<u8>,
+    pub not_after_ms: u64,
+    /// The DR that issued it.
+    pub by: [u8; 32],
 }
 
 /// An installed licence.
@@ -179,6 +207,10 @@ pub enum Refused {
     OverCap,
     #[error("the licence is not valid for this cluster")]
     BadLicence,
+    #[error("certificate refused: {0}")]
+    BadCertificate(String),
+    #[error("the agent is not approved, or was revoked")]
+    NotApproved,
     #[error("malformed control entry")]
     Malformed,
 }
@@ -186,6 +218,10 @@ pub enum Refused {
 fn node_of(n: Option<&soor_core::catalogue::pb::NodeId>) -> Result<[u8; 32], Refused> {
     n.and_then(|n| n.id.as_slice().try_into().ok())
         .ok_or(Refused::Malformed)
+}
+
+fn bad_cert(e: soor_auth::Error) -> Refused {
+    Refused::BadCertificate(e.to_string())
 }
 
 fn key32(b: &[u8]) -> Result<[u8; 32], Refused> {
@@ -490,6 +526,124 @@ impl Cluster {
                 {
                     m.removed = Some(e.hlc);
                 }
+                // Its intermediate is revoked with it.
+                self.intermediates.remove(&node);
+                Ok(())
+            }
+            types::ROOT_CA_SET => {
+                let r =
+                    pb::RootCaSet::decode(e.payload.as_slice()).map_err(|_| Refused::Malformed)?;
+                let now = e.hlc.wall_ms;
+                ca::check_root(&r.root_ca_certificate, now).map_err(bad_cert)?;
+                let mut inter = BTreeMap::new();
+                for der in &r.intermediates {
+                    let node = self.intermediate_node(der, &r.root_ca_certificate, now)?;
+                    if inter.insert(node, der.clone()).is_some() {
+                        return Err(Refused::BadCertificate(
+                            "two intermediates for one DR".into(),
+                        ));
+                    }
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.root_ca = r.root_ca_certificate;
+                self.intermediates = inter;
+                Ok(())
+            }
+            types::CERTIFICATE_ISSUED => {
+                let c = pb::CertificateIssued::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let node = node_of(c.node.as_ref())?;
+                let now = e.hlc.wall_ms;
+                if self.root_ca.is_empty() {
+                    return Err(Refused::BadCertificate("the cluster has no CA".into()));
+                }
+                if e.admin_sigs.is_empty() {
+                    // An agent's certificate, issued by the writing DR.
+                    let by = e.dr_id;
+                    if !self.is_member(&by) {
+                        return Err(Refused::NotAMember);
+                    }
+                    let inter = self.intermediates.get(&by).ok_or_else(|| {
+                        Refused::BadCertificate("the DR has no intermediate".into())
+                    })?;
+                    let (leaf, _) = ca::check_chain(&c.certificate, inter, &self.root_ca, now)
+                        .map_err(bad_cert)?;
+                    let agent = self.approved_agent(&node).ok_or(Refused::NotApproved)?;
+                    if agent.public_key != leaf.public_key {
+                        return Err(Refused::BadCertificate("not the approved agent key".into()));
+                    }
+                    self.issued.insert(
+                        node,
+                        Issued {
+                            serial: leaf.serial,
+                            not_after_ms: leaf.not_after_ms,
+                            by,
+                        },
+                    );
+                    return Ok(());
+                }
+                let got = self.intermediate_node(&c.certificate, &self.root_ca, now)?;
+                if got != node {
+                    return Err(Refused::Malformed);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.intermediates.insert(node, c.certificate);
+                Ok(())
+            }
+            types::CERTIFICATE_REVOKED => {
+                let r = pb::CertificateRevoked::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let node = node_of(r.node.as_ref())?;
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                if self
+                    .intermediates
+                    .get(&node)
+                    .is_some_and(|der| ca::info(der).is_ok_and(|i| i.serial == r.serial))
+                {
+                    self.intermediates.remove(&node);
+                }
+                self.revoked.insert((node, r.serial));
+                Ok(())
+            }
+            types::AGENT_APPROVED => {
+                let a = pb::AgentApproved::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let node = node_of(a.node.as_ref())?;
+                let public_key = key32(&a.public_key)?;
+                if node_id_of(&public_key) != node {
+                    return Err(Refused::Malformed);
+                }
+                if self.licence.as_ref().is_some_and(|l| l.released) {
+                    return Err(Refused::BadLicence);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.agents.insert(
+                    node,
+                    AgentRecord {
+                        node,
+                        public_key,
+                        hostname: a.hostname,
+                        approved: e.hlc,
+                        revoked: None,
+                    },
+                );
+                Ok(())
+            }
+            types::AGENT_REVOKED => {
+                let r = pb::AgentRevoked::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let node = node_of(r.node.as_ref())?;
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                if let Some(a) = self.agents.get_mut(&node)
+                    && a.revoked.is_none()
+                {
+                    a.revoked = Some(e.hlc);
+                }
                 Ok(())
             }
             types::ADMINS_INITIALIZED => {
@@ -516,6 +670,9 @@ impl Cluster {
                         removed: None,
                     },
                 );
+                if !i.root_ca_certificate.is_empty() {
+                    ca::check_root(&i.root_ca_certificate, e.hlc.wall_ms).map_err(bad_cert)?;
+                }
                 self.recovery_key = Some(recovery);
                 self.root_ca = i.root_ca_certificate;
                 Ok(())
@@ -790,6 +947,9 @@ impl Cluster {
             | types::QUORUM_MODE_CHANGED
             | types::LEGAL_DELETION
             | types::LICENCE_RELEASED => true,
+            // Replacing the root re-keys the whole cluster; setting the
+            // first one is not.
+            types::ROOT_CA_SET => !self.root_ca.is_empty(),
             types::SETTING_CHANGED => {
                 pb::SettingChanged::decode(payload).is_ok_and(|s| match s.key.as_str() {
                     settings::TIME_ZONE | settings::FORMATS => true,
@@ -998,6 +1158,57 @@ impl Cluster {
                     Err(err) => RequestState::Failed(err.to_string()),
                 };
             }
+        }
+    }
+
+    /// The member DR an intermediate (signed by `root`, valid at `now_ms`)
+    /// certifies.
+    fn intermediate_node(&self, der: &[u8], root: &[u8], now_ms: u64) -> Result<[u8; 32], Refused> {
+        let i = ca::check_intermediate(der, root, now_ms).map_err(bad_cert)?;
+        let node = node_id_of(&i.public_key);
+        match self.members.get(&node) {
+            Some(m) if m.removed.is_none() && m.public_key == i.public_key => Ok(node),
+            _ => Err(Refused::BadCertificate(
+                "the intermediate is not for a current DR".into(),
+            )),
+        }
+    }
+
+    /// An approved, not revoked agent.
+    pub fn approved_agent(&self, node: &[u8; 32]) -> Option<&AgentRecord> {
+        self.agents.get(node).filter(|a| a.revoked.is_none())
+    }
+
+    /// Whether an agent presenting `leaf` and `intermediate` may connect at
+    /// `now_ms`: the leaf chains to the cluster root through the current
+    /// intermediate of the member DR whose key signed it (the one in the
+    /// log, not the one presented), is not revoked, and certifies the key
+    /// of an approved agent. Returns the agent's node ID.
+    pub fn check_agent(
+        &self,
+        leaf: &[u8],
+        intermediate: &[u8],
+        now_ms: u64,
+    ) -> Result<[u8; 32], String> {
+        if self.root_ca.is_empty() {
+            return Err("the cluster has no CA".into());
+        }
+        let presented = ca::info(intermediate).map_err(|e| e.to_string())?;
+        let issuer = node_id_of(&presented.public_key);
+        let inter = self
+            .intermediates
+            .get(&issuer)
+            .filter(|_| self.is_member(&issuer))
+            .ok_or("the certificate's issuer is not a current DR")?;
+        let (l, _) =
+            ca::check_chain(leaf, inter, &self.root_ca, now_ms).map_err(|e| e.to_string())?;
+        let node = node_id_of(&l.public_key);
+        if self.revoked.contains(&(node, l.serial.clone())) {
+            return Err("the certificate was revoked".into());
+        }
+        match self.approved_agent(&node) {
+            Some(a) if a.public_key == l.public_key => Ok(node),
+            _ => Err("the agent is not approved, or was revoked".into()),
         }
     }
 

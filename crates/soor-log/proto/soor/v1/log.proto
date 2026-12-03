@@ -128,6 +128,42 @@ message DrRemoved {
   string reason = 2;
 }
 
+// The cluster's root CA certificate (set, or replaced after the root key
+// file was lost), with an intermediate for current DRs, signed by it.
+message RootCaSet {
+  bytes root_ca_certificate = 1;    // DER, self-signed
+  repeated bytes intermediates = 2; // DER, each certifying a DR's node key
+}
+
+// A certificate issued: a DR intermediate (signed by an admin holding the
+// root key file; admin_sigs), or an agent's certificate (signed only by
+// the DR that issued it, with its intermediate key).
+message CertificateIssued {
+  NodeId node = 1;                  // the node certified
+  bytes serial = 2;
+  uint64 not_after_ms = 3;
+  bytes certificate = 4;            // DER
+}
+
+message CertificateRevoked {
+  NodeId node = 1;
+  bytes serial = 2;
+  string reason = 3;
+}
+
+// An agent an admin allowed to back up to the cluster.
+message AgentApproved {
+  NodeId node = 1;
+  bytes public_key = 2;             // Ed25519, 32 bytes; node = BLAKE3 of it
+  string hostname = 3;
+  bytes policy = 4;                 // reserved; empty
+}
+
+message AgentRevoked {
+  NodeId node = 1;
+  string reason = 2;
+}
+
 // Plaintext metadata of a committed snapshot, and how to check its
 // manifest when pulling it.
 message SnapshotCommitted {

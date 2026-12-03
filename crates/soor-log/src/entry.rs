@@ -32,6 +32,11 @@ pub mod types {
     pub const LEGAL_DELETION: &str = "LegalDeletion";
     pub const LICENCE_INSTALLED: &str = "LicenceInstalled";
     pub const LICENCE_RELEASED: &str = "LicenceReleased";
+    pub const ROOT_CA_SET: &str = "RootCaSet";
+    pub const CERTIFICATE_ISSUED: &str = "CertificateIssued";
+    pub const CERTIFICATE_REVOKED: &str = "CertificateRevoked";
+    pub const AGENT_APPROVED: &str = "AgentApproved";
+    pub const AGENT_REVOKED: &str = "AgentRevoked";
     pub const REQUEST_CREATED: &str = "RequestCreated";
     pub const REQUEST_APPROVED: &str = "RequestApproved";
     pub const REQUEST_CANCELLED: &str = "RequestCancelled";
@@ -80,6 +85,11 @@ pub mod types {
                 | LEGAL_DELETION
                 | LICENCE_INSTALLED
                 | LICENCE_RELEASED
+                | ROOT_CA_SET
+                | CERTIFICATE_ISSUED
+                | CERTIFICATE_REVOKED
+                | AGENT_APPROVED
+                | AGENT_REVOKED
                 | REQUEST_CREATED
                 | REQUEST_APPROVED
                 | REQUEST_CANCELLED

@@ -225,17 +225,26 @@ fn valid_at(i: &Info, now_ms: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Checks `root` (self-signed, a CA) and that `intermediate` is a CA
-/// certificate signed by it, both valid now. Returns the intermediate.
-pub fn check_intermediate(intermediate: &[u8], root: &[u8], now_ms: u64) -> Result<Info, Error> {
+/// Checks a root certificate: self-signed, a CA, valid at `now_ms`.
+pub fn check_root(root: &[u8], now_ms: u64) -> Result<Info, Error> {
     let r = info(root)?;
     signed_by(root, &r.public_key)?;
-    let i = info(intermediate)?;
-    signed_by(intermediate, &r.public_key)?;
-    if !r.is_ca || !i.is_ca {
+    if !r.is_ca {
         return Err(Error::Certificate("not a CA certificate".into()));
     }
     valid_at(&r, now_ms)?;
+    Ok(r)
+}
+
+/// Checks `root` (self-signed, a CA) and that `intermediate` is a CA
+/// certificate signed by it, both valid now. Returns the intermediate.
+pub fn check_intermediate(intermediate: &[u8], root: &[u8], now_ms: u64) -> Result<Info, Error> {
+    let r = check_root(root, now_ms)?;
+    let i = info(intermediate)?;
+    signed_by(intermediate, &r.public_key)?;
+    if !i.is_ca {
+        return Err(Error::Certificate("not a CA certificate".into()));
+    }
     valid_at(&i, now_ms)?;
     Ok(i)
 }
