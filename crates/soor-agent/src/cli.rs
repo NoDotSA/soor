@@ -59,6 +59,11 @@ enum Cmd {
     /// Started by the agent around hooks: runs the pending post hooks if
     /// the agent dies before saying it is done.
     #[command(hide = true)]
+    Limits {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    #[command(hide = true)]
     HookWatchdog {
         #[arg(long)]
         state: PathBuf,
@@ -168,7 +173,23 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    // Only the real binary limits its own process: an embedding program
+    // (a test) calling `run_io` keeps its own CPU and memory.
+    let _ = OWN_PROCESS.set(());
     run_io(args, &mut std::io::stdin().lock(), &mut std::io::stdout())
+}
+
+static OWN_PROCESS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Applies the configured OS-level limits when this is the `soor` process.
+fn limit_process(cfg: &Config) {
+    if OWN_PROCESS.get().is_none() {
+        return;
+    }
+    let done = crate::limits::apply_process(&cfg.limits);
+    if !done.is_empty() {
+        tracing::info!(limits = %done.join(", "), "resource limits applied");
+    }
 }
 
 /// Runs the CLI with the given input and output.
@@ -224,6 +245,15 @@ where
             no_wait,
             token,
         } => finish(enroll(config.as_deref(), !no_wait, token.as_deref(), out)),
+        Cmd::Limits { config } => finish((|| {
+            let cfg = load_config(config.as_deref())?;
+            if OWN_PROCESS.get().is_some() {
+                for d in crate::limits::apply_process(&cfg.limits) {
+                    let _ = writeln!(out, "{d}");
+                }
+            }
+            Ok(())
+        })()),
         Cmd::HookWatchdog { state } => crate::hooks::watchdog(&state, input),
         Cmd::Backup { config, only } => finish(backup(config.as_deref(), &only, out)),
         Cmd::Snapshots { config } => finish(snapshots(config.as_deref(), out)),
@@ -344,6 +374,7 @@ fn backup(path: Option<&Path>, only: &[String], out: &mut dyn Write) -> Result<(
         });
     }
     let state = StateDir::open(&cfg.state_dir.value)?;
+    limit_process(&cfg);
     let node = state.node_key()?.node_id();
     let ring = state.key_ring()?;
     let db = StateDb::open(state.path())?;
@@ -590,6 +621,7 @@ fn run_daemon(path: Option<&Path>) -> Result<(), Error> {
         )
         .try_init();
     let m = machine(path)?;
+    limit_process(&m.cfg);
     runtime()?.block_on(daemon::run(
         m.cfg,
         m.state,
@@ -602,7 +634,7 @@ fn run_daemon(path: Option<&Path>) -> Result<(), Error> {
 }
 
 /// The systemd unit that runs `soor run` with this config.
-pub fn systemd_unit(exe: &Path, config: &Path) -> String {
+pub fn systemd_unit(exe: &Path, config: &Path, limits: &crate::config::Limits) -> String {
     format!(
         "[Unit]
 Description=SOOR backup agent
@@ -613,14 +645,13 @@ Wants=network-online.target
 ExecStart={} run --config {}
 Restart=on-failure
 RestartSec=30
-Nice=10
-IOSchedulingClass=idle
-
+{}
 [Install]
 WantedBy=multi-user.target
 ",
         exe.display(),
-        config.display()
+        config.display(),
+        crate::limits::systemd_lines(limits)
     )
 }
 
@@ -628,10 +659,10 @@ pub const UNIT_PATH: &str = "/etc/systemd/system/soor.service";
 
 fn install(path: Option<&Path>, print: bool, out: &mut dyn Write) -> Result<(), Error> {
     let config = path.map_or_else(config::default_config_path, Path::to_path_buf);
-    load_config(Some(&config))?;
+    let cfg = load_config(Some(&config))?;
     let config = std::path::absolute(&config).map_err(|e| Error::Io(config.clone(), e))?;
     let exe = std::env::current_exe().map_err(|e| Error::Io(PathBuf::from("soor"), e))?;
-    let unit = systemd_unit(&exe, &config);
+    let unit = systemd_unit(&exe, &config, &cfg.limits);
     if print {
         let _ = write!(out, "{unit}");
         return Ok(());

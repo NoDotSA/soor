@@ -172,7 +172,7 @@ fn unknown_fields_are_errors_unless_allowed() {
 }
 
 #[test]
-fn unsupported_sections_warn() {
+fn limits_cache_and_hooks_are_understood() {
     let src = r#"config_version = 1
 [[dr]]
 address = "a:7443"
@@ -187,10 +187,9 @@ path = "@/srv/db"
 hooks.pre = "/bin/true"
 "#;
     let r = check(src);
-    assert_eq!(r.exit_code(), 1, "{:?}", r.diagnostics);
-    let w = messages(&r, Severity::Warning);
-    assert_eq!(w.len(), 1, "{w:?}");
-    assert!(w.iter().any(|x| x.1.contains("limits")));
+    // Limits, cache mode and hooks are all supported now.
+    assert_eq!(r.exit_code(), 0, "{:?}", r.diagnostics);
+    assert_eq!(r.config.as_ref().unwrap().limits.cpu_millicores, Some(2000));
     // Cache mode is supported.
     let c = r.config.as_ref().unwrap();
     assert_eq!(c.offline.value, soor_agent::config::OfflineMode::Cache);

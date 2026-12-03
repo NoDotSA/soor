@@ -40,7 +40,11 @@ tower = { version = "=0.5.3", features = ["util"] }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
 nix = { version = "=0.32.0", features = ["user", "hostname"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 soor-dr = { version = "0.1.0", path = "../soor-dr" }

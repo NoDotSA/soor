@@ -69,11 +69,21 @@ struct Uploader {
     uploaded_chunks: u64,
     uploaded_bytes: u64,
     uploaded_catalogue: u64,
+    throttle: crate::limits::Throttle,
+    backoff: crate::limits::Backoff,
 }
 
 impl Uploader {
-    fn new(rt: Handle, rpc: Backup, addr: String, session: Vec<u8>) -> Self {
+    fn limited(
+        rt: Handle,
+        rpc: Backup,
+        addr: String,
+        session: Vec<u8>,
+        limits: &crate::config::Limits,
+    ) -> Self {
         Self {
+            throttle: crate::limits::Throttle::new(limits.bandwidth_bytes_per_s),
+            backoff: crate::limits::Backoff::new(limits.backoff_cpu_percent),
             rt,
             rpc,
             addr,
@@ -136,6 +146,9 @@ impl Uploader {
             }
             let msgs = std::mem::take(batch);
             let n = msgs.len() as u64;
+            this.backoff.pause_while_busy();
+            this.throttle
+                .wait(msgs.iter().map(|m| m.framed.len() as u64).sum());
             let mut rpc = this.rpc.clone();
             let r = this
                 .rt
@@ -387,7 +400,7 @@ impl Run<'_> {
             let sess = session.clone();
             let ids = all.clone();
             let complete = tokio::task::block_in_place(|| {
-                let mut up = Uploader::new(rt, rpc, addr, sess);
+                let mut up = Uploader::limited(rt, rpc, addr, sess, &self.cfg.limits);
                 let missing = up.missing(&ids)?;
                 let mut frames = Vec::new();
                 for i in missing {
@@ -735,11 +748,12 @@ impl Run<'_> {
             let excluded = always_excluded.clone();
             let folders: Vec<Folder> = folders.iter().map(|f| (*f).clone()).collect();
             let default_exclusions = self.cfg.default_exclusions.value;
+            let limits = self.cfg.limits.clone();
             // The scan reads files and blocks on uploads; it runs on a
             // blocking thread and drives the async client through `rt`.
             let rt = Handle::current();
             let result = tokio::task::block_in_place(|| {
-                let mut up = Uploader::new(rt, rpc, addr, session);
+                let mut up = Uploader::limited(rt, rpc, addr, session, &limits);
                 let sc = Scanner {
                     ring,
                     default_exclusions,

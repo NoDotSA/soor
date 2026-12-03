@@ -135,6 +135,54 @@ pub enum OfflineMode {
     Alert,
 }
 
+/// Resource limits of the agent process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Limits {
+    /// CPU cap in thousandths of a core.
+    pub cpu_millicores: Option<u32>,
+    pub memory_mb: Option<u64>,
+    /// Idle I/O (and background CPU) priority; on by default.
+    pub io_idle: bool,
+    /// Upload cap; `None` = unlimited.
+    pub bandwidth_bytes_per_s: Option<u64>,
+    /// Pause uploads while the host's CPU use is above this.
+    pub backoff_cpu_percent: Option<u8>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            cpu_millicores: None,
+            memory_mb: None,
+            io_idle: true,
+            bandwidth_bytes_per_s: None,
+            backoff_cpu_percent: None,
+        }
+    }
+}
+
+/// `500Mbit`, `1Gbit`, `200Kbit` (bits per second), `50MB`, `1GB`, `200KB`
+/// (bytes per second, decimal), or `unlimited`. `Some(None)` = unlimited.
+pub fn parse_rate(s: &str) -> Option<Option<u64>> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("unlimited") {
+        return Some(None);
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit())?;
+    let (n, unit) = s.split_at(split);
+    let n: u64 = n.parse().ok()?;
+    let bytes = match unit.trim().to_ascii_lowercase().trim_end_matches("/s") {
+        "kbit" => n.checked_mul(1_000)? / 8,
+        "mbit" => n.checked_mul(1_000_000)? / 8,
+        "gbit" => n.checked_mul(1_000_000_000)? / 8,
+        "kb" => n.checked_mul(1_000)?,
+        "mb" => n.checked_mul(1_000_000)?,
+        "gb" => n.checked_mul(1_000_000_000)?,
+        _ => return None,
+    };
+    (bytes > 0).then_some(Some(bytes))
+}
+
 /// Default size cap of the offline cache.
 pub const DEFAULT_CACHE_MAX_GB: u64 = 50;
 
@@ -320,6 +368,7 @@ pub struct Config {
     /// Where `cache` mode keeps encrypted chunks (excluded from backups).
     pub cache_dir: Setting<PathBuf>,
     pub cache_max_bytes: u64,
+    pub limits: Limits,
     pub default_exclusions: Setting<bool>,
     pub folders: Vec<Folder>,
 }
@@ -469,7 +518,11 @@ struct RawDr {
 
 #[derive(Deserialize)]
 struct RawLimits {
+    cpu_cores: Option<Spanned<toml::Value>>,
     memory_mb: Option<Spanned<i64>>,
+    io_priority: Option<Spanned<String>>,
+    bandwidth: Option<Spanned<String>>,
+    backoff_cpu_percent: Option<Spanned<i64>>,
 }
 
 #[derive(Deserialize)]
@@ -738,18 +791,61 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
     }
 
     // limits
+    let mut limits = Limits::default();
     if let Some(l) = &raw.limits {
-        d.warn(
-            &l.span(),
-            "`[limits]` is not supported by this agent version yet and is ignored",
-        );
-        if let Some(m) = &l.get_ref().memory_mb
-            && *m.get_ref() < i64::try_from(MIN_MEMORY_MB).unwrap_or(i64::MAX)
-        {
-            d.err(
-                &m.span(),
-                format!("memory_mb must be at least {MIN_MEMORY_MB}"),
-            );
+        let l = l.get_ref();
+        if let Some(c) = &l.cpu_cores {
+            let v = match c.get_ref() {
+                toml::Value::Integer(i) => Some(*i as f64),
+                toml::Value::Float(f) => Some(*f),
+                _ => None,
+            };
+            match v {
+                Some(v) if (0.1..=4096.0).contains(&v) => {
+                    limits.cpu_millicores = Some((v * 1000.0).round() as u32);
+                }
+                _ => d.err(
+                    &c.span(),
+                    "cpu_cores must be a number of cores, at least 0.1",
+                ),
+            }
+        }
+        if let Some(m) = &l.memory_mb {
+            match u64::try_from(*m.get_ref()) {
+                Ok(v) if v >= MIN_MEMORY_MB => limits.memory_mb = Some(v),
+                _ => d.err(
+                    &m.span(),
+                    format!("memory_mb must be at least {MIN_MEMORY_MB}"),
+                ),
+            }
+        }
+        if let Some(p) = &l.io_priority {
+            match p.get_ref().as_str() {
+                "idle" => limits.io_idle = true,
+                "normal" => limits.io_idle = false,
+                other => d.err(
+                    &p.span(),
+                    format!("io_priority must be idle or normal, not `{other}`"),
+                ),
+            }
+        }
+        if let Some(b) = &l.bandwidth {
+            match parse_rate(b.get_ref()) {
+                Some(r) => limits.bandwidth_bytes_per_s = r,
+                None => d.err(
+                    &b.span(),
+                    format!(
+                        "`{}` is not a rate like 500Mbit, 50MB or unlimited",
+                        b.get_ref()
+                    ),
+                ),
+            }
+        }
+        if let Some(p) = &l.backoff_cpu_percent {
+            match u8::try_from(*p.get_ref()) {
+                Ok(v) if (1..=100).contains(&v) => limits.backoff_cpu_percent = Some(v),
+                _ => d.err(&p.span(), "backoff_cpu_percent must be 1 to 100"),
+            }
         }
     }
 
@@ -912,6 +1008,7 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             offline,
             cache_dir: cache_dir_setting,
             cache_max_bytes,
+            limits,
             default_exclusions,
             folders: folders.into_iter().map(|(f, _)| f).collect(),
         });
