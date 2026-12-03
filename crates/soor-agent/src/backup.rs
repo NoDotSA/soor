@@ -22,7 +22,7 @@ use crate::Error;
 use crate::client::{self, Backup, Dr};
 use crate::config::{Config, Folder, Group, OfflineMode, Priority};
 use crate::db::StateDb;
-use crate::scan::{FileCache, Scanned, Scanner, Sink, Stats};
+use crate::scan::{DirCache, FileCache, Scanned, Scanner, Sink, Stats};
 use crate::state::StateDir;
 
 /// Plaintext buffered before asking the DR which chunks it needs.
@@ -272,6 +272,9 @@ impl Sink for Uploader {
     }
 }
 
+/// A change-journal position: (volume, journal ID, next USN).
+pub type JournalPosition = (String, u64, i64);
+
 /// A frozen view of a group's folders while it is read (dropping it
 /// deletes the snapshots).
 pub struct Frozen {
@@ -430,6 +433,58 @@ impl Run<'_> {
             reports.push(self.group(None, &g).await?);
         }
         Ok(reports)
+    }
+
+    /// The change-journal positions to record with this run, and (when
+    /// every volume's journal can answer since the last commit) the
+    /// directories that changed. `None` = list everything.
+    #[allow(clippy::unnecessary_wraps)]
+    fn journal_plan(
+        &self,
+        series: &[u8; 16],
+        folders: &[&Folder],
+    ) -> Result<(Option<crate::scan::Dirty>, Vec<JournalPosition>), Error> {
+        #[cfg(windows)]
+        {
+            let paths: Vec<&std::path::Path> = folders.iter().map(|f| f.path.as_path()).collect();
+            let previous = self.db.journals(series)?;
+            let mut positions = Vec::new();
+            let mut changed = Vec::new();
+            let mut complete = true;
+            for root in crate::vss::volumes(&paths) {
+                let now = match crate::usn::position(&root) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::info!(volume = %root.display(), reason = %e, "no change journal; listing every directory");
+                        return Ok((None, Vec::new()));
+                    }
+                };
+                let since = previous
+                    .iter()
+                    .find(|(v, id, _)| *v == now.volume && *id == now.journal_id)
+                    .map(|(v, id, usn)| crate::usn::Position {
+                        volume: v.clone(),
+                        journal_id: *id,
+                        next_usn: *usn,
+                    });
+                match since.map(|s| crate::usn::changed_dirs(&root, &s, now.next_usn)) {
+                    Some(Ok(Some(dirs))) => changed.extend(dirs),
+                    Some(Err(e)) => {
+                        tracing::warn!(error = %e, "change journal unreadable; listing every directory");
+                        complete = false;
+                    }
+                    _ => complete = false,
+                }
+                positions.push((now.volume, now.journal_id, now.next_usn));
+            }
+            let dirty = complete.then(|| crate::scan::Dirty::new(changed));
+            Ok((dirty, positions))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (series, folders);
+            Ok((None, Vec::new()))
+        }
     }
 
     fn cache(&self) -> Result<crate::cache::Cache, Error> {
@@ -703,6 +758,8 @@ impl Run<'_> {
                 previous: &previous,
                 read_tries: 3,
                 read_from,
+                previous_dirs: &DirCache::new(),
+                dirty: None,
             };
             let scanned = sc.scan(&refs, &mut sink)?;
             Ok::<_, Error>((scanned, sink))
@@ -803,7 +860,11 @@ impl Run<'_> {
         let started_ms = client::now_ms();
         let session = self.open_session(dr, priority, &series).await?;
         let mut previous = self.db.load_cache(&series)?;
+        let mut previous_dirs = self.db.load_dirs(&series)?;
         let always_excluded = self.always_excluded();
+        // What changed since the last commit, from the change journal.
+        let (mut dirty, journals) =
+            tokio::task::block_in_place(|| self.journal_plan(&series, folders))?;
 
         // At most two passes: the second without the cache if it turned out
         // to reference chunks the DR no longer has.
@@ -815,6 +876,8 @@ impl Run<'_> {
             let addr = dr.address.clone();
             let session = session.clone();
             let prev = std::mem::take(&mut previous);
+            let prev_dirs = std::mem::take(&mut previous_dirs);
+            let dirty_now = dirty.take();
             let excluded = always_excluded.clone();
             let folders: Vec<Folder> = folders.iter().map(|f| (*f).clone()).collect();
             let default_exclusions = self.cfg.default_exclusions.value;
@@ -834,12 +897,15 @@ impl Run<'_> {
                     previous: &prev,
                     read_tries: 3,
                     read_from,
+                    previous_dirs: &prev_dirs,
+                    dirty: dirty_now.as_ref(),
                 };
                 let scanned = sc.scan(&refs, &mut up)?;
                 up.finish()?;
                 Ok::<(Scanned, UploadTotals), Error>((scanned, up.totals()))
             })?;
             if result.1.stale_cache && attempt == 1 {
+                // Without the cache, and listing every directory.
                 self.db.clear_cache(&series)?;
                 previous = FileCache::new();
                 continue;
@@ -895,7 +961,8 @@ impl Run<'_> {
             Some(policy.into()),
         )
         .await?;
-        self.db.committed(&series, &scanned.cache)?;
+        self.db
+            .committed_with(&series, &scanned.cache, Some(&scanned.dirs), &journals)?;
         Ok(GroupReport {
             priority,
             series_id: series,

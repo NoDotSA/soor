@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use soor_agent::Error;
 use soor_agent::config::{self, Config, Options};
 use soor_agent::meta;
-use soor_agent::scan::{FileCache, Scanned, Scanner, Sink};
+use soor_agent::scan::{DirCache, Dirty, FileCache, Scanned, Scanner, Sink};
 use soor_core::catalogue::pb::entry::Type;
 use soor_core::{ChunkPtr, KeyRing, Kind, MasterKey, Sealed};
 
@@ -159,6 +159,8 @@ fn scan(cfg: &Config, sink: &mut MemSink, previous: &FileCache) -> Scanned {
         previous,
         read_tries: 3,
         read_from: Vec::new(),
+        previous_dirs: &DirCache::new(),
+        dirty: None,
     };
     let folders: Vec<_> = cfg.folders.iter().collect();
     sc.scan(&folders, sink).unwrap()
@@ -259,6 +261,8 @@ priority = "high"
         previous: &FileCache::new(),
         read_tries: 3,
         read_from: Vec::new(),
+        previous_dirs: &DirCache::new(),
+        dirty: None,
     };
     let s = sc.scan(&normal, &mut sink).unwrap();
     let got: Vec<String> = materialize(&sink, &s.root).into_keys().collect();
@@ -402,6 +406,8 @@ fn sink_failure_stops_the_scan() {
         previous: &FileCache::new(),
         read_tries: 3,
         read_from: Vec::new(),
+        previous_dirs: &DirCache::new(),
+        dirty: None,
     };
     let mut sink = MemSink {
         fail_data: true,
@@ -468,4 +474,78 @@ fn unix_metadata_is_recorded() {
     assert_eq!(e.uid, nix::unistd::getuid().as_raw());
     assert!(!e.user.is_empty());
     assert!(e.mtime_ns > 1_600_000_000_000_000_000);
+}
+
+fn scan_with(
+    cfg: &Config,
+    sink: &mut MemSink,
+    previous: &FileCache,
+    dirs: &DirCache,
+    dirty: Option<&Dirty>,
+) -> Scanned {
+    let r = ring();
+    let sc = Scanner {
+        ring: &r,
+        default_exclusions: true,
+        always_excluded: vec![],
+        previous,
+        read_tries: 3,
+        read_from: Vec::new(),
+        previous_dirs: dirs,
+        dirty,
+    };
+    let folders: Vec<_> = cfg.folders.iter().collect();
+    sc.scan(&folders, sink).unwrap()
+}
+
+#[test]
+fn unchanged_directories_are_reused_and_the_catalogue_is_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().join("data");
+    write(&d.join("a/x.txt"), b"x");
+    write(&d.join("a/deep/y.txt"), &noise(200_000, 3));
+    write(&d.join("b/z.txt"), b"before");
+    let cfg = config(
+        dir.path(),
+        "[[folder]]
+path = \"@/data\"
+",
+    );
+    let mut sink = MemSink::default();
+    let first = scan_with(&cfg, &mut sink, &FileCache::new(), &DirCache::new(), None);
+    assert_eq!(
+        first.dirs.len(),
+        4,
+        "{:?}",
+        first.dirs.keys().collect::<Vec<_>>()
+    );
+
+    // b changed: a (and a/deep) are reused without being listed.
+    write(&d.join("b/z.txt"), b"after, longer");
+    let folder_b: PathBuf = cfg.folders[0].path.join("b");
+    let dirty = Dirty::new([folder_b]);
+    let second = scan_with(&cfg, &mut sink, &first.cache, &first.dirs, Some(&dirty));
+    assert_eq!(
+        second.stats.reused_dirs, 1,
+        "only a, the top clean directory"
+    );
+    assert_eq!(second.stats.files, 3);
+    assert_eq!(second.dirs.len(), 4, "records carried for the next run");
+    assert_eq!(second.cache.len(), 3, "file records carried too");
+
+    // The same catalogue as listing everything.
+    let full = scan_with(&cfg, &mut sink, &first.cache, &DirCache::new(), None);
+    assert_eq!(second.root, full.root);
+    let got = materialize(&sink, &second.root);
+    assert_eq!(
+        got[&key(&d, "b/z.txt")],
+        Node::File(b"after, longer".to_vec())
+    );
+
+    // Nothing changed at all: the whole folder is reused.
+    let none = Dirty::new(std::iter::empty::<PathBuf>());
+    let third = scan_with(&cfg, &mut sink, &second.cache, &second.dirs, Some(&none));
+    assert_eq!(third.stats.reused_dirs, 1);
+    assert_eq!(third.root, full.root);
+    assert_eq!(third.stats.files, 3);
 }

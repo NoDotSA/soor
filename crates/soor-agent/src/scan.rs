@@ -7,7 +7,7 @@
 //! the DR is asked whether it holds that copy; the [`Sink`] decides what to
 //! upload.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 
@@ -44,6 +44,60 @@ pub struct Cached {
 /// Previous-run file records, by full path.
 pub type FileCache = HashMap<PathBuf, Cached>;
 
+/// A directory as the last committed run sealed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirRecord {
+    /// Its tree.
+    pub subtree: ChunkPtr,
+    /// Chunks it produced itself (its tree's catalogue chunks and its
+    /// files' chunks), not those of its subdirectories.
+    pub chunks: Vec<ChunkPtr>,
+    /// Totals of the whole subtree.
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+}
+
+/// Previous-run directory records, by full path.
+pub type DirCache = BTreeMap<PathBuf, DirRecord>;
+
+/// Directories that changed since the last run (from a change journal),
+/// with all their ancestors. Anything else with a record is reused
+/// without being listed.
+#[derive(Clone, Debug, Default)]
+pub struct Dirty {
+    paths: HashSet<String>,
+}
+
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        s.replace('/', "\\").to_lowercase()
+    } else {
+        s.to_owned()
+    }
+}
+
+impl Dirty {
+    /// Marks `dirs` and their ancestors.
+    pub fn new(dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut paths = HashSet::new();
+        for d in dirs {
+            for a in d.ancestors() {
+                if !paths.insert(path_key(a)) {
+                    break;
+                }
+            }
+        }
+        Self { paths }
+    }
+
+    pub fn contains(&self, p: &Path) -> bool {
+        self.paths.contains(&path_key(p))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub files: u64,
@@ -54,6 +108,8 @@ pub struct Stats {
     pub inconsistent: u32,
     /// Files reused from the cache without reading.
     pub unchanged: u64,
+    /// Directories reused without being listed (change journal).
+    pub reused_dirs: u64,
 }
 
 /// Result of scanning one snapshot group.
@@ -62,6 +118,8 @@ pub struct Scanned {
     pub stats: Stats,
     /// File records for the next run (store them only after a commit).
     pub cache: FileCache,
+    /// Directory records for the next run.
+    pub dirs: DirCache,
     /// Paths that could not be read, with the reason.
     pub problems: Vec<(PathBuf, String)>,
 }
@@ -110,6 +168,10 @@ pub struct Scanner<'a> {
     /// e.g. `C:\` and the VSS shadow device. Paths are recorded as the
     /// originals; only reads go to the snapshot.
     pub read_from: Vec<(PathBuf, PathBuf)>,
+    /// The previous run's directory records.
+    pub previous_dirs: &'a DirCache,
+    /// What changed since then; `None` = no journal, list everything.
+    pub dirty: Option<&'a Dirty>,
 }
 
 impl Scanner<'_> {
@@ -146,6 +208,10 @@ struct Walk<'s, 'a> {
     stats: Stats,
     cache: FileCache,
     problems: Vec<(PathBuf, String)>,
+    /// Chunks emitted by each directory being sealed (innermost last).
+    own: Vec<Vec<ChunkPtr>>,
+    dirs: DirCache,
+    reused: Vec<PathBuf>,
 }
 
 impl Scanner<'_> {
@@ -155,6 +221,8 @@ impl Scanner<'_> {
         let mut root_entries = Vec::new();
         let mut stats = Stats::default();
         let mut cache = FileCache::new();
+        let mut dirs = DirCache::new();
+        let mut reused = Vec::new();
         let mut problems = Vec::new();
         for folder in folders {
             let excludes = crate::config::matcher(&folder.path, &folder.exclude)
@@ -171,6 +239,9 @@ impl Scanner<'_> {
                 stats: Stats::default(),
                 cache: FileCache::new(),
                 problems: Vec::new(),
+                own: Vec::new(),
+                dirs: DirCache::new(),
+                reused: Vec::new(),
             };
             let m = match std::fs::metadata(self.source(&folder.path)) {
                 Ok(m) if m.is_dir() => m,
@@ -192,8 +263,20 @@ impl Scanner<'_> {
             stats.skipped += w.stats.skipped;
             stats.inconsistent += w.stats.inconsistent;
             stats.unchanged += w.stats.unchanged;
+            stats.reused_dirs += w.stats.reused_dirs;
             cache.extend(w.cache);
+            dirs.extend(w.dirs);
+            reused.extend(w.reused);
             problems.extend(w.problems);
+        }
+        // Files below reused directories keep their records.
+        if !reused.is_empty() {
+            let reused: HashSet<&Path> = reused.iter().map(PathBuf::as_path).collect();
+            for (p, c) in self.previous {
+                if !cache.contains_key(p) && p.ancestors().skip(1).any(|a| reused.contains(a)) {
+                    cache.insert(p.clone(), c.clone());
+                }
+            }
         }
         let sealed = self.ring.seal_dir(root_entries)?;
         let root = sealed.root;
@@ -204,6 +287,7 @@ impl Scanner<'_> {
             root,
             stats,
             cache,
+            dirs,
             problems,
         })
     }
@@ -238,9 +322,15 @@ impl Walk<'_, '_> {
         m: &Metadata,
         cat_path: &[u8],
     ) -> Result<Option<Entry>, Error> {
+        if let Some(e) = self.reuse_dir(path, &name, m)? {
+            return Ok(Some(e));
+        }
+        let before = self.stats;
+        self.own.push(Vec::new());
         let rd = match std::fs::read_dir(self.sc.source(path)) {
             Ok(rd) => rd,
             Err(e) => {
+                self.own.pop();
                 self.skip_problem(path, e);
                 return Ok(None);
             }
@@ -265,12 +355,88 @@ impl Walk<'_, '_> {
         }
         let sealed = self.sc.ring.seal_dir(entries)?;
         for c in sealed.chunks {
-            self.sink.catalogue(c)?;
+            self.emit_catalogue(c)?;
         }
         self.stats.dirs += 1;
+        let own = self.own.pop().unwrap_or_default();
+        self.dirs.insert(
+            path.to_path_buf(),
+            DirRecord {
+                subtree: sealed.root,
+                chunks: own,
+                files: self.stats.files - before.files,
+                dirs: self.stats.dirs - before.dirs,
+                bytes: self.stats.logical_bytes - before.logical_bytes,
+            },
+        );
         let mut e = meta::entry(name, &self.sc.source(path), m, Type::Dir, &mut self.names);
         e.subtree = Some(sealed.root.into());
         Ok(Some(e))
+    }
+
+    /// An unchanged directory, from its record: its tree is reused, its
+    /// chunks pinned, its entry rebuilt from fresh metadata.
+    fn reuse_dir(
+        &mut self,
+        path: &Path,
+        name: &[u8],
+        m: &Metadata,
+    ) -> Result<Option<Entry>, Error> {
+        let Some(dirty) = self.sc.dirty else {
+            return Ok(None);
+        };
+        if dirty.contains(path) {
+            return Ok(None);
+        }
+        let Some(rec) = self.sc.previous_dirs.get(path) else {
+            return Ok(None);
+        };
+        let mut all = Vec::new();
+        for (p, r) in self.sc.previous_dirs.range(path.to_path_buf()..) {
+            if !p.starts_with(path) {
+                break;
+            }
+            all.extend_from_slice(&r.chunks);
+            self.dirs.insert(p.clone(), r.clone());
+        }
+        self.sink.reuse(&all)?;
+        self.stats.files += rec.files;
+        self.stats.dirs += rec.dirs;
+        self.stats.logical_bytes += rec.bytes;
+        self.stats.reused_dirs += 1;
+        self.reused.push(path.to_path_buf());
+        let mut e = meta::entry(
+            name.to_vec(),
+            &self.sc.source(path),
+            m,
+            Type::Dir,
+            &mut self.names,
+        );
+        e.subtree = Some(rec.subtree.into());
+        Ok(Some(e))
+    }
+
+    fn own_push(&mut self, p: ChunkPtr) {
+        if let Some(v) = self.own.last_mut() {
+            v.push(p);
+        }
+    }
+
+    fn emit_catalogue(&mut self, c: Sealed) -> Result<(), Error> {
+        self.own_push(c.ptr());
+        self.sink.catalogue(c)
+    }
+
+    fn emit_reuse(&mut self, ptrs: &[ChunkPtr]) -> Result<(), Error> {
+        for p in ptrs {
+            self.own_push(*p);
+        }
+        self.sink.reuse(ptrs)
+    }
+
+    fn emit_data(&mut self, s: Sealed, plain_len: u32) -> Result<(), Error> {
+        self.own_push(s.ptr());
+        self.sink.data(s, plain_len)
     }
 
     fn excluded(&self, path: &Path, name: &[u8], is_dir: bool) -> bool {
@@ -360,7 +526,7 @@ impl Walk<'_, '_> {
             });
         let (refs, inconsistent, stamp) = match cached {
             Some((c, ptrs)) => {
-                self.sink.reuse(&ptrs)?;
+                self.emit_reuse(&ptrs)?;
                 self.stats.unchanged += 1;
                 (c.refs, c.inconsistent, stamp)
             }
@@ -371,7 +537,7 @@ impl Walk<'_, '_> {
         };
         let packed = self.sc.ring.pack_content(refs.clone())?;
         for c in packed.chunks {
-            self.sink.catalogue(c)?;
+            self.emit_catalogue(c)?;
         }
         let mut e = meta::entry(name, &self.sc.source(path), m, Type::File, &mut self.names);
         e.size = stamp.size;
@@ -464,7 +630,7 @@ impl Walk<'_, '_> {
                 hole: false,
                 hash: sealed.storage_hash.to_vec(),
             });
-            self.sink.data(sealed, plain_len)?;
+            self.emit_data(sealed, plain_len)?;
         }
         Ok(Ok(refs))
     }

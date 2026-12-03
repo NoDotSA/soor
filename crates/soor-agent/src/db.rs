@@ -11,7 +11,7 @@ use soor_core::catalogue::pb::ChunkRef;
 use crate::Error;
 use crate::config::Priority;
 use crate::meta::{self, Stamp};
-use crate::scan::{Cached, FileCache};
+use crate::scan::{Cached, DirCache, DirRecord, FileCache};
 
 pub const DB_FILE: &str = "agent.redb";
 
@@ -23,6 +23,32 @@ const SESSIONS: TableDefinition<[u8; 16], [u8; 16]> = TableDefinition::new("seri
 const OLD_TABLES: [&str; 2] = ["files", "sessions"];
 /// priority -> (last start ms, consecutive skipped runs).
 const RUNS: TableDefinition<u8, (u64, u32)> = TableDefinition::new("runs");
+/// (series, directory path bytes) -> DirRow.
+const DIRS: TableDefinition<([u8; 16], &[u8]), &[u8]> = TableDefinition::new("series_dirs");
+/// (series, volume) -> (journal ID, next USN) as of the last committed run.
+const JOURNALS: TableDefinition<([u8; 16], &str), (u64, i64)> =
+    TableDefinition::new("series_journals");
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct DirRow {
+    /// id || hash of the tree.
+    #[prost(bytes = "vec", tag = "1")]
+    subtree: Vec<u8>,
+    /// Concatenated id || hash of the directory's own chunks.
+    #[prost(bytes = "vec", tag = "2")]
+    chunks: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    files: u64,
+    #[prost(uint64, tag = "4")]
+    dirs: u64,
+    #[prost(uint64, tag = "5")]
+    bytes: u64,
+}
+
+fn ptr64(b: &[u8]) -> Option<soor_core::ChunkPtr> {
+    let k: &[u8; 64] = b.try_into().ok()?;
+    Some(soor_core::ChunkPtr::from_key(k))
+}
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct CacheRow {
@@ -55,6 +81,8 @@ impl StateDb {
         tx.open_table(FILES).map_err(db_err)?;
         tx.open_table(SESSIONS).map_err(db_err)?;
         tx.open_table(RUNS).map_err(db_err)?;
+        tx.open_table(DIRS).map_err(db_err)?;
+        tx.open_table(JOURNALS).map_err(db_err)?;
         for old in OLD_TABLES {
             let def: TableDefinition<u8, ()> = TableDefinition::new(old);
             let _ = tx.delete_table(def);
@@ -99,11 +127,99 @@ impl StateDb {
         Ok(out)
     }
 
+    /// The directory records of a group's last committed snapshot.
+    pub fn load_dirs(&self, series: &[u8; 16]) -> Result<DirCache, Error> {
+        let g = *series;
+        let tx = self.db.begin_read().map_err(db_err)?;
+        let t = tx.open_table(DIRS).map_err(db_err)?;
+        let mut out = DirCache::new();
+        let lo: ([u8; 16], &[u8]) = (g, &[]);
+        for row in t.range(lo..).map_err(db_err)? {
+            let (k, v) = row.map_err(db_err)?;
+            let (kg, path) = k.value();
+            if kg != g {
+                break;
+            }
+            let (Some(path), Ok(r)) = (meta::name_from_bytes(path), DirRow::decode(v.value()))
+            else {
+                continue;
+            };
+            let Some(subtree) = ptr64(&r.subtree) else {
+                continue;
+            };
+            let chunks: Option<Vec<_>> = r.chunks.chunks(64).map(ptr64).collect();
+            let Some(chunks) = chunks else { continue };
+            out.insert(
+                path.into(),
+                DirRecord {
+                    subtree,
+                    chunks,
+                    files: r.files,
+                    dirs: r.dirs,
+                    bytes: r.bytes,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// The change-journal positions recorded with a group's last snapshot.
+    pub fn journals(&self, series: &[u8; 16]) -> Result<Vec<(String, u64, i64)>, Error> {
+        let g = *series;
+        let tx = self.db.begin_read().map_err(db_err)?;
+        let t = tx.open_table(JOURNALS).map_err(db_err)?;
+        let mut out = Vec::new();
+        let lo: ([u8; 16], &str) = (g, "");
+        for row in t.range(lo..).map_err(db_err)? {
+            let (k, v) = row.map_err(db_err)?;
+            let (kg, vol) = k.value();
+            if kg != g {
+                break;
+            }
+            let (id, usn) = v.value();
+            out.push((vol.to_owned(), id, usn));
+        }
+        Ok(out)
+    }
+
     /// Replaces a group's file cache and forgets its session, atomically;
     /// called once the group's snapshot is committed.
     pub fn committed(&self, series: &[u8; 16], cache: &FileCache) -> Result<(), Error> {
+        self.committed_with(series, cache, None, &[])
+    }
+
+    /// As [`StateDb::committed`], with the directory records and journal
+    /// positions of the run (`None` keeps no directory records).
+    pub fn committed_with(
+        &self,
+        series: &[u8; 16],
+        cache: &FileCache,
+        dirs: Option<&DirCache>,
+        journals: &[(String, u64, i64)],
+    ) -> Result<(), Error> {
         let g = *series;
         let tx = self.db.begin_write().map_err(db_err)?;
+        {
+            let mut d = tx.open_table(DIRS).map_err(db_err)?;
+            d.retain(|(kg, _), _| kg != g).map_err(db_err)?;
+            for (path, r) in dirs.into_iter().flatten() {
+                let row = DirRow {
+                    subtree: r.subtree.key().to_vec(),
+                    chunks: r.chunks.iter().flat_map(|c| c.key()).collect(),
+                    files: r.files,
+                    dirs: r.dirs,
+                    bytes: r.bytes,
+                };
+                let key = meta::name_bytes(path.as_os_str());
+                d.insert((g, key.as_slice()), row.encode_to_vec().as_slice())
+                    .map_err(db_err)?;
+            }
+            let mut j = tx.open_table(JOURNALS).map_err(db_err)?;
+            j.retain(|(kg, _), _| kg != g).map_err(db_err)?;
+            for (vol, id, usn) in journals {
+                j.insert((g, vol.as_str()), (*id, *usn)).map_err(db_err)?;
+            }
+        }
         {
             let mut t = tx.open_table(FILES).map_err(db_err)?;
             t.retain(|(kg, _), _| kg != g).map_err(db_err)?;
@@ -128,11 +244,20 @@ impl StateDb {
         tx.commit().map_err(db_err)
     }
 
-    /// Drops a group's file cache (it referenced chunks the DR lacks).
+    /// Drops a group's file cache (it referenced chunks the DR lacks), and
+    /// its directory records with it.
     pub fn clear_cache(&self, series: &[u8; 16]) -> Result<(), Error> {
         let g = *series;
         let tx = self.db.begin_write().map_err(db_err)?;
         tx.open_table(FILES)
+            .map_err(db_err)?
+            .retain(|(kg, _), _| kg != g)
+            .map_err(db_err)?;
+        tx.open_table(DIRS)
+            .map_err(db_err)?
+            .retain(|(kg, _), _| kg != g)
+            .map_err(db_err)?;
+        tx.open_table(JOURNALS)
             .map_err(db_err)?
             .retain(|(kg, _), _| kg != g)
             .map_err(db_err)?;
