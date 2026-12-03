@@ -49,6 +49,21 @@ impl Conn {
         setup_code: &str,
         join_code: &str,
     ) -> Result<u64, Error> {
+        Ok(self
+            .submit_entry(kind, payload, admin_sigs, setup_code, join_code)
+            .await?
+            .0)
+    }
+
+    /// Like [`Conn::submit`]; also returns the logged entry as stored.
+    pub async fn submit_entry(
+        &mut self,
+        kind: &str,
+        payload: Vec<u8>,
+        admin_sigs: Vec<Vec<u8>>,
+        setup_code: &str,
+        join_code: &str,
+    ) -> Result<(u64, Vec<u8>), Error> {
         let r = self
             .client
             .submit(SubmitReq {
@@ -59,8 +74,9 @@ impl Conn {
                 join_code: join_code.to_owned(),
             })
             .await
-            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?;
-        Ok(r.into_inner().seq)
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?
+            .into_inner();
+        Ok((r.seq, r.entry))
     }
 
     /// The join request waiting for `code`, as a DrJoined payload.
@@ -149,6 +165,20 @@ pub fn legal_deletion(ids: &[[u8; 16]], reference: &str, reason: &str) -> Vec<u8
     pb::LegalDeletion {
         snapshot_ids: ids.iter().map(|i| i.to_vec()).collect(),
         reference: reference.to_owned(),
+        reason: reason.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub fn licence_installed(file: Vec<u8>) -> Vec<u8> {
+    pb::LicenceInstalled { licence_file: file }.encode_to_vec()
+}
+
+pub fn licence_released(cluster_id: &[u8], licence_id: &[u8], reason: &str) -> Vec<u8> {
+    pb::LicenceReleased {
+        cluster_id: cluster_id.to_vec(),
+        licence_id: licence_id.to_vec(),
+        time_ms: now_ms(),
         reason: reason.to_owned(),
     }
     .encode_to_vec()
@@ -292,6 +322,28 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
             },
         ),
         types::RECOVERY_KEY_ROTATED => "replace the recovery admin key".into(),
+        types::LICENCE_INSTALLED => pb::LicenceInstalled::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |i| {
+                soor_auth::pb::LicenceFile::decode(i.licence_file.as_slice())
+                    .ok()
+                    .and_then(|f| soor_auth::pb::Licence::decode(f.payload.as_slice()).ok())
+                    .map_or_else(
+                        || "install a licence (unreadable)".into(),
+                        |l| format!("install the licence of {} for {} agents", l.company, l.max_agents),
+                    )
+            },
+        ),
+        types::LICENCE_RELEASED => pb::LicenceReleased::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |r| {
+                format!(
+                    "RELEASE licence {} of this cluster ({}): new agent approvals stop",
+                    hex::encode(&r.licence_id),
+                    r.reason
+                )
+            },
+        ),
         types::LEGAL_DELETION => pb::LegalDeletion::decode(payload).map_or_else(
             |_| "malformed".into(),
             |l| {

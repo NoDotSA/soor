@@ -237,7 +237,7 @@ impl Admin for AdminService {
         req: Request<ClusterStatusReq>,
     ) -> Result<Response<ClusterStatusResp>, Status> {
         self.check(&req)?;
-        let (cluster_id, members, versions, own, admins) = self
+        let (cluster_id, members, versions, own, admins, licence) = self
             .dr
             .with_store(|s, now| {
                 let c = s.cluster().map_err(store_status)?;
@@ -279,6 +279,7 @@ impl Admin for AdminService {
                     versions,
                     own,
                     admins,
+                    c.licence,
                 ))
             })
             .await?;
@@ -297,6 +298,17 @@ impl Admin for AdminService {
             log_lag: self.dr.lag.load(std::sync::atomic::Ordering::Relaxed),
             refusing_agents: self.dr.refusing_agents(),
             admins,
+            licence_company: licence
+                .as_ref()
+                .map(|l| l.licence.company.clone())
+                .unwrap_or_default(),
+            licence_max_agents: licence.as_ref().map_or(0, |l| l.licence.max_agents),
+            licence_expires_ms: licence.as_ref().map_or(0, |l| l.licence.expires_ms),
+            licence_released: licence.as_ref().is_some_and(|l| l.released),
+            licence_id: licence
+                .as_ref()
+                .map(|l| l.licence.licence_id.clone())
+                .unwrap_or_default(),
         }))
     }
 }

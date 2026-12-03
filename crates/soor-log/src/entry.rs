@@ -30,6 +30,8 @@ pub mod types {
     pub const RETENTION_SHRINK_APPROVED: &str = "RetentionShrinkApproved";
     pub const QUORUM_MODE_CHANGED: &str = "QuorumModeChanged";
     pub const LEGAL_DELETION: &str = "LegalDeletion";
+    pub const LICENCE_INSTALLED: &str = "LicenceInstalled";
+    pub const LICENCE_RELEASED: &str = "LicenceReleased";
     pub const REQUEST_CREATED: &str = "RequestCreated";
     pub const REQUEST_APPROVED: &str = "RequestApproved";
     pub const REQUEST_CANCELLED: &str = "RequestCancelled";
@@ -76,6 +78,8 @@ pub mod types {
                 | RETENTION_SHRINK_APPROVED
                 | QUORUM_MODE_CHANGED
                 | LEGAL_DELETION
+                | LICENCE_INSTALLED
+                | LICENCE_RELEASED
                 | REQUEST_CREATED
                 | REQUEST_APPROVED
                 | REQUEST_CANCELLED

@@ -56,7 +56,7 @@ pub struct Admin {
 }
 
 /// The cluster as the control entries describe it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cluster {
     pub cluster_id: Option<[u8; 16]>,
     pub members: BTreeMap<[u8; 32], Member>,
@@ -83,6 +83,8 @@ pub struct Cluster {
     pub legal: BTreeMap<[u8; 16], (u64, String)>,
     /// When each legally deleted snapshot was asked for (for the cap).
     legal_times: Vec<u64>,
+    /// The licence in force, if one was installed.
+    pub licence: Option<InstalledLicence>,
     /// Quorum mode, when on.
     pub quorum: Option<Quorum>,
     /// Requests, by ID.
@@ -90,6 +92,16 @@ pub struct Cluster {
     /// While a request is carried out: its requester (no new signature is
     /// needed for its action).
     executing: Option<[u8; 32]>,
+}
+
+/// An installed licence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstalledLicence {
+    pub licence: soor_auth::pb::Licence,
+    /// The vendor file, as installed.
+    pub file: Vec<u8>,
+    /// Released to move to another cluster: no new agent approvals.
+    pub released: bool,
 }
 
 /// Quorum mode settings.
@@ -165,6 +177,8 @@ pub enum Refused {
     BadRequest,
     #[error("more than 10 snapshots legally deleted within a day")]
     OverCap,
+    #[error("the licence is not valid for this cluster")]
+    BadLicence,
     #[error("malformed control entry")]
     Malformed,
 }
@@ -675,6 +689,52 @@ impl Cluster {
                 }
                 Ok(())
             }
+            types::LICENCE_INSTALLED => {
+                let i = pb::LicenceInstalled::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let cluster = self.cluster_id.ok_or(Refused::Malformed)?;
+                let l = soor_auth::licence::verify(
+                    &i.licence_file,
+                    &soor_auth::licence::vendor_keys(),
+                    &cluster,
+                )
+                .map_err(|_| Refused::BadLicence)?;
+                if self
+                    .licence
+                    .as_ref()
+                    .is_some_and(|cur| cur.licence.issued_ms > l.issued_ms)
+                {
+                    return Err(Refused::BadLicence);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.licence = Some(InstalledLicence {
+                    licence: l,
+                    file: i.licence_file,
+                    released: false,
+                });
+                Ok(())
+            }
+            types::LICENCE_RELEASED => {
+                let r = pb::LicenceReleased::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let ok = self.licence.as_ref().is_some_and(|cur| {
+                    !cur.released
+                        && cur.licence.licence_id == r.licence_id
+                        && self
+                            .cluster_id
+                            .is_some_and(|c| c.as_slice() == r.cluster_id)
+                });
+                if !ok {
+                    return Err(Refused::BadLicence);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                if let Some(cur) = self.licence.as_mut() {
+                    cur.released = true;
+                }
+                Ok(())
+            }
             types::QUORUM_MODE_CHANGED => {
                 let q = pb::QuorumModeChanged::decode(e.payload.as_slice())
                     .map_err(|_| Refused::Malformed)?;
@@ -728,7 +788,8 @@ impl Cluster {
             | types::RECOVERY_KEY_USED
             | types::RECOVERY_KEY_ROTATED
             | types::QUORUM_MODE_CHANGED
-            | types::LEGAL_DELETION => true,
+            | types::LEGAL_DELETION
+            | types::LICENCE_RELEASED => true,
             types::SETTING_CHANGED => {
                 pb::SettingChanged::decode(payload).is_ok_and(|s| match s.key.as_str() {
                     settings::TIME_ZONE | settings::FORMATS => true,

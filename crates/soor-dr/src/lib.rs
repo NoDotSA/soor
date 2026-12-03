@@ -447,6 +447,32 @@ enum AdminCmd {
         #[arg(long)]
         reference: String,
     },
+    /// Install a licence file (replaces an older one).
+    LicenceInstall {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Release this cluster's licence to move it; writes the release
+    /// certificate (the signed log entry) to send to the vendor.
+    LicenceRelease {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The cluster ID (hex), as `cluster status` shows it.
+        #[arg(long)]
+        cluster: String,
+        /// The licence ID (hex).
+        #[arg(long)]
+        licence: String,
+        /// Where to write the certificate.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// List requests.
     Requests {
         #[command(flatten)]
@@ -734,6 +760,26 @@ fn exec(cli: Cli) -> Result<(), Error> {
             }
             if s.pending_joins > 0 {
                 println!("{} join request(s) waiting for a code", s.pending_joins);
+            }
+            if s.licence_company.is_empty() {
+                println!("licence: free tier");
+            } else {
+                println!(
+                    "licence {} for {}: {} agents, expires {}{}",
+                    hex::encode(&s.licence_id),
+                    s.licence_company,
+                    s.licence_max_agents,
+                    s.licence_expires_ms,
+                    if s.licence_released { " (released)" } else { "" }
+                );
+            }
+            for a in &s.admins {
+                println!(
+                    "admin {} {}{}",
+                    hex::encode(&a.admin_id),
+                    a.name,
+                    if a.removed { " (removed)" } else { "" }
+                );
             }
             println!("software {}", s.software);
             for v in &s.versions {
@@ -1240,6 +1286,58 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             let p = admin_cli::legal_deletion(&ids, &reference, &to.reason);
             send(&to, &k, types::LEGAL_DELETION, p, "", "").await?;
             println!("legal deletion recorded; every DR carries it out in 24 hours");
+            Ok(())
+        }),
+        AdminCmd::LicenceInstall { to, key, file } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let f = std::fs::read(&file).map_err(|e| Error::Io(file.clone(), e))?;
+            send(
+                &to,
+                &k,
+                types::LICENCE_INSTALLED,
+                admin_cli::licence_installed(f),
+                "",
+                "",
+            )
+            .await?;
+            println!("licence installed");
+            Ok(())
+        }),
+        AdminCmd::LicenceRelease {
+            to,
+            key,
+            cluster,
+            licence,
+            out,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let c = hex16(&cluster)?;
+            let l = hex16(&licence)?;
+            if to.reason.trim().is_empty() {
+                return Err(Error::Cluster("--reason is required"));
+            }
+            let p = admin_cli::licence_released(&c, &l, &to.reason);
+            if to.request {
+                send(&to, &k, types::LICENCE_RELEASED, p, "", "").await?;
+                println!(
+                    "release requested; the certificate is the LicenceReleased entry once it runs"
+                );
+                return Ok(());
+            }
+            confirm(types::LICENCE_RELEASED, &p, to.yes)?;
+            let addr = tokio::net::lookup_host(to.dr.as_str())
+                .await
+                .map_err(|e| Error::Peer(to.dr.clone(), e.to_string()))?
+                .next()
+                .ok_or_else(|| Error::Peer(to.dr.clone(), "no address".into()))?;
+            let sig = admin_cli::sign(&k, types::LICENCE_RELEASED, Vec::new(), &p)?;
+            let dr_id = hex32(&to.dr_id, "--dr-id must be 64 hex characters")?;
+            let (_, entry) = admin_cli::Conn::connect(addr, dr_id)
+                .await?
+                .submit_entry(types::LICENCE_RELEASED, p, vec![sig], "", "")
+                .await?;
+            std::fs::write(&out, &entry).map_err(|e| Error::Io(out.clone(), e))?;
+            println!("licence released; send {} to the vendor", out.display());
             Ok(())
         }),
         AdminCmd::Requests { to } => rt.block_on(async {

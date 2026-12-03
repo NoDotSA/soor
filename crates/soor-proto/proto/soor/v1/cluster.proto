@@ -87,7 +87,10 @@ message SubmitReq {
   string setup_code = 4;           // AdminsInitialized: the DR's one-time setup code
   string join_code = 5;            // DrJoined: the joining DR's code
 }
-message SubmitResp { uint64 seq = 1; }
+message SubmitResp {
+  uint64 seq = 1;
+  bytes entry = 2;                 // the logged entry as stored (signed by this DR)
+}
 message PendingJoinReq { string code = 1; }
 message PendingJoinResp { bytes payload = 1; }
 
@@ -125,6 +128,11 @@ message ClusterStatusResp {
   uint64 log_lag = 6;              // entries peers hold that this DR lacks
   bool refusing_agents = 7;        // catching up: agent sessions refused
   repeated AdminInfo admins = 8;
+  string licence_company = 9;      // empty: no licence (free tier)
+  uint32 licence_max_agents = 10;
+  int64 licence_expires_ms = 11;
+  bool licence_released = 12;
+  bytes licence_id = 13;
 }
 message AdminInfo { bytes admin_id = 1; string name = 2; bool removed = 3; }
 // The release a peer or agent last reported, and since when it runs it.

@@ -3,6 +3,7 @@
 
 pub mod action;
 pub mod keyfile;
+pub mod licence;
 pub mod recovery;
 pub mod webauthn;
 
@@ -40,6 +41,8 @@ pub enum Error {
     Passphrase,
     #[error("wrong passphrase")]
     WrongPassphrase,
+    #[error("licence refused: {0}")]
+    Licence(&'static str),
     #[error("the operating system's random source failed")]
     Random,
     #[error(transparent)]

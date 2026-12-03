@@ -21,7 +21,9 @@ use tonic::{Request, Response, Status};
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 15] = [
+const SUBMITTABLE: [&str; 17] = [
+    types::LICENCE_INSTALLED,
+    types::LICENCE_RELEASED,
     types::LEGAL_DELETION,
     types::REQUEST_CREATED,
     types::REQUEST_APPROVED,
@@ -145,7 +147,14 @@ impl Control for Dr {
             .ok_or_else(|| Status::internal("this DR cannot sign its log"))?;
         tracing::warn!(seq, "admin action logged");
         self.announce();
-        Ok(Response::new(SubmitResp { seq }))
+        let entry = self
+            .with_store(move |s, _| {
+                s.log_entries(&me, seq - 1, 1)
+                    .map_err(store_status)
+                    .map(|mut v| v.pop().unwrap_or_default())
+            })
+            .await?;
+        Ok(Response::new(SubmitResp { seq, entry }))
     }
 
     async fn pending_join(

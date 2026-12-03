@@ -654,3 +654,112 @@ fn in_quorum_mode_a_legal_deletion_needs_approval_never_the_slow_track() {
     .unwrap();
     assert!(c.legal.contains_key(&[5; 16]));
 }
+
+fn licence_file(issued_offset: i64, id: u8) -> Vec<u8> {
+    use soor_auth::licence;
+    let l = soor_auth::pb::Licence {
+        format_version: 1,
+        licence_id: vec![id; 16],
+        cluster_id: vec![1; 16],
+        company: "Example".into(),
+        max_agents: 50,
+        issued_ms: 1_700_000_000_000 + issued_offset,
+        expires_ms: 1_800_000_000_000,
+        features: vec![],
+        replaces_licence_id: vec![],
+        replaces_cluster_id: vec![],
+    };
+    let k = SigningKey::from_bytes(&licence::TEST_VENDOR_SEED);
+    licence::sign(&k, licence::TEST_VENDOR_KEY_ID, &l)
+}
+
+fn installed(file: Vec<u8>) -> Vec<u8> {
+    pb::LicenceInstalled { licence_file: file }.encode_to_vec()
+}
+
+#[test]
+fn licences_install_replace_and_release() {
+    let mut c = three_admins();
+    c.apply(&entry(
+        &dr(1),
+        T + 10,
+        types::LICENCE_INSTALLED,
+        installed(licence_file(10, 1)),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    assert_eq!(c.licence.as_ref().unwrap().licence.max_agents, 50);
+    // An older licence cannot replace a newer one; garbage is refused.
+    assert_eq!(
+        c.apply(&entry(
+            &dr(1),
+            T + 11,
+            types::LICENCE_INSTALLED,
+            installed(licence_file(0, 2)),
+            Some(&admin(10))
+        )),
+        Err(Refused::BadLicence)
+    );
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 12,
+            types::LICENCE_INSTALLED,
+            installed(vec![1, 2, 3]),
+            Some(&admin(10))
+        ))
+        .is_err()
+    );
+    c.apply(&entry(
+        &dr(1),
+        T + 13,
+        types::LICENCE_INSTALLED,
+        installed(licence_file(20, 3)),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    assert_eq!(c.licence.as_ref().unwrap().licence.licence_id, vec![3; 16]);
+
+    let release = |id: u8| {
+        pb::LicenceReleased {
+            cluster_id: vec![1; 16],
+            licence_id: vec![id; 16],
+            time_ms: T,
+            reason: "moving".into(),
+        }
+        .encode_to_vec()
+    };
+    // Only the licence in force.
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 14,
+            types::LICENCE_RELEASED,
+            release(1),
+            Some(&admin(10))
+        ))
+        .is_err()
+    );
+    // In Quorum mode, a release is a request.
+    quorum_on(&mut c, T + 15);
+    assert_eq!(
+        c.apply(&entry(
+            &dr(1),
+            T + 20,
+            types::LICENCE_RELEASED,
+            release(3),
+            Some(&admin(10))
+        )),
+        Err(Refused::NeedsQuorum)
+    );
+    ask(&mut c, T + 21, 30, types::LICENCE_RELEASED, release(3), 10);
+    c.apply(&entry(
+        &dr(1),
+        T + 22,
+        types::REQUEST_APPROVED,
+        approve(30),
+        Some(&admin(11)),
+    ))
+    .unwrap();
+    assert!(c.licence.as_ref().unwrap().released);
+}

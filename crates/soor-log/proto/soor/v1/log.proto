@@ -82,6 +82,17 @@ message LegalDeletion {
   string reason = 3;
 }
 
+// A licence file installed by an admin (the vendor-signed bytes as is).
+message LicenceInstalled { bytes licence_file = 1; }
+// The cluster gives up its licence, to move it to another cluster; the
+// signed entry is the release certificate the vendor checks.
+message LicenceReleased {
+  bytes cluster_id = 1;
+  bytes licence_id = 2;
+  uint64 time_ms = 3;
+  string reason = 4;
+}
+
 // Quorum mode. Enabling it needs at least 3 admins and goes through an
 // approved request; so does every change to it.
 message QuorumModeChanged {

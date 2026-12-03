@@ -47,3 +47,31 @@ message WebAuthnCredential {
   string rp_id = 4;                // the management domain
   string origin = 5;               // e.g. "https://manage.example.com"
 }
+
+// A licence as the vendor ships it.
+message LicenceFile {
+  bytes payload = 1;               // serialized Licence, exactly the signed bytes
+  bytes signature = 2;             // Ed25519 over "soor v1 licence\0" || payload
+  uint32 vendor_key_id = 3;        // which built-in vendor public key verifies it
+}
+message Licence {
+  uint32 format_version = 1;       // starts at 1
+  bytes licence_id = 2;            // 16 random bytes
+  bytes cluster_id = 3;
+  string company = 4;
+  uint32 max_agents = 5;
+  int64 issued_ms = 6;
+  int64 expires_ms = 7;
+  repeated Feature features = 8;   // extensible capabilities and limits
+  bytes replaces_licence_id = 9;
+  bytes replaces_cluster_id = 10;
+}
+message Feature {
+  string name = 1;                 // e.g. "quorum_mode", "max_workstations", "support_tier"
+  oneof value {
+    bool flag = 2;
+    int64 number = 3;
+    string text = 4;
+  }
+  bool critical = 5;               // unknown and critical: the licence is refused
+}
