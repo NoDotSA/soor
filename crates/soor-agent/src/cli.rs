@@ -359,10 +359,15 @@ fn backup(path: Option<&Path>, only: &[String], out: &mut dyn Write) -> Result<(
     for r in &reports {
         let _ = writeln!(
             out,
-            "{} priority: snapshot {}{}",
+            "{} priority: snapshot {}{}{}",
             r.priority.name(),
             hex::encode(r.snapshot_id),
-            if r.partial { " (partial)" } else { "" }
+            if r.partial { " (partial)" } else { "" },
+            if r.cached {
+                " (no DR reachable: kept in the offline cache, uploaded when one returns)"
+            } else {
+                ""
+            }
         );
         let _ = writeln!(
             out,
@@ -703,7 +708,16 @@ pub fn render(r: &Report) -> String {
             src(c.state_dir.source)
         );
         let _ = writeln!(o, "DRs (home first): {}", c.drs.join(", "));
-        let _ = writeln!(o, "offline mode: track [{}]", src(c.offline.source));
+        let mode = match c.offline.value {
+            crate::config::OfflineMode::Track => "track".to_owned(),
+            crate::config::OfflineMode::Alert => "alert".to_owned(),
+            crate::config::OfflineMode::Cache => format!(
+                "cache in {} (up to {} GB)",
+                c.cache_dir.value.display(),
+                c.cache_max_bytes / 1_000_000_000
+            ),
+        };
+        let _ = writeln!(o, "offline mode: {mode} [{}]", src(c.offline.source));
         let _ = writeln!(
             o,
             "default exclusions: {} [{}]",

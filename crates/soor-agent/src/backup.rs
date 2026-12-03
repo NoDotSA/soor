@@ -20,7 +20,7 @@ use tokio::runtime::Handle;
 
 use crate::Error;
 use crate::client::{self, Backup, Dr};
-use crate::config::{Config, Folder, Group, Priority};
+use crate::config::{Config, Folder, Group, OfflineMode, Priority};
 use crate::db::StateDb;
 use crate::scan::{FileCache, Scanned, Scanner, Sink, Stats};
 use crate::state::StateDir;
@@ -45,6 +45,8 @@ pub struct GroupReport {
     /// Catalogue chunks the DR did not have.
     pub uploaded_catalogue: u64,
     pub problems: Vec<(std::path::PathBuf, String)>,
+    /// Kept in the offline cache, not yet on a DR.
+    pub cached: bool,
 }
 
 /// Uploads through a session: buffers chunk IDs, asks HaveChunks (which
@@ -70,6 +72,26 @@ struct Uploader {
 }
 
 impl Uploader {
+    fn new(rt: Handle, rpc: Backup, addr: String, session: Vec<u8>) -> Self {
+        Self {
+            rt,
+            rpc,
+            addr,
+            session,
+            all: Vec::new(),
+            seen: HashSet::new(),
+            data: Vec::new(),
+            data_bytes: 0,
+            reuse: Vec::new(),
+            catalogue: Vec::new(),
+            catalogue_bytes: 0,
+            stale_cache: false,
+            uploaded_chunks: 0,
+            uploaded_bytes: 0,
+            uploaded_catalogue: 0,
+        }
+    }
+
     fn status(&self, s: tonic::Status) -> Error {
         Error::Dr {
             addr: self.addr.clone(),
@@ -278,7 +300,14 @@ impl Run<'_> {
     /// Backs up every group, high priority first.
     pub async fn run(&self) -> Result<Vec<GroupReport>, Error> {
         let id = client::Identity::load(self.cfg, self.state)?;
-        let mut dr = Dr::connect_first(&self.cfg.drs, &id).await?;
+        let mut dr = match Dr::connect_first(&self.cfg.drs, &id).await {
+            Ok(d) => d,
+            Err(Error::Unreachable(why)) if self.cfg.offline.value == OfflineMode::Cache => {
+                tracing::warn!(reason = %why, "no DR reachable; backing up into the offline cache");
+                return self.run_offline().await;
+            }
+            Err(e) => return Err(e),
+        };
         if let Err(e) = crate::enroll::renew_if_due(&mut dr, &id, self.state).await {
             tracing::error!(error = %e, "alert: certificate renewal failed");
         }
@@ -291,14 +320,183 @@ impl Run<'_> {
         for e in crate::hooks::recover(self.state.path()) {
             tracing::error!(error = %e, "alert: post hook failed");
         }
+        // Snapshots taken while offline go first, oldest first.
+        if self.cfg.offline.value == OfflineMode::Cache
+            || self.cfg.cache_dir.value.join("pending").is_dir()
+        {
+            self.flush_cache(&mut dr).await?;
+        }
         let mut reports = Vec::new();
         for g in self.cfg.groups() {
             if !self.only.is_empty() && !self.only.contains(&g.priority) {
                 continue;
             }
-            reports.push(self.group(&mut dr, &g).await?);
+            reports.push(self.group(Some(&mut dr), &g).await?);
         }
         Ok(reports)
+    }
+
+    /// Backs up every group into the offline cache.
+    async fn run_offline(&self) -> Result<Vec<GroupReport>, Error> {
+        for e in crate::hooks::recover(self.state.path()) {
+            tracing::error!(error = %e, "alert: post hook failed");
+        }
+        let mut reports = Vec::new();
+        for g in self.cfg.groups() {
+            if !self.only.is_empty() && !self.only.contains(&g.priority) {
+                continue;
+            }
+            reports.push(self.group(None, &g).await?);
+        }
+        Ok(reports)
+    }
+
+    fn cache(&self) -> Result<crate::cache::Cache, Error> {
+        crate::cache::Cache::open(&self.cfg.cache_dir.value, self.cfg.cache_max_bytes)
+    }
+
+    /// Paths never backed up: the state directory and the offline cache.
+    fn always_excluded(&self) -> Vec<std::path::PathBuf> {
+        vec![
+            self.state.path().components().collect(),
+            self.cfg.cache_dir.value.components().collect(),
+        ]
+    }
+
+    /// Uploads and commits the snapshots kept while offline. A snapshot
+    /// whose reused chunks the DR no longer has is dropped (the next run
+    /// backs up the current state).
+    async fn flush_cache(&self, dr: &mut Dr) -> Result<(), Error> {
+        let cache = self.cache()?;
+        for p in cache.pending()? {
+            let series: [u8; 16] = hex::decode(&p.series_id)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .ok_or(Error::Protocol("malformed cached snapshot"))?;
+            let session = self.open_fresh_session(dr, p.priority, &series).await?;
+            let all: Vec<ChunkPtr> = p
+                .all
+                .iter()
+                .map(|s| crate::cache::ptr_of(s))
+                .collect::<Result<_, _>>()?;
+            let record = crate::cache::ptr_of(&p.record)?;
+            let root = crate::cache::ptr_of(&p.root)?;
+            let rpc = dr.rpc.clone();
+            let addr = dr.address.clone();
+            let rt = Handle::current();
+            let sess = session.clone();
+            let ids = all.clone();
+            let complete = tokio::task::block_in_place(|| {
+                let mut up = Uploader::new(rt, rpc, addr, sess);
+                let missing = up.missing(&ids)?;
+                let mut frames = Vec::new();
+                for i in missing {
+                    let Some(ptr) = ids.get(i) else { continue };
+                    match cache.get(ptr)? {
+                        Some(f) => frames.push(f),
+                        None => return Ok::<bool, Error>(false),
+                    }
+                }
+                up.put(frames)?;
+                Ok(true)
+            })?;
+            if !complete {
+                tracing::error!(
+                    snapshot = %p.snapshot_id,
+                    "alert: a snapshot kept offline refers to data the DR no longer has; dropped"
+                );
+                cache.remove_pending(&p.snapshot_id)?;
+                continue;
+            }
+            let retention = hex::decode(&p.retention)
+                .ok()
+                .and_then(|b| prost::Message::decode(b.as_slice()).ok());
+            self.stage_and_commit(
+                dr,
+                &session,
+                &all,
+                record,
+                root,
+                hex::decode(&p.snapshot_id).unwrap_or_default(),
+                p.partial,
+                p.logical_bytes,
+                &series,
+                retention,
+            )
+            .await?;
+            cache.remove_pending(&p.snapshot_id)?;
+            tracing::info!(snapshot = %p.snapshot_id, "snapshot kept offline uploaded and committed");
+        }
+        let freed = cache.collect()?;
+        if freed > 0 {
+            tracing::info!(freed_bytes = freed, "offline cache cleaned");
+        }
+        Ok(())
+    }
+
+    /// Opens a new session (never resuming one).
+    async fn open_fresh_session(
+        &self,
+        dr: &mut Dr,
+        priority: u32,
+        _series: &[u8; 16],
+    ) -> Result<Vec<u8>, Error> {
+        let req = OpenSessionReq {
+            priority,
+            resume_session_id: vec![],
+            kind: 0,
+            database_id: vec![],
+        };
+        match dr.rpc.open_session(req).await {
+            Ok(r) => Ok(r.into_inner().session_id),
+            Err(s) => Err(dr.status(s)),
+        }
+    }
+
+    /// Stages the manifest and commits.
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_and_commit(
+        &self,
+        dr: &mut Dr,
+        session: &[u8],
+        all: &[ChunkPtr],
+        record: ChunkPtr,
+        root: ChunkPtr,
+        snapshot_id: Vec<u8>,
+        partial: bool,
+        logical_bytes: u64,
+        series: &[u8; 16],
+        retention: Option<soor_core::catalogue::pb::RetentionPolicy>,
+    ) -> Result<(), Error> {
+        // The chunk list goes in parts (it can be far larger than one
+        // message); the first part drops anything a crashed run staged.
+        let parts: Vec<ManifestPart> = all
+            .chunks(MAX_HAVE_IDS)
+            .enumerate()
+            .map(|(i, ids)| ManifestPart {
+                session_id: session.to_vec(),
+                chunks: ids.iter().map(|c| (*c).into()).collect(),
+                reset: i == 0,
+            })
+            .collect();
+        if let Err(s) = dr.rpc.stage_manifest(tokio_stream::iter(parts)).await {
+            return Err(dr.status(s));
+        }
+        let commit = CommitReq {
+            snapshot_record: Some(record.into()),
+            root: Some(root.into()),
+            all_chunks: vec![],
+            session_id: session.to_vec(),
+            snapshot_id,
+            partial,
+            logical_bytes,
+            series_id: series.to_vec(),
+            retention,
+        };
+        if let Err(s) = dr.rpc.commit_snapshot(commit).await {
+            return Err(dr.status(s));
+        }
+        Ok(())
     }
 
     async fn open_session(
@@ -336,7 +534,11 @@ impl Run<'_> {
     }
 
     /// Backs up one group between its folders' pre and post hooks.
-    async fn group(&self, dr: &mut Dr, group: &Group<'_>) -> Result<GroupReport, Error> {
+    async fn group(
+        &self,
+        mut dr: Option<&mut Dr>,
+        group: &Group<'_>,
+    ) -> Result<GroupReport, Error> {
         let hook =
             |f: &Folder, phase: &str, command: &String, timeout_ms: u64| crate::hooks::Hook {
                 command: command.clone(),
@@ -360,7 +562,7 @@ impl Run<'_> {
             }
         }
         if pres.is_empty() && posts.is_empty() {
-            return self.group_inner(dr, group).await;
+            return self.group_either(dr.as_deref_mut(), group).await;
         }
         // Post hooks undo pre hooks in reverse order.
         posts.reverse();
@@ -374,7 +576,7 @@ impl Run<'_> {
                 return Err(Error::Hook(e));
             }
         }
-        let r = self.group_inner(dr, group).await;
+        let r = self.group_either(dr, group).await;
         let post_errors = guard.finish();
         for e in &post_errors {
             tracing::error!(error = %e, "alert: post hook failed");
@@ -388,6 +590,127 @@ impl Run<'_> {
         Ok(r)
     }
 
+    async fn group_either(
+        &self,
+        dr: Option<&mut Dr>,
+        group: &Group<'_>,
+    ) -> Result<GroupReport, Error> {
+        match dr {
+            Some(dr) => self.group_inner(dr, group).await,
+            None => self.group_cached(group),
+        }
+    }
+
+    /// Backs up one group into the offline cache.
+    fn group_cached(&self, group: &Group<'_>) -> Result<GroupReport, Error> {
+        let (priority, folders) = (group.priority, &group.folders);
+        let policy = group.retention.policy();
+        let lineage = self.state.lineage()?.unwrap_or(self.node);
+        let series = self.ring.series_id(&lineage, priority.byte(), &policy);
+        let started_ms = client::now_ms();
+        let cache = self.cache()?;
+        let previous = self.db.load_cache(&series)?;
+        let folders_owned: Vec<Folder> = folders.iter().map(|f| (*f).clone()).collect();
+        let (scanned, mut sink) = tokio::task::block_in_place(|| {
+            let mut sink = crate::cache::CacheSink::new(&cache)?;
+            let sc = Scanner {
+                ring: self.ring,
+                default_exclusions: self.cfg.default_exclusions.value,
+                always_excluded: self.always_excluded(),
+                previous: &previous,
+                read_tries: 3,
+            };
+            let refs: Vec<&Folder> = folders_owned.iter().collect();
+            let scanned = sc.scan(&refs, &mut sink)?;
+            Ok::<_, Error>((scanned, sink))
+        })?;
+        let snapshot_id = random16()?;
+        let stats = scanned.stats;
+        let partial = is_partial(&stats);
+        let record = self.record(
+            snapshot_id,
+            group,
+            started_ms,
+            scanned.root,
+            sink.new_bytes,
+            series,
+            policy,
+            partial,
+            &stats,
+        );
+        let sealed = self.ring.seal_snapshot_record(&record)?;
+        let record_ptr = sealed.ptr();
+        cache.put(&sealed, &mut sink.used)?;
+        sink.all.push(record_ptr);
+        let retention: soor_core::catalogue::pb::RetentionPolicy = policy.into();
+        cache.add_pending(&crate::cache::Pending {
+            snapshot_id: hex::encode(snapshot_id),
+            series_id: hex::encode(series),
+            priority: priority.wire(),
+            retention: hex::encode(prost::Message::encode_to_vec(&retention)),
+            record: crate::cache::ptr_hex(&record_ptr),
+            root: crate::cache::ptr_hex(&scanned.root),
+            all: sink.all.iter().map(crate::cache::ptr_hex).collect(),
+            reused: sink.reused.iter().map(crate::cache::ptr_hex).collect(),
+            partial,
+            logical_bytes: stats.logical_bytes,
+            created_ms: started_ms,
+        })?;
+        Ok(GroupReport {
+            priority,
+            series_id: series,
+            snapshot_id,
+            stats,
+            partial,
+            uploaded_chunks: 0,
+            uploaded_bytes: 0,
+            uploaded_catalogue: 0,
+            problems: scanned.problems,
+            cached: true,
+        })
+    }
+
+    /// The snapshot record of a group's run.
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &self,
+        snapshot_id: [u8; 16],
+        group: &Group<'_>,
+        started_ms: u64,
+        root: ChunkPtr,
+        new_bytes: u64,
+        series: [u8; 16],
+        policy: soor_core::retention::Policy,
+        partial: bool,
+        stats: &Stats,
+    ) -> SnapshotRecord {
+        SnapshotRecord {
+            snapshot_id: snapshot_id.to_vec(),
+            agent: Some(PbNodeId {
+                id: self.node.to_vec(),
+            }),
+            hostname: hostname(),
+            folders: group
+                .folders
+                .iter()
+                .map(|f| f.path.to_string_lossy().into_owned())
+                .collect(),
+            priority: group.priority.wire(),
+            started_ms: i64::try_from(started_ms).unwrap_or(i64::MAX),
+            finished_ms: i64::try_from(client::now_ms()).unwrap_or(i64::MAX),
+            root: Some(root.into()),
+            partial,
+            files: stats.files,
+            logical_bytes: stats.logical_bytes,
+            new_bytes,
+            skipped_files: stats.skipped,
+            format_version: u32::from(FORMAT_VERSION),
+            key_id: self.ring.current_key_id(),
+            series_id: series.to_vec(),
+            retention: Some(policy.into()),
+        }
+    }
+
     async fn group_inner(&self, dr: &mut Dr, group: &Group<'_>) -> Result<GroupReport, Error> {
         let (priority, folders) = (group.priority, &group.folders);
         let policy = group.retention.policy();
@@ -397,7 +720,7 @@ impl Run<'_> {
         let started_ms = client::now_ms();
         let session = self.open_session(dr, priority, &series).await?;
         let mut previous = self.db.load_cache(&series)?;
-        let always_excluded = vec![self.state.path().components().collect()];
+        let always_excluded = self.always_excluded();
 
         // At most two passes: the second without the cache if it turned out
         // to reference chunks the DR no longer has.
@@ -416,23 +739,7 @@ impl Run<'_> {
             // blocking thread and drives the async client through `rt`.
             let rt = Handle::current();
             let result = tokio::task::block_in_place(|| {
-                let mut up = Uploader {
-                    rt,
-                    rpc,
-                    addr,
-                    session,
-                    all: Vec::new(),
-                    seen: HashSet::new(),
-                    data: Vec::new(),
-                    data_bytes: 0,
-                    reuse: Vec::new(),
-                    catalogue: Vec::new(),
-                    catalogue_bytes: 0,
-                    stale_cache: false,
-                    uploaded_chunks: 0,
-                    uploaded_bytes: 0,
-                    uploaded_catalogue: 0,
-                };
+                let mut up = Uploader::new(rt, rpc, addr, session);
                 let sc = Scanner {
                     ring,
                     default_exclusions,
@@ -462,30 +769,17 @@ impl Run<'_> {
         let snapshot_id = random16()?;
         let stats = scanned.stats;
         let partial = is_partial(&stats);
-        let record = SnapshotRecord {
-            snapshot_id: snapshot_id.to_vec(),
-            agent: Some(PbNodeId {
-                id: self.node.to_vec(),
-            }),
-            hostname: hostname(),
-            folders: folders
-                .iter()
-                .map(|f| f.path.to_string_lossy().into_owned())
-                .collect(),
-            priority: priority.wire(),
-            started_ms: i64::try_from(started_ms).unwrap_or(i64::MAX),
-            finished_ms: i64::try_from(client::now_ms()).unwrap_or(i64::MAX),
-            root: Some(scanned.root.into()),
+        let record = self.record(
+            snapshot_id,
+            group,
+            started_ms,
+            scanned.root,
+            up.uploaded_bytes,
+            series,
+            policy,
             partial,
-            files: stats.files,
-            logical_bytes: stats.logical_bytes,
-            new_bytes: up.uploaded_bytes,
-            skipped_files: stats.skipped,
-            format_version: u32::from(FORMAT_VERSION),
-            key_id: self.ring.current_key_id(),
-            series_id: series.to_vec(),
-            retention: Some(policy.into()),
-        };
+            &stats,
+        );
         let sealed = self.ring.seal_snapshot_record(&record)?;
         let record_id = sealed.ptr();
         let mut all = up.all;
@@ -501,35 +795,19 @@ impl Run<'_> {
             Err(s) => return Err(dr.status(s)),
         }
 
-        // The chunk list goes in parts (it can be far larger than one
-        // message); the first part drops anything a crashed run staged.
-        let parts: Vec<ManifestPart> = all
-            .chunks(MAX_HAVE_IDS)
-            .enumerate()
-            .map(|(i, ids)| ManifestPart {
-                session_id: session.clone(),
-                chunks: ids.iter().map(|c| (*c).into()).collect(),
-                reset: i == 0,
-            })
-            .collect();
-        if let Err(s) = dr.rpc.stage_manifest(tokio_stream::iter(parts)).await {
-            return Err(dr.status(s));
-        }
-
-        let commit = CommitReq {
-            snapshot_record: Some(record_id.into()),
-            root: Some(scanned.root.into()),
-            all_chunks: vec![],
-            session_id: session,
-            snapshot_id: snapshot_id.to_vec(),
+        self.stage_and_commit(
+            dr,
+            &session,
+            &all,
+            record_id,
+            scanned.root,
+            snapshot_id.to_vec(),
             partial,
-            logical_bytes: stats.logical_bytes,
-            series_id: series.to_vec(),
-            retention: Some(policy.into()),
-        };
-        if let Err(s) = dr.rpc.commit_snapshot(commit).await {
-            return Err(dr.status(s));
-        }
+            stats.logical_bytes,
+            &series,
+            Some(policy.into()),
+        )
+        .await?;
         self.db.committed(&series, &scanned.cache)?;
         Ok(GroupReport {
             priority,
@@ -541,6 +819,7 @@ impl Run<'_> {
             uploaded_bytes: up.uploaded_bytes,
             uploaded_catalogue: up.uploaded_catalogue,
             problems: scanned.problems,
+            cached: false,
         })
     }
 }

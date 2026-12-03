@@ -189,9 +189,12 @@ hooks.pre = "/bin/true"
     let r = check(src);
     assert_eq!(r.exit_code(), 1, "{:?}", r.diagnostics);
     let w = messages(&r, Severity::Warning);
-    assert_eq!(w.len(), 2, "{w:?}");
+    assert_eq!(w.len(), 1, "{w:?}");
     assert!(w.iter().any(|x| x.1.contains("limits")));
-    assert!(w.iter().any(|x| x.1.contains("`cache`")));
+    // Cache mode is supported.
+    let c = r.config.as_ref().unwrap();
+    assert_eq!(c.offline.value, soor_agent::config::OfflineMode::Cache);
+    assert!(c.cache_dir.value.ends_with("soor"));
     // Hooks are supported: parsed with the default timeout.
     let h = r.config.as_ref().unwrap().folders[0].hooks.clone().unwrap();
     assert_eq!(h.pre.as_deref(), Some("/bin/true"));

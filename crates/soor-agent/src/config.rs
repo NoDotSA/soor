@@ -127,7 +127,23 @@ pub enum Chunking {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OfflineMode {
+    /// Retry with backoff; the next run backs up what changed.
     Track,
+    /// Keep the encrypted backup in `cache_dir`; upload it when a DR returns.
+    Cache,
+    /// Do nothing but alert; wait for the next scheduled run.
+    Alert,
+}
+
+/// Default size cap of the offline cache.
+pub const DEFAULT_CACHE_MAX_GB: u64 = 50;
+
+/// Default offline cache directory.
+pub fn default_cache_dir() -> PathBuf {
+    program_data().map_or_else(
+        || PathBuf::from("/var/cache/soor"),
+        |d| d.join("soor").join("cache"),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -301,6 +317,9 @@ pub struct Config {
     /// Plaintext to DRs serving `--insecure-dev`, for development only.
     pub insecure_dev: bool,
     pub offline: Setting<OfflineMode>,
+    /// Where `cache` mode keeps encrypted chunks (excluded from backups).
+    pub cache_dir: Setting<PathBuf>,
+    pub cache_max_bytes: u64,
     pub default_exclusions: Setting<bool>,
     pub folders: Vec<Folder>,
 }
@@ -457,6 +476,7 @@ struct RawLimits {
 struct RawOffline {
     mode: Option<Spanned<String>>,
     cache_dir: Option<Spanned<String>>,
+    cache_max_gb: Option<Spanned<i64>>,
 }
 
 #[derive(Deserialize)]
@@ -747,16 +767,8 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
                 None => Setting::new(None, OfflineMode::Track),
                 Some(m) => match m.get_ref().as_str() {
                     "track" => Setting::new(Some(OfflineMode::Track), OfflineMode::Track),
-                    "cache" | "alert" => {
-                        d.warn(
-                            &m.span(),
-                            format!(
-                                "offline mode `{}` is not supported yet; using `track`",
-                                m.get_ref()
-                            ),
-                        );
-                        Setting::new(Some(OfflineMode::Track), OfflineMode::Track)
-                    }
+                    "cache" => Setting::new(Some(OfflineMode::Cache), OfflineMode::Track),
+                    "alert" => Setting::new(Some(OfflineMode::Alert), OfflineMode::Track),
                     other => {
                         d.err(
                             &m.span(),
@@ -768,6 +780,22 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             }
         }
     };
+
+    let mut cache_max_bytes = DEFAULT_CACHE_MAX_GB * 1_000_000_000;
+    if let Some(g) = raw
+        .offline
+        .as_ref()
+        .and_then(|o| o.get_ref().cache_max_gb.as_ref())
+    {
+        match u64::try_from(*g.get_ref()) {
+            Ok(n) if n >= 1 => cache_max_bytes = n.saturating_mul(1_000_000_000),
+            _ => d.err(&g.span(), "cache_max_gb must be at least 1"),
+        }
+    }
+    let cache_dir_setting = Setting::new(
+        cache_dir.as_ref().map(|(p, _)| p.clone()),
+        default_cache_dir(),
+    );
 
     let default_exclusions = Setting::new(raw.default_exclusions.map(|s| s.into_inner()), true);
 
@@ -882,6 +910,8 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             cluster_fingerprint,
             insecure_dev,
             offline,
+            cache_dir: cache_dir_setting,
+            cache_max_bytes,
             default_exclusions,
             folders: folders.into_iter().map(|(f, _)| f).collect(),
         });

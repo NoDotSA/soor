@@ -15,7 +15,7 @@ use soor_core::KeyRing;
 use crate::Error;
 use crate::backup::Run;
 use crate::client;
-use crate::config::{Config, Priority, Schedule};
+use crate::config::{Config, OfflineMode, Priority, Schedule};
 use crate::db::StateDb;
 use crate::schedule::{self, SKIP_ALERT};
 use crate::state::StateDir;
@@ -129,6 +129,7 @@ async fn group_loop(
                             unchanged = r.stats.unchanged,
                             uploaded_bytes = r.uploaded_bytes,
                             partial = r.partial,
+                            kept_offline = r.cached,
                             "snapshot committed"
                         );
                         if r.partial {
@@ -140,6 +141,20 @@ async fn group_loop(
                         }
                     }
                     break;
+                }
+                Err(Error::Unreachable(why)) if sh.cfg.offline.value == OfflineMode::Alert => {
+                    tracing::error!(
+                        priority = priority.name(),
+                        reason = %why,
+                        "alert: no DR reachable; this run is skipped (offline mode alert)"
+                    );
+                    break;
+                }
+                Err(e @ Error::CacheFull(_)) => {
+                    failures += 1;
+                    let wait = schedule::backoff_ms(sh.opts.retry_base_ms, failures);
+                    tracing::error!(priority = priority.name(), error = %e, retry_in_s = wait / 1000, "alert: offline cache full");
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
                 }
                 Err(Error::Unreachable(why)) => {
                     failures += 1;

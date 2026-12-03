@@ -28,6 +28,8 @@ pub enum Error {
     Enroll(String),
     #[error("pre hook: {0}")]
     Hook(String),
+    #[error("the offline cache is full ({0} bytes); the backup waits for a DR")]
+    CacheFull(u64),
     #[error("DR {addr}: {status}")]
     Dr {
         addr: String,

@@ -1,6 +1,7 @@
 //! The SOOR agent: configuration, scanning, backup and restore.
 
 pub mod backup;
+pub mod cache;
 pub mod cli;
 pub mod client;
 pub mod config;
