@@ -370,7 +370,7 @@ fn state_directory_inside_a_backed_up_folder_is_skipped() {
     std::fs::write(
         &cfg,
         format!(
-            "config_version = 1\nstate_dir = {}\ninsecure_dev = true\n[[dr]]\naddress = \"{}\"\n[[folder]]\npath = {}\n",
+            "config_version = 1\nstate_dir = {}\ninsecure_dev = true\nsnapshot = \"off\"\n[[dr]]\naddress = \"{}\"\n[[folder]]\npath = {}\n",
             lit(&root.join("state")),
             dr.addr,
             lit(&root)

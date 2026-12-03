@@ -272,6 +272,74 @@ impl Sink for Uploader {
     }
 }
 
+/// A frozen view of a group's folders while it is read (dropping it
+/// deletes the snapshots).
+pub struct Frozen {
+    #[cfg(windows)]
+    _shadows: Option<crate::vss::Shadows>,
+}
+
+/// Takes the filesystem snapshots a group's folders ask for. Returns the
+/// view to keep alive and, per folder, where to read it from.
+pub fn snapshot(
+    folders: &[&Folder],
+) -> Result<(Frozen, Vec<(std::path::PathBuf, std::path::PathBuf)>), Error> {
+    use crate::config::SnapshotMode;
+    let wanted: Vec<&Folder> = folders
+        .iter()
+        .copied()
+        .filter(|f| f.snapshot.value != SnapshotMode::Off)
+        .collect();
+    let required = wanted
+        .iter()
+        .any(|f| f.snapshot.value == SnapshotMode::Required);
+    #[cfg(windows)]
+    {
+        if wanted.is_empty() {
+            return Ok((Frozen { _shadows: None }, Vec::new()));
+        }
+        let paths: Vec<&std::path::Path> = wanted.iter().map(|f| f.path.as_path()).collect();
+        let volumes = crate::vss::volumes(&paths);
+        match crate::vss::Shadows::create(&volumes) {
+            Ok(s) => {
+                let mut map = Vec::new();
+                for f in &wanted {
+                    let Some(vol) = crate::vss::volume_of(&f.path) else {
+                        continue;
+                    };
+                    let Some((_, dev)) = s
+                        .map
+                        .iter()
+                        .find(|(v, _)| v.as_os_str().eq_ignore_ascii_case(vol.as_os_str()))
+                    else {
+                        continue;
+                    };
+                    let rest: std::path::PathBuf =
+                        f.path.components().skip(vol.components().count()).collect();
+                    map.push((f.path.clone(), dev.join(rest)));
+                }
+                tracing::info!(volumes = volumes.len(), "reading from VSS snapshots");
+                Ok((Frozen { _shadows: Some(s) }, map))
+            }
+            Err(e) if required => Err(Error::Snapshot(e)),
+            Err(e) => {
+                tracing::error!(error = %e, "alert: no VSS snapshot; reading live files (snapshot = auto)");
+                Ok((Frozen { _shadows: None }, Vec::new()))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if required {
+            return Err(Error::Snapshot(
+                "filesystem snapshots are not available on this platform yet".into(),
+            ));
+        }
+        let _ = wanted;
+        Ok((Frozen {}, Vec::new()))
+    }
+}
+
 fn hostname() -> String {
     #[cfg(unix)]
     {
@@ -626,14 +694,16 @@ impl Run<'_> {
         let folders_owned: Vec<Folder> = folders.iter().map(|f| (*f).clone()).collect();
         let (scanned, mut sink) = tokio::task::block_in_place(|| {
             let mut sink = crate::cache::CacheSink::new(&cache)?;
+            let refs: Vec<&Folder> = folders_owned.iter().collect();
+            let (_frozen, read_from) = snapshot(&refs)?;
             let sc = Scanner {
                 ring: self.ring,
                 default_exclusions: self.cfg.default_exclusions.value,
                 always_excluded: self.always_excluded(),
                 previous: &previous,
                 read_tries: 3,
+                read_from,
             };
-            let refs: Vec<&Folder> = folders_owned.iter().collect();
             let scanned = sc.scan(&refs, &mut sink)?;
             Ok::<_, Error>((scanned, sink))
         })?;
@@ -754,14 +824,17 @@ impl Run<'_> {
             let rt = Handle::current();
             let result = tokio::task::block_in_place(|| {
                 let mut up = Uploader::limited(rt, rpc, addr, session, &limits);
+                let refs: Vec<&Folder> = folders.iter().collect();
+                // The frozen view lives until the scan is done.
+                let (_frozen, read_from) = snapshot(&refs)?;
                 let sc = Scanner {
                     ring,
                     default_exclusions,
                     always_excluded: excluded,
                     previous: &prev,
                     read_tries: 3,
+                    read_from,
                 };
-                let refs: Vec<&Folder> = folders.iter().collect();
                 let scanned = sc.scan(&refs, &mut up)?;
                 up.finish()?;
                 Ok::<(Scanned, UploadTotals), Error>((scanned, up.totals()))

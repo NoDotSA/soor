@@ -235,6 +235,18 @@ where
                 }
             } else {
                 let _ = write!(out, "{}", render(&report));
+                #[cfg(windows)]
+                if report.config.as_ref().is_some_and(|c| {
+                    c.folders
+                        .iter()
+                        .any(|f| f.snapshot.value == config::SnapshotMode::Required)
+                }) && !crate::vss::is_admin()
+                {
+                    let _ = writeln!(
+                        out,
+                        "note: folders need VSS snapshots (snapshot = \"required\"): run the agent as an administrator or in Backup Operators, or set snapshot = \"auto\""
+                    );
+                }
             }
             report.exit_code()
         }

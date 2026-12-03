@@ -158,6 +158,7 @@ fn scan(cfg: &Config, sink: &mut MemSink, previous: &FileCache) -> Scanned {
         always_excluded: vec![],
         previous,
         read_tries: 3,
+        read_from: Vec::new(),
     };
     let folders: Vec<_> = cfg.folders.iter().collect();
     sc.scan(&folders, sink).unwrap()
@@ -257,6 +258,7 @@ priority = "high"
         always_excluded: vec![d.join("state").components().collect()],
         previous: &FileCache::new(),
         read_tries: 3,
+        read_from: Vec::new(),
     };
     let s = sc.scan(&normal, &mut sink).unwrap();
     let got: Vec<String> = materialize(&sink, &s.root).into_keys().collect();
@@ -399,6 +401,7 @@ fn sink_failure_stops_the_scan() {
         always_excluded: vec![],
         previous: &FileCache::new(),
         read_tries: 3,
+        read_from: Vec::new(),
     };
     let mut sink = MemSink {
         fail_data: true,

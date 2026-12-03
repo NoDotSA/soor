@@ -28,6 +28,8 @@ pub enum Error {
     Enroll(String),
     #[error("pre hook: {0}")]
     Hook(String),
+    #[error("snapshot (set `snapshot = \"auto\"` to read live files instead): {0}")]
+    Snapshot(String),
     #[error("the offline cache is full ({0} bytes); the backup waits for a DR")]
     CacheFull(u64),
     #[error("DR {addr}: {status}")]

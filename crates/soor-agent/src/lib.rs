@@ -17,5 +17,7 @@ pub mod scan;
 pub mod schedule;
 pub mod setup;
 pub mod state;
+#[cfg(windows)]
+pub mod vss;
 
 pub use error::Error;

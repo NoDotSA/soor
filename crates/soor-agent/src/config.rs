@@ -115,6 +115,38 @@ impl From<Policy> for Retention {
     }
 }
 
+/// Whether a folder is read from a filesystem snapshot (VSS on Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotMode {
+    /// No snapshot fails the group's run.
+    Required,
+    /// A snapshot when possible, else live reads (checked) and an alert.
+    Auto,
+    /// Never.
+    Off,
+}
+
+impl SnapshotMode {
+    /// Required on Windows (VSS); elsewhere, until LVM/ZFS/Btrfs exist, auto.
+    pub fn platform_default() -> Self {
+        if cfg!(windows) {
+            Self::Required
+        } else {
+            Self::Auto
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "required" => Some(Self::Required),
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Chunking {
@@ -324,6 +356,8 @@ pub struct Folder {
     pub parent: Option<PathBuf>,
     /// Commands run before and after the folder's group is backed up.
     pub hooks: Option<Hooks>,
+    /// Read from a filesystem snapshot.
+    pub snapshot: Setting<SnapshotMode>,
 }
 
 /// A folder's application hooks.
@@ -503,6 +537,7 @@ struct RawConfig {
     default_exclusions: Option<Spanned<bool>>,
     cluster_fingerprint: Option<Spanned<String>>,
     insecure_dev: Option<Spanned<bool>>,
+    snapshot: Option<Spanned<String>>,
     #[serde(default)]
     dr: Vec<Spanned<RawDr>>,
     limits: Option<Spanned<RawLimits>>,
@@ -542,6 +577,7 @@ struct RawFolder {
     max_file_size: Option<Spanned<String>>,
     retention: Option<Spanned<toml::Value>>,
     hooks: Option<Spanned<toml::Value>>,
+    snapshot: Option<Spanned<String>>,
 }
 
 /// Known keys: name, and the schema of its value.
@@ -575,6 +611,7 @@ const RETENTION: &[(&str, Schema)] = &[
 ];
 const FOLDER: &[(&str, Schema)] = &[
     ("path", Schema::Leaf),
+    ("snapshot", Schema::Leaf),
     ("priority", Schema::Leaf),
     ("chunking", Schema::Leaf),
     ("schedule", Schema::Leaf),
@@ -588,6 +625,7 @@ const TOP: &[(&str, Schema)] = &[
     ("state_dir", Schema::Leaf),
     ("default_exclusions", Schema::Leaf),
     ("cluster_fingerprint", Schema::Leaf),
+    ("snapshot", Schema::Leaf),
     ("insecure_dev", Schema::Leaf),
     ("dr", Schema::TableArray(&[("address", Schema::Leaf)])),
     (
@@ -894,6 +932,10 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
     );
 
     let default_exclusions = Setting::new(raw.default_exclusions.map(|s| s.into_inner()), true);
+    let snapshot_default = Setting::new(
+        raw.snapshot.as_ref().and_then(|v| snapshot_mode(v, &mut d)),
+        SnapshotMode::platform_default(),
+    );
 
     // folders
     let mut folders: Vec<(Folder, Range<usize>)> = Vec::new();
@@ -906,7 +948,7 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
     }
     let mut seen = BTreeSet::new();
     for f in &raw.folder {
-        if let Some(folder) = parse_folder(f, &mut d, opts) {
+        if let Some(folder) = parse_folder(f, &mut d, opts, snapshot_default.clone()) {
             if !seen.insert(folder.path.clone()) {
                 d.err(
                     &f.span(),
@@ -1065,7 +1107,26 @@ fn parse_retention(
     ok.then_some(out)
 }
 
-fn parse_folder(f: &Spanned<RawFolder>, d: &mut Diags<'_>, opts: Options) -> Option<Folder> {
+fn snapshot_mode(v: &Spanned<String>, d: &mut Diags<'_>) -> Option<SnapshotMode> {
+    let m = SnapshotMode::parse(v.get_ref());
+    if m.is_none() {
+        d.err(
+            &v.span(),
+            format!(
+                "snapshot must be required, auto or off, not `{}`",
+                v.get_ref()
+            ),
+        );
+    }
+    m
+}
+
+fn parse_folder(
+    f: &Spanned<RawFolder>,
+    d: &mut Diags<'_>,
+    opts: Options,
+    snapshot_default: Setting<SnapshotMode>,
+) -> Option<Folder> {
     let r = f.get_ref();
     let Some(p) = &r.path else {
         d.err(&f.span(), "`[[folder]]` needs a `path`");
@@ -1185,6 +1246,10 @@ fn parse_folder(f: &Spanned<RawFolder>, d: &mut Diags<'_>, opts: Options) -> Opt
         nested: Vec::new(),
         parent: None,
         hooks: hooks?,
+        snapshot: match &r.snapshot {
+            None => snapshot_default,
+            Some(v) => Setting::new(Some(snapshot_mode(v, d)?), SnapshotMode::platform_default()),
+        },
     })
 }
 

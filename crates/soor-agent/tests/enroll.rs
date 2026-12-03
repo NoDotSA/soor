@@ -195,7 +195,7 @@ impl Agent {
         std::fs::create_dir(&src).unwrap();
         std::fs::write(src.join("a.txt"), b"hello enrollment").unwrap();
         let cfg = format!(
-            "config_version = 1\nstate_dir = {}\ncluster_fingerprint = \"{fingerprint}\"\n[[dr]]\naddress = \"{}\"\n[[folder]]\npath = {}\n",
+            "config_version = 1\nstate_dir = {}\ncluster_fingerprint = \"{fingerprint}\"\nsnapshot = \"off\"\n[[dr]]\naddress = \"{}\"\n[[folder]]\npath = {}\n",
             lit(&dir.path().join("state")),
             c.agent_addr,
             lit(&src)

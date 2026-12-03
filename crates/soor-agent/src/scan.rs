@@ -106,6 +106,32 @@ pub struct Scanner<'a> {
     pub previous: &'a FileCache,
     /// Retries when a file changes while it is read.
     pub read_tries: u32,
+    /// Read from a frozen view: (original prefix, snapshot prefix) pairs,
+    /// e.g. `C:\` and the VSS shadow device. Paths are recorded as the
+    /// originals; only reads go to the snapshot.
+    pub read_from: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Scanner<'_> {
+    /// Where to read `p` from: inside a snapshot when one covers it.
+    pub fn source(&self, p: &Path) -> PathBuf {
+        let best = self
+            .read_from
+            .iter()
+            .filter(|(orig, _)| p.starts_with(orig))
+            .max_by_key(|(orig, _)| orig.components().count());
+        match best {
+            Some((orig, snap)) => {
+                let rest = p.strip_prefix(orig).unwrap_or(p);
+                if rest.as_os_str().is_empty() {
+                    snap.clone()
+                } else {
+                    snap.join(rest)
+                }
+            }
+            None => p.to_path_buf(),
+        }
+    }
 }
 
 struct Walk<'s, 'a> {
@@ -146,7 +172,7 @@ impl Scanner<'_> {
                 cache: FileCache::new(),
                 problems: Vec::new(),
             };
-            let m = match std::fs::metadata(&folder.path) {
+            let m = match std::fs::metadata(self.source(&folder.path)) {
                 Ok(m) if m.is_dir() => m,
                 Ok(_) | Err(_) => {
                     stats.skipped += 1;
@@ -212,7 +238,7 @@ impl Walk<'_, '_> {
         m: &Metadata,
         cat_path: &[u8],
     ) -> Result<Option<Entry>, Error> {
-        let rd = match std::fs::read_dir(path) {
+        let rd = match std::fs::read_dir(self.sc.source(path)) {
             Ok(rd) => rd,
             Err(e) => {
                 self.skip_problem(path, e);
@@ -222,7 +248,10 @@ impl Walk<'_, '_> {
         let mut children: Vec<(Vec<u8>, PathBuf)> = Vec::new();
         for de in rd {
             match de {
-                Ok(de) => children.push((meta::name_bytes(&de.file_name()), de.path())),
+                // The original path (the listing may come from a snapshot).
+                Ok(de) => {
+                    children.push((meta::name_bytes(&de.file_name()), path.join(de.file_name())))
+                }
                 Err(e) => self.skip_problem(path, e),
             }
         }
@@ -239,7 +268,7 @@ impl Walk<'_, '_> {
             self.sink.catalogue(c)?;
         }
         self.stats.dirs += 1;
-        let mut e = meta::entry(name, path, m, Type::Dir, &mut self.names);
+        let mut e = meta::entry(name, &self.sc.source(path), m, Type::Dir, &mut self.names);
         e.subtree = Some(sealed.root.into());
         Ok(Some(e))
     }
@@ -259,7 +288,7 @@ impl Walk<'_, '_> {
     }
 
     fn child(&mut self, path: &Path, name: Vec<u8>, parent: &[u8]) -> Result<Option<Entry>, Error> {
-        let m = match std::fs::symlink_metadata(path) {
+        let m = match std::fs::symlink_metadata(self.sc.source(path)) {
             Ok(m) => m,
             Err(e) => {
                 self.skip_problem(path, e);
@@ -287,7 +316,13 @@ impl Walk<'_, '_> {
                 }
                 if let Some(id) = meta::link_id(&m) {
                     if let Some(first) = self.links.get(&id) {
-                        let mut e = meta::entry(name, path, &m, Type::Hardlink, &mut self.names);
+                        let mut e = meta::entry(
+                            name,
+                            &self.sc.source(path),
+                            &m,
+                            Type::Hardlink,
+                            &mut self.names,
+                        );
                         e.hardlink_target = first.clone();
                         return Ok(Some(e));
                     }
@@ -295,7 +330,13 @@ impl Walk<'_, '_> {
                 }
                 self.file(path, name, &m)
             }
-            other => Ok(Some(meta::entry(name, path, &m, other, &mut self.names))),
+            other => Ok(Some(meta::entry(
+                name,
+                &self.sc.source(path),
+                &m,
+                other,
+                &mut self.names,
+            ))),
         }
     }
 
@@ -332,7 +373,7 @@ impl Walk<'_, '_> {
         for c in packed.chunks {
             self.sink.catalogue(c)?;
         }
-        let mut e = meta::entry(name, path, m, Type::File, &mut self.names);
+        let mut e = meta::entry(name, &self.sc.source(path), m, Type::File, &mut self.names);
         e.size = stamp.size;
         e.mtime_ns = stamp.mtime_ns;
         e.content = packed.content;
@@ -370,7 +411,7 @@ impl Walk<'_, '_> {
                     return Ok(None);
                 }
             };
-            let after = match std::fs::symlink_metadata(path) {
+            let after = match std::fs::symlink_metadata(self.sc.source(path)) {
                 Ok(m) => meta::stamp(&m),
                 Err(e) => {
                     self.skip_problem(path, e);
@@ -397,7 +438,7 @@ impl Walk<'_, '_> {
     /// Chunks a file into the sink. The inner error is a read problem (the
     /// file is skipped); the outer one is a sink failure (the run stops).
     fn chunk_file(&mut self, path: &Path) -> Result<std::io::Result<Vec<ChunkRef>>, Error> {
-        let f = match File::open(path) {
+        let f = match File::open(self.sc.source(path)) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };

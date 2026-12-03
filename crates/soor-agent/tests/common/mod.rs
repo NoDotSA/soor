@@ -139,7 +139,7 @@ pub fn lit(p: &Path) -> String {
 /// Writes an agent config with its state under `dir`; returns its path.
 pub fn write_config(dir: &Path, drs: &[&str], folders: &str) -> PathBuf {
     let mut s = format!(
-        "config_version = 1\nstate_dir = {}\ninsecure_dev = true\n",
+        "config_version = 1\nstate_dir = {}\ninsecure_dev = true\nsnapshot = \"off\"\n",
         lit(&dir.join("state"))
     );
     for d in drs {
