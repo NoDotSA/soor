@@ -1,0 +1,301 @@
+//! Enrollment end to end: a DR serving agents over TLS, the cluster CA,
+//! an agent enrolling with a code, an admin approving it, backing up, and
+//! what is refused (unenrolled, wrong fingerprint, revoked).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+mod common;
+
+use std::net::SocketAddr;
+
+use common::{lit, soor};
+use ed25519_dalek::SigningKey;
+use prost::Message;
+use soor_auth::ca;
+use soor_dr::admin_cli as cli;
+use soor_log::entry::types;
+use soor_store::store::StoreConfig;
+use tokio::sync::oneshot;
+
+struct Cluster {
+    rt: tokio::runtime::Runtime,
+    data: tempfile::TempDir,
+    agent_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    root: Vec<u8>,
+}
+
+fn admin() -> SigningKey {
+    SigningKey::from_bytes(&[1; 32])
+}
+
+impl Cluster {
+    fn node(&self) -> [u8; 32] {
+        soor_dr::NodeKey::load(self.data.path()).unwrap().node_id()
+    }
+
+    fn submit(&self, kind: &str, payload: Vec<u8>, setup: &str) {
+        let (addr, node) = (self.peer_addr, self.node());
+        let sig = cli::sign(&admin(), kind, vec![], &payload).unwrap();
+        self.rt
+            .block_on(async {
+                cli::Conn::connect(addr, node)
+                    .await
+                    .unwrap()
+                    .submit(kind, payload, vec![sig], setup, "")
+                    .await
+            })
+            .unwrap();
+    }
+
+    fn pending(&self, code: &str) -> Result<Vec<Vec<u8>>, soor_dr::Error> {
+        let (addr, node) = (self.peer_addr, self.node());
+        self.rt.block_on(async {
+            cli::Conn::connect(addr, node)
+                .await
+                .unwrap()
+                .pending_enroll(code, false)
+                .await
+        })
+    }
+
+    /// A founded DR serving agents over TLS, with an admin and a root CA.
+    fn start() -> Self {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let now = soor_dr::system_now();
+        soor_dr::init(data.path(), now()).unwrap();
+        let (peers, backup, admin_l) = rt.block_on(async {
+            (
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            )
+        });
+        let peer_addr = peers.local_addr().unwrap();
+        let agent_addr = backup.local_addr().unwrap();
+        let admin_addr = admin_l.local_addr().unwrap();
+        soor_dr::cluster::init(data.path(), &peer_addr.to_string(), now()).unwrap();
+        let cfg = StoreConfig {
+            reserve: Some(0),
+            pause_at_percent: [u64::MAX; 3],
+            cleanup: false,
+            ..StoreConfig::default()
+        };
+        let (dr, _) = soor_dr::open(data.path(), cfg, std::sync::Arc::clone(&now)).unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let path = data.path().to_path_buf();
+        let task = rt.spawn(async move {
+            soor_dr::serve_all(
+                dr,
+                soor_dr::Listeners {
+                    backup,
+                    agent_tls: true,
+                    peers: Some(peers),
+                    admin: Some((admin_l, path)),
+                },
+                async {
+                    let _ = rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let mut c = Self {
+            rt,
+            data,
+            agent_addr,
+            peer_addr,
+            stop: Some(tx),
+            task: Some(task),
+            root: Vec::new(),
+        };
+        // The first admin.
+        let dir = c.data.path().to_path_buf();
+        let setup =
+            c.rt.block_on(async {
+                soor_dr::admin::AdminConn::connect(&dir, admin_addr)
+                    .await
+                    .unwrap()
+                    .setup_code()
+                    .await
+            })
+            .unwrap()
+            .code;
+        let p = cli::admins_initialized(&admin(), "first", &SigningKey::from_bytes(&[99; 32]));
+        c.submit(types::ADMINS_INITIALIZED, p, &setup);
+        // The root CA and the DR's intermediate.
+        let root_key = SigningKey::from_bytes(&[50; 32]);
+        let now_ms = now();
+        let cluster_id = [0u8; 16];
+        let root = ca::root(&root_key, &cluster_id, now_ms).unwrap();
+        let dr_key = soor_dr::NodeKey::load(c.data.path())
+            .unwrap()
+            .into_inner()
+            .public_key();
+        let inter = ca::intermediate(&root_key, &root, &dr_key, &[7], now_ms).unwrap();
+        let set = soor_log::pb::RootCaSet {
+            root_ca_certificate: root.clone(),
+            intermediates: vec![inter],
+        };
+        c.submit(types::ROOT_CA_SET, set.encode_to_vec(), "");
+        c.root = root;
+        c
+    }
+
+    fn fingerprint(&self) -> String {
+        hex::encode(ca::fingerprint(&self.root))
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        if let Some(t) = self.task.take() {
+            let _ = self.rt.block_on(t);
+        }
+    }
+}
+
+/// An agent with its own state, set up against the cluster.
+struct Agent {
+    dir: tempfile::TempDir,
+}
+
+impl Agent {
+    fn new(c: &Cluster, fingerprint: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello enrollment").unwrap();
+        let cfg = format!(
+            "config_version = 1\nstate_dir = {}\ncluster_fingerprint = \"{fingerprint}\"\n[[dr]]\naddress = \"{}\"\n[[folder]]\npath = {}\n",
+            lit(&dir.path().join("state")),
+            c.agent_addr,
+            lit(&src)
+        );
+        std::fs::write(dir.path().join("agent.toml"), cfg).unwrap();
+        Self { dir }
+    }
+
+    fn cfg(&self) -> String {
+        self.dir
+            .path()
+            .join("agent.toml")
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, String) {
+        let mut a = args.to_vec();
+        let cfg = self.cfg();
+        a.extend(["--config", cfg.as_str()]);
+        soor(&a, "")
+    }
+
+    fn init(&self) {
+        let (code, out) = self.run(&["init", "--silent"]);
+        assert_eq!(code, 0, "{out}");
+        let (code, out) = self.run(&["key", "init"]);
+        assert_eq!(code, 0, "{out}");
+    }
+
+    /// `soor enroll --no-wait`, returning the code it printed.
+    fn enroll(&self) -> String {
+        let (code, out) = self.run(&["enroll", "--no-wait"]);
+        assert_eq!(code, 0, "{out}");
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("enrollment code: "))
+            .expect("a code");
+        line.chars().filter(char::is_ascii_digit).collect()
+    }
+}
+
+#[test]
+fn an_agent_enrolls_with_its_code_backs_up_and_can_be_revoked() {
+    let c = Cluster::start();
+    let a = Agent::new(&c, &c.fingerprint());
+    a.init();
+    // Not enrolled: no backup.
+    let (code, _) = a.run(&["backup"]);
+    assert_ne!(code, 0);
+    let typed = a.enroll();
+    assert_eq!(typed.len(), 8);
+    // The DR derives the same code; a wrong one finds nothing.
+    if typed != "00000000" {
+        assert!(c.pending("00000000").is_err());
+    }
+    let found = c.pending(&typed).unwrap();
+    assert_eq!(found.len(), 1);
+    let approval = soor_log::pb::AgentApproved::decode(found[0].as_slice()).unwrap();
+    let node = soor_agent::state::StateDir::open(&a.dir.path().join("state"))
+        .unwrap()
+        .node_key()
+        .unwrap()
+        .node_id();
+    assert_eq!(approval.node.as_ref().unwrap().id, node.to_vec());
+    c.submit(types::AGENT_APPROVED, found[0].clone(), "");
+    // Approved: enrolling again fetches the certificate.
+    let (code, out) = a.run(&["enroll", "--no-wait"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("certificate stored"), "{out}");
+    let (code, out) = a.run(&["backup"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = a.run(&["snapshots"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("no snapshots"), "{out}");
+
+    // Revoked: refused at once.
+    let r = soor_log::pb::AgentRevoked {
+        node: approval.node,
+        reason: "test".into(),
+    };
+    c.submit(types::AGENT_REVOKED, r.encode_to_vec(), "");
+    let (code, out) = a.run(&["snapshots"]);
+    assert_ne!(code, 0, "{out}");
+}
+
+#[test]
+fn a_dr_outside_the_cluster_root_is_not_trusted() {
+    let c = Cluster::start();
+    let a = Agent::new(&c, &hex::encode([0xab; 32]));
+    let (code, _) = a.run(&["init", "--silent"]);
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn a_certificate_from_another_dr_key_is_refused() {
+    // An agent holding a certificate signed by a key that is not a DR's
+    // intermediate (made up by the agent itself) is refused.
+    let c = Cluster::start();
+    let a = Agent::new(&c, &c.fingerprint());
+    a.init();
+    let state = soor_agent::state::StateDir::open(&a.dir.path().join("state")).unwrap();
+    let nk = state.node_key().unwrap();
+    let fake = SigningKey::from_bytes(&[51; 32]);
+    let fake_root = ca::root(&fake, &[0; 16], soor_agent::client::now_ms()).unwrap();
+    let fake_inter = ca::intermediate(
+        &fake,
+        &fake_root,
+        &fake.verifying_key().to_bytes(),
+        &[1],
+        soor_agent::client::now_ms(),
+    )
+    .unwrap();
+    let leaf = ca::leaf(
+        &fake,
+        &fake_inter,
+        &nk.public_key(),
+        &[2],
+        soor_agent::client::now_ms(),
+    )
+    .unwrap();
+    state.save_certificate(&leaf, &fake_inter).unwrap();
+    let (code, _) = a.run(&["backup"]);
+    assert_ne!(code, 0);
+}

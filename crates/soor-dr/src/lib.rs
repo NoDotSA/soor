@@ -5,6 +5,7 @@
 
 pub mod admin;
 pub mod admin_cli;
+mod ca_cli;
 pub mod cluster;
 pub mod control;
 pub mod disks;
@@ -66,6 +67,8 @@ pub fn open(data: &Path, mut cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]
         return Err(Error::NotInitialized(data.to_path_buf()));
     }
     let key = NodeKey::load(data)?;
+    // Created now, before any service runs, so the CLI never races to make it.
+    admin::secret(data)?;
     if cfg.disks.is_empty() {
         cfg.disks = disks::load(data)?;
     }
@@ -299,27 +302,37 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AdminCmd,
     },
+    /// The cluster certificate authority.
+    Ca {
+        #[command(subcommand)]
+        cmd: ca_cli::CaCmd,
+    },
+    /// Agents: approve enrollments, revoke.
+    Agent {
+        #[command(subcommand)]
+        cmd: ca_cli::AgentCmd,
+    },
 }
 
 /// Where an admin action is sent: a DR's peer port and its node ID.
 #[derive(clap::Args)]
-struct Target {
+pub(crate) struct Target {
     /// The DR's peer address (host:port).
     #[arg(long)]
-    dr: String,
+    pub(crate) dr: String,
     /// The DR's node ID (hex), as `soor-dr cluster status` shows it.
     #[arg(long)]
-    dr_id: String,
+    pub(crate) dr_id: String,
     /// Sign without asking.
     #[arg(long)]
-    yes: bool,
+    pub(crate) yes: bool,
     /// Submit as a request (Quorum mode: approved by other admins, or
     /// carried out after the slow track).
     #[arg(long)]
-    request: bool,
+    pub(crate) request: bool,
     /// Why (shown to the other admins with the request).
     #[arg(long, default_value = "")]
-    reason: String,
+    pub(crate) reason: String,
 }
 
 #[derive(Subcommand)]
@@ -699,6 +712,8 @@ fn exec(cli: Cli) -> Result<(), Error> {
             Ok(())
         }
         Cmd::Admin { cmd } => admin_command(cmd),
+        Cmd::Ca { cmd } => ca_cli::ca_command(cmd),
+        Cmd::Agent { cmd } => ca_cli::agent_command(cmd),
         Cmd::Export { data, to } => runtime(&data)?.block_on(async {
             let (store, key) = cluster::open_store(&data, now())?;
             let dr = Dr::new(store, key, now);
@@ -994,14 +1009,14 @@ fn runtime(data: &Path) -> Result<tokio::runtime::Runtime, Error> {
     tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.to_path_buf(), e))
 }
 
-fn hex32(s: &str, what: &'static str) -> Result<[u8; 32], Error> {
+pub(crate) fn hex32(s: &str, what: &'static str) -> Result<[u8; 32], Error> {
     let mut b = [0u8; 32];
     hex::decode_to_slice(s.trim(), &mut b).map_err(|_| Error::Cluster(what))?;
     Ok(b)
 }
 
 /// The admin passphrase: `SOOR_ADMIN_PASSPHRASE`, or a line from stdin.
-fn passphrase(prompt: &str) -> Result<String, Error> {
+pub(crate) fn passphrase(prompt: &str) -> Result<String, Error> {
     if let Ok(p) = std::env::var("SOOR_ADMIN_PASSPHRASE") {
         return Ok(p);
     }
@@ -1015,7 +1030,7 @@ fn passphrase(prompt: &str) -> Result<String, Error> {
 
 /// The key file cost: the real one, or (debug builds, tests only) a cheap
 /// one when `SOOR_TEST_CHEAP_KDF` is set.
-fn kdf_cost() -> soor_auth::keyfile::Cost {
+pub(crate) fn kdf_cost() -> soor_auth::keyfile::Cost {
     if cfg!(debug_assertions) && std::env::var_os("SOOR_TEST_CHEAP_KDF").is_some() {
         soor_auth::keyfile::Cost {
             m_cost_kib: 64,
@@ -1028,7 +1043,7 @@ fn kdf_cost() -> soor_auth::keyfile::Cost {
 }
 
 /// Shows what is about to be signed; asks unless `yes`.
-fn confirm(kind: &str, payload: &[u8], yes: bool) -> Result<(), Error> {
+pub(crate) fn confirm(kind: &str, payload: &[u8], yes: bool) -> Result<(), Error> {
     println!("signing: {}", admin_cli::describe(kind, payload));
     if yes {
         return Ok(());
@@ -1046,7 +1061,7 @@ fn confirm(kind: &str, payload: &[u8], yes: bool) -> Result<(), Error> {
 }
 
 /// Signs and submits one entry to `to`.
-async fn send(
+pub(crate) async fn send(
     to: &Target,
     key: &ed25519_dalek::SigningKey,
     kind: &str,

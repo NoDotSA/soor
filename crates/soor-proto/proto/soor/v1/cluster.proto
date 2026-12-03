@@ -60,6 +60,21 @@ service Control {
   // AgentApproved payloads for agents waiting on this DR: the one whose
   // code is `code`, or (`known`) every one that already has snapshots.
   rpc PendingEnroll(PendingEnrollReq) returns (PendingEnrollResp);
+  // The cluster ID, its root certificate and current DRs, as the log has
+  // them (for issuing certificates).
+  rpc Members(MembersReq) returns (MembersResp);
+}
+message MembersReq {}
+message MemberInfo {
+  NodeId node = 1;
+  bytes public_key = 2;
+  string address = 3;
+  bytes intermediate = 4;          // DER; empty when it has none
+}
+message MembersResp {
+  bytes cluster_id = 1;
+  bytes root_ca_certificate = 2;
+  repeated MemberInfo members = 3;
 }
 message PendingEnrollReq {
   string code = 1;

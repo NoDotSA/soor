@@ -201,6 +201,30 @@ impl Control for Dr {
         }))
     }
 
+    async fn members(
+        &self,
+        _req: Request<soor_proto::v1::MembersReq>,
+    ) -> Result<Response<soor_proto::v1::MembersResp>, Status> {
+        let c = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?;
+        Ok(Response::new(soor_proto::v1::MembersResp {
+            cluster_id: c.cluster_id.map(|i| i.to_vec()).unwrap_or_default(),
+            root_ca_certificate: c.root_ca.clone(),
+            members: c
+                .current()
+                .map(|m| soor_proto::v1::MemberInfo {
+                    node: Some(soor_core::catalogue::pb::NodeId {
+                        id: m.node.to_vec(),
+                    }),
+                    public_key: m.public_key.to_vec(),
+                    address: m.address.clone(),
+                    intermediate: c.intermediates.get(&m.node).cloned().unwrap_or_default(),
+                })
+                .collect(),
+        }))
+    }
+
     async fn pending_shrinks(
         &self,
         _req: Request<PendingShrinksReq>,

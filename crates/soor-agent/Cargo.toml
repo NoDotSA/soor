@@ -44,6 +44,7 @@ nix = { version = "=0.32.0", features = ["user", "hostname"] }
 
 [dev-dependencies]
 soor-dr = { version = "0.1.0", path = "../soor-dr" }
+soor-log = { version = "0.1.0", path = "../soor-log" }
 soor-store = { version = "0.1.0", path = "../soor-store" }
 tempfile = "=3.27.0"
 

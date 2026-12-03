@@ -94,6 +94,31 @@ impl Conn {
 }
 
 impl Conn {
+    /// The cluster's root and current DRs.
+    pub async fn members(&mut self) -> Result<soor_proto::v1::MembersResp, Error> {
+        Ok(self
+            .client
+            .members(soor_proto::v1::MembersReq {})
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?
+            .into_inner())
+    }
+
+    /// AgentApproved payloads waiting on the DR: by code, or (`known`) for
+    /// agents that already have snapshots.
+    pub async fn pending_enroll(&mut self, code: &str, known: bool) -> Result<Vec<Vec<u8>>, Error> {
+        Ok(self
+            .client
+            .pending_enroll(soor_proto::v1::PendingEnrollReq {
+                code: code.to_owned(),
+                known,
+            })
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?
+            .into_inner()
+            .payloads)
+    }
+
     /// Every request the DR knows.
     pub async fn requests(&mut self) -> Result<Vec<soor_proto::v1::RequestInfo>, Error> {
         let r = self
@@ -275,7 +300,48 @@ pub fn recovery_rotated(public_key: &[u8; 32]) -> Vec<u8> {
 /// What an entry does, in words, shown before signing it.
 pub fn describe(kind: &str, payload: &[u8]) -> String {
     let short = |b: &[u8]| hex::encode(b.get(..8).unwrap_or(b));
+    let node =
+        |n: Option<&soor_core::catalogue::pb::NodeId>| n.map_or_else(String::new, |n| short(&n.id));
     match kind {
+        types::ROOT_CA_SET => pb::RootCaSet::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |r| {
+                format!(
+                    "set the cluster root CA (fingerprint {}) with {} DR intermediates",
+                    hex::encode(soor_auth::ca::fingerprint(&r.root_ca_certificate)),
+                    r.intermediates.len()
+                )
+            },
+        ),
+        types::CERTIFICATE_ISSUED => pb::CertificateIssued::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |c| format!("issue an intermediate certificate to DR {}", node(c.node.as_ref())),
+        ),
+        types::CERTIFICATE_REVOKED => pb::CertificateRevoked::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |c| {
+                format!(
+                    "revoke certificate {} of {} ({})",
+                    hex::encode(&c.serial),
+                    node(c.node.as_ref()),
+                    c.reason
+                )
+            },
+        ),
+        types::AGENT_APPROVED => pb::AgentApproved::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |a| {
+                format!(
+                    "approve agent \"{}\" ({})",
+                    a.hostname,
+                    a.node.as_ref().map_or_else(String::new, |n| hex::encode(&n.id))
+                )
+            },
+        ),
+        types::AGENT_REVOKED => pb::AgentRevoked::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |a| format!("revoke agent {} ({})", node(a.node.as_ref()), a.reason),
+        ),
         types::ADMINS_INITIALIZED => pb::AdminsInitialized::decode(payload).map_or_else(
             |_| "malformed".into(),
             |p| {

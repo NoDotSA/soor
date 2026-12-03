@@ -36,7 +36,8 @@ pub fn secret_path(data: &Path) -> PathBuf {
     data.join(SECRET_FILE)
 }
 
-/// The data directory's admin secret, created on first use.
+/// The data directory's admin secret, created on first use (by the DR
+/// when it opens the directory, before serving; the CLI only reads it).
 pub fn secret(data: &Path) -> Result<[u8; 32], Error> {
     let p = secret_path(data);
     if !p.exists() {
@@ -44,6 +45,12 @@ pub fn secret(data: &Path) -> Result<[u8; 32], Error> {
         getrandom::fill(&mut s).map_err(|_| Error::Cluster("the random source failed"))?;
         soor_core::secret_file::create(&p, &s).map_err(|e| Error::Io(p.clone(), e))?;
     }
+    read_secret(data)
+}
+
+/// The admin secret, which must already exist.
+fn read_secret(data: &Path) -> Result<[u8; 32], Error> {
+    let p = secret_path(data);
     Ok(*soor_core::secret_file::read(&p).map_err(|e| Error::Io(p, e))?)
 }
 
@@ -328,7 +335,7 @@ pub async fn serve_admin(
     }
     let svc = AdminService {
         dr,
-        secret: secret(data)?,
+        secret: read_secret(data)?,
     };
     tonic::transport::Server::builder()
         .add_service(AdminServer::new(svc))
@@ -351,7 +358,12 @@ impl AdminConn {
         if !NodeKey::path(data).exists() {
             return Err(Error::NotInitialized(data.to_path_buf()));
         }
-        let secret = hex::encode(secret(data)?);
+        let secret = hex::encode(read_secret(data).map_err(|_| {
+            Error::Peer(
+                addr.to_string(),
+                "is the DR running? (no admin secret yet)".into(),
+            )
+        })?);
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
             .map_err(|e| Error::Peer(addr.to_string(), e.to_string()))?
             .connect()

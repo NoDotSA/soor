@@ -1992,6 +1992,7 @@ dependencies = [
  "soor-auth",
  "soor-core",
  "soor-dr",
+ "soor-log",
  "soor-proto",
  "soor-store",
  "tempfile",

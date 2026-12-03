@@ -1027,3 +1027,100 @@ async fn quorum_mode_acceptance() {
     dr2.stop().await;
     dr1.stop().await;
 }
+
+// ---- the cluster CA, through the binary ----------------------------------------
+
+async fn soor_dr_bin(args: Vec<String>) -> (bool, String) {
+    tokio::task::spawn_blocking(move || {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_soor-dr"))
+            .args(&args)
+            .env("SOOR_ADMIN_PASSPHRASE", "a long enough passphrase")
+            .env("SOOR_ROOT_PASSPHRASE", "another long passphrase")
+            .env("SOOR_TEST_CHEAP_KDF", "1")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ca_is_created_and_intermediates_are_issued_from_the_cli() {
+    let (dr1, dr2) = with_admin().await;
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("admin.key");
+    let cheap = soor_auth::keyfile::Cost {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p: 1,
+    };
+    let file = soor_auth::keyfile::lock(&admin_key(1), "a long enough passphrase", cheap).unwrap();
+    soor_auth::keyfile::create(&key, &file).unwrap();
+    let root_key = dir.path().join("root.key");
+    let target = |n: &Node| {
+        vec![
+            "--dr".to_owned(),
+            n.peer_addr.to_string(),
+            "--dr-id".to_owned(),
+            hex::encode(node_id(n.data.path())),
+            "--yes".to_owned(),
+        ]
+    };
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    let mut init = s(&["ca", "init", "--key", key.to_str().unwrap()]);
+    init.extend(s(&["--root-out", root_key.to_str().unwrap()]));
+    init.extend(target(&dr1));
+    let (ok, out) = soor_dr_bin(init.clone()).await;
+    assert!(ok, "{out}");
+    assert!(out.contains("cluster_fingerprint"), "{out}");
+    assert_eq!(&std::fs::read(&root_key).unwrap()[..8], b"SOORCA01");
+    // Both DRs got an intermediate, and DR1 now presents its own.
+    let c = dr1
+        .dr
+        .with_store(|s, _| {
+            s.cluster()
+                .map_err(|e| tonic::Status::internal(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(c.intermediates.len(), 2);
+    let fp = hex::encode(soor_auth::ca::fingerprint(&c.root_ca));
+    assert!(out.contains(&fp), "{out}");
+    // A second root needs --replace (and the root file is not overwritten).
+    let (ok, _) = soor_dr_bin(init).await;
+    assert!(!ok);
+    // Renewing one DR's intermediate with the root key file.
+    let mut issue = s(&["ca", "issue", "--key", key.to_str().unwrap()]);
+    issue.extend(s(&["--root-key", root_key.to_str().unwrap()]));
+    issue.extend(s(&["--node", &hex::encode(node_id(dr2.data.path()))]));
+    issue.extend(target(&dr1));
+    let (ok, out) = soor_dr_bin(issue).await;
+    assert!(ok, "{out}");
+    assert!(out.contains("1 intermediates issued"), "{out}");
+    let after = dr1
+        .dr
+        .with_store(|s, _| {
+            s.cluster()
+                .map_err(|e| tonic::Status::internal(e.to_string()))
+        })
+        .await
+        .unwrap();
+    let id2 = node_id(dr2.data.path());
+    assert_ne!(after.intermediates[&id2], c.intermediates[&id2]);
+    // Status lists both.
+    let mut st = s(&["ca", "status"]);
+    st.extend(target(&dr1).into_iter().take(4));
+    let (ok, out) = soor_dr_bin(st).await;
+    assert!(ok, "{out}");
+    assert_eq!(out.matches("intermediate valid").count(), 2, "{out}");
+    dr2.stop().await;
+    dr1.stop().await;
+}
