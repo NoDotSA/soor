@@ -8,6 +8,7 @@ pub mod admin_cli;
 pub mod cluster;
 pub mod control;
 pub mod disks;
+pub mod enroll;
 mod error;
 pub mod export;
 pub mod identity;
@@ -21,6 +22,7 @@ pub mod tls;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -78,15 +80,6 @@ pub fn open(data: &Path, mut cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]
     Ok((dr, id))
 }
 
-/// Refuses non-loopback addresses unless `insecure_dev` is set.
-pub fn check_listen(addr: SocketAddr, insecure_dev: bool) -> Result<(), Error> {
-    if addr.ip().is_loopback() || insecure_dev {
-        Ok(())
-    } else {
-        Err(Error::NotLoopback(addr))
-    }
-}
-
 /// Serves the Backup service on `listener` until `shutdown` resolves, and
 /// runs segment sealing and session expiry in the background.
 pub async fn serve(
@@ -98,6 +91,7 @@ pub async fn serve(
         dr,
         Listeners {
             backup: listener,
+            agent_tls: false,
             peers: None,
             admin: None,
         },
@@ -106,11 +100,13 @@ pub async fn serve(
     .await
 }
 
-/// Where a DR listens: agents (`backup`), peers over TLS (`peers`) and the
-/// local admin service (`admin`, loopback only, with the data directory
-/// whose admin secret it checks).
+/// Where a DR listens: agents (`backup`; over TLS when `agent_tls`, else
+/// plaintext with callers named by a header, for development), peers over
+/// TLS (`peers`) and the local admin service (`admin`, loopback only, with
+/// the data directory whose admin secret it checks).
 pub struct Listeners {
     pub backup: TcpListener,
+    pub agent_tls: bool,
     pub peers: Option<TcpListener>,
     pub admin: Option<(TcpListener, PathBuf)>,
 }
@@ -143,13 +139,35 @@ pub async fn serve_all(
     let svc = BackupServer::new(dr.clone())
         .max_decoding_message_size(MAX_GRPC_MESSAGE)
         .max_encoding_message_size(MAX_GRPC_MESSAGE);
-    let res = Server::builder()
-        .add_service(svc)
-        .serve_with_incoming_shutdown(TcpIncoming::from(l.backup), async {
-            shutdown.await;
-            let _ = stop_tx.send(true);
-        })
-        .await;
+    let done = async {
+        shutdown.await;
+        let _ = stop_tx.send(true);
+    };
+    let res = if l.agent_tls {
+        let chain = dr.agent_chain().await.unwrap_or_default();
+        let slot = Arc::new(
+            tls::CertSlot::new(&tls::signing_key(&dr.key), chain)
+                .map_err(|e| Error::Tls(e.to_string()))?,
+        );
+        let _ = dr.agent_cert.set(Arc::clone(&slot));
+        let cfg =
+            soor_auth::tls::server_config_from(slot).map_err(|e| Error::Tls(e.to_string()))?;
+        let (incoming, accept) = peer::tls_incoming(l.backup, cfg);
+        let r = Server::builder()
+            .add_service(svc)
+            .add_service(soor_proto::v1::enrollment_server::EnrollmentServer::new(
+                dr.clone(),
+            ))
+            .serve_with_incoming_shutdown(incoming, done)
+            .await;
+        accept.abort();
+        r
+    } else {
+        Server::builder()
+            .add_service(svc)
+            .serve_with_incoming_shutdown(TcpIncoming::from(l.backup), done)
+            .await
+    };
     let _ = stop_tx.send(true);
     for task in [peers, admin].into_iter().flatten() {
         match task.await {
@@ -198,6 +216,8 @@ async fn maintenance(dr: Dr) {
     loop {
         tick.tick().await;
         n += 1;
+        // Pick up an intermediate issued or replaced since the last tick.
+        dr.refresh_agent_cert().await;
         if let Err(e) = dr.maintain(n.is_multiple_of(every)).await {
             tracing::error!(error = %e.message(), "maintenance failed");
         }
@@ -224,8 +244,9 @@ enum Cmd {
         data: PathBuf,
         #[arg(long, default_value = DEFAULT_LISTEN)]
         listen: SocketAddr,
-        /// Allow listening on non-loopback addresses without certificates.
-        /// Anyone who can reach the port can act as any agent.
+        /// Serve agents in plaintext, naming themselves by a header, for
+        /// development only: anyone who can reach the port can act as any
+        /// agent. Without it the agent port serves TLS and agents enroll.
         #[arg(long)]
         insecure_dev: bool,
         /// IANA time zone for retention day boundaries; must be the same
@@ -922,7 +943,6 @@ fn exec(cli: Cli) -> Result<(), Error> {
             admin_listen,
             export_to,
         } => {
-            check_listen(listen, insecure_dev)?;
             let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.clone(), e))?;
             rt.block_on(async {
                 let cfg = StoreConfig {
@@ -945,7 +965,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
                 let admin = TcpListener::bind(admin_listen)
                     .await
                     .map_err(|e| Error::Io(data.clone(), e))?;
-                if !listen.ip().is_loopback() {
+                if insecure_dev {
                     tracing::warn!(
                         %listen,
                         "insecure development mode: plaintext gRPC, caller identities are not verified"
@@ -956,6 +976,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
                     dr,
                     Listeners {
                         backup: listener,
+                        agent_tls: !insecure_dev,
                         peers: Some(peers),
                         admin: Some((admin, data.clone())),
                     },

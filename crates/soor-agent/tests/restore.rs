@@ -492,9 +492,12 @@ fn garbage_planted_under_real_chunk_ids_does_not_break_restores() {
     assert!(planted.len() >= 2);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let mut evil = soor_agent::client::Dr::connect(&dr.addr, [0xee; 32])
-            .await
-            .unwrap();
+        let mut evil = soor_agent::client::Dr::connect(
+            &dr.addr,
+            &soor_agent::client::Identity::insecure_dev([0xee; 32]),
+        )
+        .await
+        .unwrap();
         let sid = evil
             .rpc
             .open_session(soor_proto::v1::OpenSessionReq {

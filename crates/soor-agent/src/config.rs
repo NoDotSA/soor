@@ -265,6 +265,10 @@ pub struct Config {
     pub config_version: u32,
     pub state_dir: Setting<PathBuf>,
     pub drs: Vec<String>,
+    /// BLAKE3 of the cluster's root certificate: DRs are trusted through it.
+    pub cluster_fingerprint: Option<[u8; 32]>,
+    /// Plaintext to DRs serving `--insecure-dev`, for development only.
+    pub insecure_dev: bool,
     pub offline: Setting<OfflineMode>,
     pub default_exclusions: Setting<bool>,
     pub folders: Vec<Folder>,
@@ -398,6 +402,8 @@ struct RawConfig {
     config_version: Option<Spanned<i64>>,
     state_dir: Option<Spanned<String>>,
     default_exclusions: Option<Spanned<bool>>,
+    cluster_fingerprint: Option<Spanned<String>>,
+    insecure_dev: Option<Spanned<bool>>,
     #[serde(default)]
     dr: Vec<Spanned<RawDr>>,
     limits: Option<Spanned<RawLimits>>,
@@ -473,6 +479,8 @@ const TOP: &[(&str, Schema)] = &[
     ("config_version", Schema::Leaf),
     ("state_dir", Schema::Leaf),
     ("default_exclusions", Schema::Leaf),
+    ("cluster_fingerprint", Schema::Leaf),
+    ("insecure_dev", Schema::Leaf),
     ("dr", Schema::TableArray(&[("address", Schema::Leaf)])),
     (
         "limits",
@@ -651,6 +659,29 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
         }
     }
 
+    // trust
+    let mut cluster_fingerprint = None;
+    if let Some(f) = &raw.cluster_fingerprint {
+        let mut b = [0u8; 32];
+        if hex::decode_to_slice(f.get_ref().trim(), &mut b).is_ok() {
+            cluster_fingerprint = Some(b);
+        } else {
+            d.err(
+                &f.span(),
+                "cluster_fingerprint must be 64 hex characters (as `soor-dr admin ca-init` prints it)",
+            );
+        }
+    }
+    let insecure_dev = raw.insecure_dev.as_ref().is_some_and(|v| *v.get_ref());
+    if let Some(v) = &raw.insecure_dev
+        && *v.get_ref()
+    {
+        d.warn(
+            &v.span(),
+            "insecure_dev: plaintext to DRs, which are not authenticated; development only",
+        );
+    }
+
     // limits
     if let Some(l) = &raw.limits {
         d.warn(
@@ -813,6 +844,8 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             config_version,
             state_dir,
             drs,
+            cluster_fingerprint,
+            insecure_dev,
             offline,
             default_exclusions,
             folders: folders.into_iter().map(|(f, _)| f).collect(),

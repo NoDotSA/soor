@@ -21,8 +21,8 @@ pub struct ClockCheck {
 }
 
 /// Handshakes with the first reachable DR and reports the clocks.
-pub async fn clock_check(cfg: &Config, node: [u8; 32]) -> Result<ClockCheck, Error> {
-    let mut dr = Dr::connect_first(&cfg.drs, node).await?;
+pub async fn clock_check(cfg: &Config, id: &client::Identity) -> Result<ClockCheck, Error> {
+    let mut dr = Dr::connect_first(&cfg.drs, id).await?;
     let local_ms = client::now_ms();
     let r = dr.handshake(local_ms).await?;
     Ok(ClockCheck {

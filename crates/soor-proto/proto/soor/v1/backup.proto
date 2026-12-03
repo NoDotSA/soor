@@ -47,6 +47,26 @@ message HelloReply {
 // The highest entry of one DR's log held by the responder.
 message LogHead { NodeId owner = 1; uint64 seq = 2; }
 
+// Enrollment of an agent, on the agent port over TLS. The caller is the
+// key in its TLS certificate (self-signed until it has a certificate).
+// Both sides show an 8-digit code derived from the DR's and the agent's
+// node IDs; an admin types it on the DR to approve the agent.
+service Enrollment {
+  rpc Enroll(EnrollReq) returns (EnrollResp);
+  // Once approved, issues (or returns) the agent's certificate.
+  rpc EnrollStatus(EnrollStatusReq) returns (EnrollStatusResp);
+}
+message EnrollReq { string hostname = 1; }
+message EnrollResp { uint64 expires_ms = 1; }
+message EnrollStatusReq {}
+message EnrollStatusResp {
+  enum State { STATE_UNSPECIFIED = 0; PENDING = 1; APPROVED = 2; UNKNOWN = 3; REVOKED = 4; }
+  State state = 1;
+  bytes certificate = 2;           // APPROVED: the agent's certificate, DER
+  bytes intermediate = 3;          // APPROVED: the issuing DR's intermediate, DER
+  bytes root = 4;                  // APPROVED: the cluster root, DER
+}
+
 service Backup {
   rpc Handshake(Hello) returns (HelloReply);
   rpc OpenSession(OpenSessionReq) returns (OpenSessionResp);

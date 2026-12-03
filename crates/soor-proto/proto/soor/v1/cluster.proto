@@ -57,7 +57,15 @@ service Control {
   rpc PendingShrinks(PendingShrinksReq) returns (PendingShrinksResp);
   // Requests (Quorum mode and slow-track actions), newest first.
   rpc Requests(RequestsReq) returns (RequestsResp);
+  // AgentApproved payloads for agents waiting on this DR: the one whose
+  // code is `code`, or (`known`) every one that already has snapshots.
+  rpc PendingEnroll(PendingEnrollReq) returns (PendingEnrollResp);
 }
+message PendingEnrollReq {
+  string code = 1;
+  bool known = 2;
+}
+message PendingEnrollResp { repeated bytes payloads = 1; }
 message RequestsReq {}
 message RequestInfo {
   bytes request_id = 1;

@@ -20,6 +20,12 @@ pub enum Error {
     Permissions(PathBuf, String),
     #[error("cannot reach any DR: {0}")]
     Unreachable(String),
+    #[error(
+        "no `cluster_fingerprint` in the configuration: set it to what `soor-dr admin ca-init` printed"
+    )]
+    NoClusterFingerprint,
+    #[error("enrollment: {0}")]
+    Enroll(String),
     #[error("DR {addr}: {status}")]
     Dr {
         addr: String,

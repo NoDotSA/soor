@@ -209,7 +209,9 @@ impl Machine {
             .node_id();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let mut dr = Dr::connect(addr, node).await.unwrap();
+            let mut dr = Dr::connect(addr, &soor_agent::client::Identity::insecure_dev(node))
+                .await
+                .unwrap();
             dr.rpc
                 .list_snapshots(ListSnapshotsReq { agent: None })
                 .await

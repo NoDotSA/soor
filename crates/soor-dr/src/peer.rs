@@ -349,6 +349,29 @@ pub async fn serve_peers(
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> Result<(), crate::Error> {
     let cfg = tls::server_config(&dr.key).map_err(|e| crate::Error::Tls(e.to_string()))?;
+    let (incoming, accept) = tls_incoming(listener, cfg);
+    let r = tonic::transport::Server::builder()
+        .add_service(
+            ClusterServer::new(dr.clone())
+                .max_decoding_message_size(soor_proto::MAX_GRPC_MESSAGE)
+                .max_encoding_message_size(soor_proto::MAX_GRPC_MESSAGE),
+        )
+        .add_service(soor_proto::v1::control_server::ControlServer::new(dr))
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await;
+    accept.abort();
+    Ok(r?)
+}
+
+/// TLS connections accepted on `listener` (handshakes time out after 10
+/// s), and the task accepting them.
+pub fn tls_incoming(
+    listener: TcpListener,
+    cfg: rustls::ServerConfig,
+) -> (
+    ReceiverStream<Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, std::io::Error>>,
+    tokio::task::JoinHandle<()>,
+) {
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
     let (tx, rx) = mpsc::channel(16);
     let accept = tokio::spawn(async move {
@@ -368,17 +391,7 @@ pub async fn serve_peers(
             });
         }
     });
-    let r = tonic::transport::Server::builder()
-        .add_service(
-            ClusterServer::new(dr.clone())
-                .max_decoding_message_size(soor_proto::MAX_GRPC_MESSAGE)
-                .max_encoding_message_size(soor_proto::MAX_GRPC_MESSAGE),
-        )
-        .add_service(soor_proto::v1::control_server::ControlServer::new(dr))
-        .serve_with_incoming_shutdown(ReceiverStream::new(rx), shutdown)
-        .await;
-    accept.abort();
-    Ok(r?)
+    (ReceiverStream::new(rx), accept)
 }
 
 /// A client to the peer `expected` at `addr`, over TLS pinned to it.

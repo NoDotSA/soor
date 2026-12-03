@@ -43,6 +43,16 @@ enum Cmd {
         #[arg(long)]
         silent: bool,
     },
+    /// Ask the cluster to admit this machine: prints a code for an admin
+    /// to approve on the DR, then waits and stores the certificate.
+    Enroll {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Print the code and return without waiting; run again to fetch
+        /// the certificate after approval.
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Back up now: one snapshot per priority group, high first.
     Backup {
         #[arg(long)]
@@ -199,6 +209,7 @@ where
         }
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
         Cmd::Key { cmd } => finish(key(cmd, out)),
+        Cmd::Enroll { config, no_wait } => finish(enroll(config.as_deref(), !no_wait, out)),
         Cmd::Backup { config, only } => finish(backup(config.as_deref(), &only, out)),
         Cmd::Snapshots { config } => finish(snapshots(config.as_deref(), out)),
         Cmd::Run { config } => finish(run_daemon(config.as_deref())),
@@ -280,7 +291,8 @@ fn init(
         hex::encode(init.node_id),
         if init.created { "new" } else { "existing" }
     );
-    let check = runtime()?.block_on(setup::clock_check(&cfg, init.node_id))?;
+    let id = crate::client::Identity::load(&cfg, &state)?;
+    let check = runtime()?.block_on(setup::clock_check(&cfg, &id))?;
     setup::judge_clock(&check, silent, input, out)?;
     if init.master_key {
         let _ = writeln!(out, "master key: present");
@@ -290,6 +302,13 @@ fn init(
             "master key: missing; run `soor key init` on the first machine, then `soor key import --from <file>` here"
         );
     }
+    Ok(())
+}
+
+fn enroll(path: Option<&Path>, wait: bool, out: &mut dyn Write) -> Result<(), Error> {
+    let cfg = load_config(path)?;
+    let state = StateDir::open(&cfg.state_dir.value)?;
+    runtime()?.block_on(crate::enroll::enroll(&cfg, &state, wait, out))?;
     Ok(())
 }
 
@@ -352,14 +371,14 @@ fn backup(path: Option<&Path>, only: &[String], out: &mut dyn Write) -> Result<(
 struct Machine {
     cfg: Config,
     state: StateDir,
-    node: [u8; 32],
+    id: crate::client::Identity,
 }
 
 fn machine(path: Option<&Path>) -> Result<Machine, Error> {
     let cfg = load_config(path)?;
     let state = StateDir::open(&cfg.state_dir.value)?;
-    let node = state.node_key()?.node_id();
-    Ok(Machine { cfg, state, node })
+    let id = crate::client::Identity::load(&cfg, &state)?;
+    Ok(Machine { cfg, state, id })
 }
 
 async fn list(dr: &mut Dr) -> Result<Vec<SnapshotInfo>, Error> {
@@ -384,7 +403,7 @@ fn priority_name(p: u32) -> &'static str {
 fn snapshots(path: Option<&Path>, out: &mut dyn Write) -> Result<(), Error> {
     let m = machine(path)?;
     let list = runtime()?.block_on(async {
-        let mut dr = Dr::connect_first(&m.cfg.drs, m.node).await?;
+        let mut dr = Dr::connect_first(&m.cfg.drs, &m.id).await?;
         list(&mut dr).await
     })?;
     if list.is_empty() {
@@ -458,7 +477,7 @@ fn restore_cmd(
     let priority = a.priority.as_deref().map(parse_priority).transpose()?;
     let scope: Vec<PathBuf> = a.paths.iter().map(|p| p.components().collect()).collect();
     let rt = runtime()?;
-    let mut dr = rt.block_on(Dr::connect_first(&m.cfg.drs, m.node))?;
+    let mut dr = rt.block_on(Dr::connect_first(&m.cfg.drs, &m.id))?;
     let snap = pick(&rt.block_on(list(&mut dr))?, &a.snapshot, priority)?;
     let root = snap
         .root

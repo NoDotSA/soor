@@ -116,6 +116,7 @@ pub struct AgentRecord {
 /// A certificate a DR issued to an agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issued {
+    pub certificate: Vec<u8>,
     pub serial: Vec<u8>,
     pub not_after_ms: u64,
     /// The DR that issued it.
@@ -576,6 +577,7 @@ impl Cluster {
                     self.issued.insert(
                         node,
                         Issued {
+                            certificate: c.certificate,
                             serial: leaf.serial,
                             not_after_ms: leaf.not_after_ms,
                             by,

@@ -89,6 +89,10 @@ pub struct Dr {
     pub(crate) needs_repair: Arc<Mutex<std::collections::HashSet<soor_store::segment::SegmentId>>>,
     /// When the index is snapshotted next.
     snapshot_at: Arc<AtomicU64>,
+    /// Agents waiting for approval.
+    pub(crate) enrollments: Arc<Mutex<crate::enroll::Enrollments>>,
+    /// The chain the agent port presents (set when it serves TLS).
+    pub(crate) agent_cert: Arc<std::sync::OnceLock<Arc<crate::tls::CertSlot>>>,
 }
 
 /// Agents are refused while a DR lags this many entries behind its peers.
@@ -136,6 +140,8 @@ impl Dr {
             export_dir: Arc::new(Mutex::new(None)),
             unsynced_since: Arc::new(AtomicU64::new(0)),
             snapshot_at: Arc::new(AtomicU64::new(first_snapshot)),
+            enrollments: Arc::new(Mutex::new(crate::enroll::Enrollments::default())),
+            agent_cert: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -422,6 +428,79 @@ pub(crate) fn store_status(e: soor_store::Error) -> Status {
     }
 }
 
+/// Who called, as the connection shows it: the TLS certificate chain on
+/// the agent port, or the development header on plaintext.
+pub(crate) enum Caller {
+    Tls(Vec<Vec<u8>>),
+    Header(Result<Agent, Status>),
+}
+
+impl Caller {
+    pub(crate) fn of<T>(req: &Request<T>) -> Self {
+        match req
+            .extensions()
+            .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>()
+        {
+            Some(info) => Self::Tls(
+                info.peer_certs()
+                    .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
+                    .unwrap_or_default(),
+            ),
+            None => Self::Header(agent_of(req.metadata())),
+        }
+    }
+
+    /// The node ID of the caller's key, enrolled or not.
+    pub(crate) fn node(&self) -> Result<Agent, Status> {
+        match self {
+            Self::Header(a) => a.clone(),
+            Self::Tls(chain) => chain
+                .first()
+                .and_then(|c| {
+                    crate::tls::node_of(&rustls::pki_types::CertificateDer::from(c.as_slice()))
+                })
+                .ok_or_else(|| Status::unauthenticated("no client certificate")),
+        }
+    }
+
+    /// The caller's key, when it came over TLS.
+    pub(crate) fn public_key(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Header(_) => None,
+            Self::Tls(chain) => chain.first().and_then(|c| {
+                crate::tls::public_key_of(&rustls::pki_types::CertificateDer::from(c.as_slice()))
+            }),
+        }
+    }
+}
+
+impl Dr {
+    /// The calling agent, enrolled: over TLS, its certificate must chain
+    /// to the cluster root through a current DR's intermediate and certify
+    /// an approved agent (both as the log says).
+    pub(crate) async fn enrolled(&self, caller: Caller) -> Result<Agent, Status> {
+        let chain = match caller {
+            Caller::Header(a) => return a,
+            Caller::Tls(chain) => chain,
+        };
+        let [leaf, inter, ..] = chain.as_slice() else {
+            return Err(coded(
+                Code::PermissionDenied,
+                errors::NOT_APPROVED,
+                "this agent is not enrolled: run `soor enroll`",
+            ));
+        };
+        let (leaf, inter) = (leaf.clone(), inter.clone());
+        self.with_store(move |s, now| {
+            s.cluster()
+                .map_err(store_status)?
+                .check_agent(&leaf, &inter, now)
+                .map_err(|e| coded(Code::PermissionDenied, errors::NOT_APPROVED, e))
+        })
+        .await
+    }
+}
+
 fn agent_of(md: &MetadataMap) -> Result<Agent, Status> {
     let v = md
         .get(NODE_ID_METADATA)
@@ -557,7 +636,7 @@ fn store_batch(
 #[tonic::async_trait]
 impl Backup for Dr {
     async fn handshake(&self, req: Request<Hello>) -> Result<Response<HelloReply>, Status> {
-        let agent = agent_of(req.metadata())?;
+        let agent = Caller::of(&req).node()?;
         let hello = req.into_inner();
         if hello.role != Role::Agent as i32 {
             return Err(Status::permission_denied(
@@ -611,7 +690,7 @@ impl Backup for Dr {
         &self,
         req: Request<OpenSessionReq>,
     ) -> Result<Response<OpenSessionResp>, Status> {
-        let agent = agent_of(req.metadata())?;
+        let agent = self.enrolled(Caller::of(&req)).await?;
         if self.refusing_agents() {
             return Err(Status::unavailable(
                 "this DR is catching up with its peers; try another DR or later",
@@ -647,7 +726,7 @@ impl Backup for Dr {
     }
 
     async fn abort_session(&self, req: Request<SessionRef>) -> Result<Response<Ack>, Status> {
-        let agent = agent_of(req.metadata())?;
+        let agent = self.enrolled(Caller::of(&req)).await?;
         let id = session_of(&req.into_inner().session_id)?;
         self.with_store(move |s, _| s.abort_session(agent, &id).map_err(store_status))
             .await?;
@@ -658,7 +737,7 @@ impl Backup for Dr {
         &self,
         req: Request<HaveChunksReq>,
     ) -> Result<Response<HaveChunksResp>, Status> {
-        let agent = agent_of(req.metadata())?;
+        let agent = self.enrolled(Caller::of(&req)).await?;
         let r = req.into_inner();
         check_count(r.chunks.len())?;
         let session = session_of(&r.session_id)?;
@@ -688,7 +767,7 @@ impl Backup for Dr {
         &self,
         req: Request<Streaming<PutChunk>>,
     ) -> Result<Response<PutChunksResp>, Status> {
-        let agent = agent_of(req.metadata())?;
+        let agent = self.enrolled(Caller::of(&req)).await?;
         let mut stream = req.into_inner();
         let mut session: Option<[u8; 16]> = None;
         let mut accepted = 0u64;
@@ -746,7 +825,7 @@ impl Backup for Dr {
         &self,
         req: Request<GetChunksReq>,
     ) -> Result<Response<Self::GetChunksStream>, Status> {
-        agent_of(req.metadata())?;
+        self.enrolled(Caller::of(&req)).await?;
         let r = req.into_inner();
         check_count(r.chunks.len())?;
         let ids = chunk_ptrs(&r.chunks)?;
@@ -779,7 +858,7 @@ impl Backup for Dr {
         &self,
         req: Request<Streaming<ManifestPart>>,
     ) -> Result<Response<Ack>, Status> {
-        let agent = agent_of(req.metadata())?;
+        let agent = self.enrolled(Caller::of(&req)).await?;
         let mut stream = req.into_inner();
         let mut session: Option<[u8; 16]> = None;
         while let Some(part) = stream.message().await? {
@@ -810,7 +889,7 @@ impl Backup for Dr {
         &self,
         req: Request<CommitReq>,
     ) -> Result<Response<CommitResp>, Status> {
-        let agent = agent_of(req.metadata())?;
+        let agent = self.enrolled(Caller::of(&req)).await?;
         let r = req.into_inner();
         let input = CommitInput {
             session: session_of(&r.session_id)?,
@@ -837,7 +916,7 @@ impl Backup for Dr {
         &self,
         req: Request<ListSnapshotsReq>,
     ) -> Result<Response<ListSnapshotsResp>, Status> {
-        let agent = agent_of(req.metadata())?;
+        let agent = self.enrolled(Caller::of(&req)).await?;
         if let Some(a) = &req.get_ref().agent
             && a.id != agent
         {

@@ -21,7 +21,12 @@ use tonic::{Request, Response, Status};
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 17] = [
+const SUBMITTABLE: [&str; 22] = [
+    types::ROOT_CA_SET,
+    types::CERTIFICATE_ISSUED,
+    types::CERTIFICATE_REVOKED,
+    types::AGENT_APPROVED,
+    types::AGENT_REVOKED,
     types::LICENCE_INSTALLED,
     types::LICENCE_RELEASED,
     types::LEGAL_DELETION,
@@ -147,6 +152,7 @@ impl Control for Dr {
             .ok_or_else(|| Status::internal("this DR cannot sign its log"))?;
         tracing::warn!(seq, "admin action logged");
         self.announce();
+        self.refresh_agent_cert().await;
         let entry = self
             .with_store(move |s, _| {
                 s.log_entries(&me, seq - 1, 1)
@@ -178,6 +184,20 @@ impl Control for Dr {
         };
         Ok(Response::new(PendingJoinResp {
             payload: payload.encode_to_vec(),
+        }))
+    }
+
+    async fn pending_enroll(
+        &self,
+        req: Request<soor_proto::v1::PendingEnrollReq>,
+    ) -> Result<Response<soor_proto::v1::PendingEnrollResp>, Status> {
+        let r = req.into_inner();
+        let found = self.pending_enroll(&r.code, r.known).await?;
+        if found.is_empty() && !r.known {
+            return Err(Status::not_found("no agent is waiting with that code"));
+        }
+        Ok(Response::new(soor_proto::v1::PendingEnrollResp {
+            payloads: found.iter().map(crate::enroll::Pending::approval).collect(),
         }))
     }
 

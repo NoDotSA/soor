@@ -114,7 +114,8 @@ fn agent(dr: &str) -> (tempfile::TempDir, std::path::PathBuf) {
 
 async fn count(addr: &str, state: &Path) -> usize {
     let node = StateDir::open(state).unwrap().node_key().unwrap().node_id();
-    let Ok(mut dr) = Dr::connect(addr, node).await else {
+    let Ok(mut dr) = Dr::connect(addr, &soor_agent::client::Identity::insecure_dev(node)).await
+    else {
         return 0;
     };
     dr.rpc

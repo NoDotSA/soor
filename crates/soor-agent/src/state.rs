@@ -11,6 +11,10 @@ use crate::Error;
 
 pub const NODE_KEY: &str = "node.key";
 pub const MASTER_KEY: &str = "master.key";
+/// The agent's certificate (DER), once enrolled.
+pub const CERTIFICATE: &str = "node.crt";
+/// The intermediate of the DR that issued it (DER).
+pub const INTERMEDIATE: &str = "issuer.crt";
 
 pub struct StateDir {
     path: PathBuf,
@@ -85,6 +89,28 @@ impl StateDir {
         }
         let key = secret_file::read(from).map_err(|e| Error::Io(from.to_path_buf(), e))?;
         secret_file::create(&p, &key).map_err(|e| Error::Io(p, e))
+    }
+
+    /// The agent's certificate and its issuer's intermediate; empty before
+    /// enrolling.
+    pub fn certificate(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let (c, i) = (self.path.join(CERTIFICATE), self.path.join(INTERMEDIATE));
+        if !c.exists() || !i.exists() {
+            return Ok(Vec::new());
+        }
+        let read = |p: &Path| std::fs::read(p).map_err(|e| Error::Io(p.to_path_buf(), e));
+        Ok(vec![read(&c)?, read(&i)?])
+    }
+
+    /// Stores a new certificate and intermediate (each replaced whole).
+    pub fn save_certificate(&self, certificate: &[u8], intermediate: &[u8]) -> Result<(), Error> {
+        for (name, bytes) in [(INTERMEDIATE, intermediate), (CERTIFICATE, certificate)] {
+            let p = self.path.join(name);
+            let tmp = self.path.join(format!("{name}.tmp"));
+            std::fs::write(&tmp, bytes).map_err(|e| Error::Io(tmp.clone(), e))?;
+            std::fs::rename(&tmp, &p).map_err(|e| Error::Io(p, e))?;
+        }
+        Ok(())
     }
 
     pub fn key_ring(&self) -> Result<KeyRing, Error> {

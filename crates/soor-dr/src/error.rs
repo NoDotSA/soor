@@ -14,10 +14,6 @@ pub enum Error {
     AlreadyInitialized(PathBuf),
     #[error("{0} is not initialized; run `soor-dr init` first")]
     NotInitialized(PathBuf),
-    #[error(
-        "refusing to listen on {0}: without certificates the DR only serves loopback; pass --insecure-dev to override"
-    )]
-    NotLoopback(std::net::SocketAddr),
     #[error(transparent)]
     Store(#[from] soor_store::Error),
     #[error("cluster: {0}")]

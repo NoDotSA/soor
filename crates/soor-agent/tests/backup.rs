@@ -94,7 +94,12 @@ impl Agent {
     fn snapshots(&self, addr: &str) -> Vec<SnapshotInfo> {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let mut dr = Dr::connect(addr, self.node()).await.unwrap();
+            let mut dr = Dr::connect(
+                addr,
+                &soor_agent::client::Identity::insecure_dev(self.node()),
+            )
+            .await
+            .unwrap();
             dr.rpc
                 .list_snapshots(ListSnapshotsReq { agent: None })
                 .await
@@ -365,7 +370,7 @@ fn state_directory_inside_a_backed_up_folder_is_skipped() {
     std::fs::write(
         &cfg,
         format!(
-            "config_version = 1\nstate_dir = {}\n[[dr]]\naddress = \"{}\"\n[[folder]]\npath = {}\n",
+            "config_version = 1\nstate_dir = {}\ninsecure_dev = true\n[[dr]]\naddress = \"{}\"\n[[folder]]\npath = {}\n",
             lit(&root.join("state")),
             dr.addr,
             lit(&root)

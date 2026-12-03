@@ -12,24 +12,31 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+blake3 = "=1.8.9"
 clap = { version = "=4.6.10", features = ["derive"] }
 croner = { version = "=5.0.1", default-features = false, features = ["std", "jiff"] }
+ed25519-dalek = "=3.0.0"
 getrandom = "=0.4.3"
 hex = "=0.4.3"
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
 ignore = "=0.4.35"
 jiff = "=1.1.0"
 prost = "=0.14.6"
 redb = "=5.0.0"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
+soor-auth = { version = "0.1.0", path = "../soor-auth" }
 soor-core = { version = "0.1.0", path = "../soor-core" }
 soor-proto = { version = "0.1.0", path = "../soor-proto" }
 thiserror = "=2.0.21"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 tokio-stream = "=0.1.19"
 tonic = "=0.14.9"
+tower = { version = "=0.5.3", features = ["util"] }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
 [target.'cfg(unix)'.dependencies]

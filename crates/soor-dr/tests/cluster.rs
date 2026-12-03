@@ -56,6 +56,7 @@ impl Node {
                 dr,
                 Listeners {
                     backup,
+                    agent_tls: false,
                     peers: Some(peers),
                     admin: Some((admin, path)),
                 },

@@ -277,7 +277,11 @@ pub struct Run<'a> {
 impl Run<'_> {
     /// Backs up every group, high priority first.
     pub async fn run(&self) -> Result<Vec<GroupReport>, Error> {
-        let mut dr = Dr::connect_first(&self.cfg.drs, self.node).await?;
+        let id = client::Identity::load(self.cfg, self.state)?;
+        let mut dr = Dr::connect_first(&self.cfg.drs, &id).await?;
+        if let Err(e) = crate::enroll::renew_if_due(&mut dr, &id, self.state).await {
+            tracing::error!(error = %e, "alert: certificate renewal failed");
+        }
         let hello = dr.handshake(client::now_ms()).await?;
         if hello.skew == SkewVerdict::Refuse as i32 {
             return Err(Error::ClockRefused {

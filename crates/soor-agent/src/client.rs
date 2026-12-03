@@ -1,9 +1,18 @@
 //! gRPC connection to a DR's Backup service.
+//!
+//! Over TLS, a DR is trusted when its intermediate chains to the cluster
+//! root whose BLAKE3 is the configured `cluster_fingerprint`; the agent
+//! presents its certificate (or, before enrolling, a self-signed one for
+//! its node key). With `insecure_dev` it speaks plaintext and names itself
+//! by a header, for DRs serving `--insecure-dev`.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ed25519_dalek::SigningKey;
 use soor_core::catalogue::pb::NodeId as PbNodeId;
 use soor_proto::v1::backup_client::BackupClient;
+use soor_proto::v1::enrollment_client::EnrollmentClient;
 use soor_proto::v1::hello::Role;
 use soor_proto::v1::{Hello, HelloReply};
 use soor_proto::{MAX_GRPC_MESSAGE, PROTOCOL_MAX, PROTOCOL_MIN};
@@ -14,60 +23,189 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Status};
 
 use crate::Error;
+use crate::config::Config;
+use crate::state::StateDir;
 
-/// Metadata key carrying the agent's node ID until certificates exist.
+/// Metadata key carrying the agent's node ID on plaintext (development).
 pub const NODE_ID_METADATA: &str = "soor-node-id";
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
-pub struct Identify(AsciiMetadataValue);
+pub struct Identify(Option<AsciiMetadataValue>);
 
 impl Interceptor for Identify {
     fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
-        req.metadata_mut().insert(NODE_ID_METADATA, self.0.clone());
+        if let Some(v) = &self.0 {
+            req.metadata_mut().insert(NODE_ID_METADATA, v.clone());
+        }
         Ok(req)
     }
 }
 
 pub type Backup = BackupClient<InterceptedService<Channel, Identify>>;
 
+/// How this agent proves who it is and recognises DRs.
+#[derive(Clone)]
+pub struct Identity {
+    pub node: [u8; 32],
+    key: Option<SigningKey>,
+    trust: Trust,
+    /// The agent's certificate and its issuing DR's intermediate, once
+    /// enrolled.
+    pub chain: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+enum Trust {
+    Cluster([u8; 32]),
+    InsecureDev,
+    None,
+}
+
+impl Identity {
+    /// The agent's identity from its config and state directory.
+    pub fn load(cfg: &Config, state: &StateDir) -> Result<Self, Error> {
+        let nk = state.node_key()?;
+        let trust = match (cfg.cluster_fingerprint, cfg.insecure_dev) {
+            (Some(f), _) => Trust::Cluster(f),
+            (None, true) => Trust::InsecureDev,
+            (None, false) => Trust::None,
+        };
+        Ok(Self {
+            node: nk.node_id(),
+            key: Some(SigningKey::from_bytes(&nk.seed())),
+            trust,
+            chain: state.certificate()?,
+        })
+    }
+
+    /// Plaintext as `node`, to a DR serving `--insecure-dev` (tests).
+    pub fn insecure_dev(node: [u8; 32]) -> Self {
+        Self {
+            node,
+            key: None,
+            trust: Trust::InsecureDev,
+            chain: Vec::new(),
+        }
+    }
+
+    /// Whether DRs are reached over TLS.
+    pub fn is_tls(&self) -> bool {
+        matches!(self.trust, Trust::Cluster(_))
+    }
+
+    /// The agent's certificate expiry, once enrolled.
+    pub fn certificate_expiry_ms(&self) -> Option<u64> {
+        self.chain
+            .first()
+            .and_then(|c| soor_auth::ca::info(c).ok())
+            .map(|i| i.not_after_ms)
+    }
+}
+
+/// The node ID of the DR at the other end of the latest TLS connection.
+type SeenDr = Arc<Mutex<Option<[u8; 32]>>>;
+
+async fn channel(address: &str, id: &Identity, seen: &SeenDr) -> Result<Channel, Error> {
+    let unreachable = |e: &dyn std::fmt::Display| Error::Unreachable(format!("{address}: {e}"));
+    let fingerprint = match id.trust {
+        Trust::InsecureDev => {
+            return Endpoint::from_shared(format!("http://{address}"))
+                .map_err(|e| unreachable(&e))?
+                .connect_timeout(CONNECT_TIMEOUT)
+                .connect()
+                .await
+                .map_err(|e| unreachable(&e));
+        }
+        Trust::None => return Err(Error::NoClusterFingerprint),
+        Trust::Cluster(f) => f,
+    };
+    let key = id
+        .key
+        .as_ref()
+        .ok_or_else(|| Error::Enroll("no node key".into()))?;
+    let cfg = Arc::new(
+        soor_auth::tls::cluster_client_config(key, id.chain.clone(), fingerprint, None)
+            .map_err(|e| unreachable(&e))?,
+    );
+    let addr = address.to_owned();
+    let seen = Arc::clone(seen);
+    let connector = tower::service_fn(move |_uri: tonic::codegen::http::Uri| {
+        let (cfg, addr, seen) = (Arc::clone(&cfg), addr.clone(), Arc::clone(&seen));
+        async move {
+            let tcp = tokio::net::TcpStream::connect(addr.as_str()).await?;
+            let name = rustls::pki_types::ServerName::try_from("soor-dr")
+                .map_err(std::io::Error::other)?;
+            let tls = tokio_rustls::TlsConnector::from(cfg)
+                .connect(name, tcp)
+                .await?;
+            let dr = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .and_then(soor_auth::tls::node_of);
+            if let Ok(mut s) = seen.lock() {
+                *s = dr;
+            }
+            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
+        }
+    });
+    Endpoint::from_static("http://soor-dr")
+        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_with_connector(connector)
+        .await
+        .map_err(|e| unreachable(&e))
+}
+
 /// A connected DR.
 pub struct Dr {
     pub address: String,
     pub node: [u8; 32],
     pub rpc: Backup,
+    pub enroll: EnrollmentClient<Channel>,
+    seen: SeenDr,
 }
 
 impl Dr {
-    pub async fn connect(address: &str, node: [u8; 32]) -> Result<Self, Error> {
-        let unreachable = |e: &dyn std::fmt::Display| Error::Unreachable(format!("{address}: {e}"));
-        let ch = Endpoint::from_shared(format!("http://{address}"))
-            .map_err(|e| unreachable(&e))?
-            .connect_timeout(CONNECT_TIMEOUT)
-            .connect()
-            .await
-            .map_err(|e| unreachable(&e))?;
-        let id = AsciiMetadataValue::try_from(hex::encode(node)).map_err(|e| unreachable(&e))?;
-        let rpc = BackupClient::with_interceptor(ch, Identify(id))
+    pub async fn connect(address: &str, id: &Identity) -> Result<Self, Error> {
+        let seen = SeenDr::default();
+        let ch = channel(address, id, &seen).await?;
+        let header = match id.trust {
+            Trust::InsecureDev => Some(
+                AsciiMetadataValue::try_from(hex::encode(id.node))
+                    .map_err(|e| Error::Unreachable(format!("{address}: {e}")))?,
+            ),
+            _ => None,
+        };
+        let rpc = BackupClient::with_interceptor(ch.clone(), Identify(header))
             .max_decoding_message_size(MAX_GRPC_MESSAGE)
             .max_encoding_message_size(MAX_GRPC_MESSAGE);
         Ok(Self {
             address: address.to_owned(),
-            node,
+            node: id.node,
             rpc,
+            enroll: EnrollmentClient::new(ch),
+            seen,
         })
     }
 
     /// Connects to the first reachable address, in order (the home DR first).
-    pub async fn connect_first(addresses: &[String], node: [u8; 32]) -> Result<Self, Error> {
+    pub async fn connect_first(addresses: &[String], id: &Identity) -> Result<Self, Error> {
         let mut errs = Vec::new();
         for a in addresses {
-            match Self::connect(a, node).await {
+            match Self::connect(a, id).await {
                 Ok(d) => return Ok(d),
+                Err(Error::NoClusterFingerprint) => return Err(Error::NoClusterFingerprint),
                 Err(e) => errs.push(e.to_string()),
             }
         }
         Err(Error::Unreachable(errs.join("; ")))
+    }
+
+    /// The DR's node ID, as its certificate showed it (TLS only).
+    pub fn dr_node(&self) -> Option<[u8; 32]> {
+        self.seen.lock().ok().and_then(|s| *s)
     }
 
     pub fn status(&self, s: Status) -> Error {

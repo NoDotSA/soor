@@ -58,29 +58,6 @@ fn serve_needs_an_initialized_directory() {
 }
 
 #[test]
-fn only_loopback_without_insecure_dev() {
-    let ok = ["127.0.0.1:7443", "[::1]:7443"];
-    let bad = ["0.0.0.0:7443", "192.168.1.5:7443", "[::]:7443"];
-    for a in ok {
-        soor_dr::check_listen(a.parse().unwrap(), false).unwrap();
-    }
-    for a in bad {
-        assert!(matches!(
-            soor_dr::check_listen(a.parse().unwrap(), false),
-            Err(Error::NotLoopback(_))
-        ));
-        soor_dr::check_listen(a.parse().unwrap(), true).unwrap();
-    }
-    let dir = tempfile::tempdir().unwrap();
-    soor_dr::init(dir.path(), 0).unwrap();
-    let arg = dir.path().to_str().unwrap();
-    assert_eq!(
-        soor_dr::run_with(["soor-dr", "serve", "--data", arg, "--listen", "0.0.0.0:0"]),
-        1
-    );
-}
-
-#[test]
 fn disks_are_added_explicitly_and_used() {
     use soor_store::disk::DiskState;
     let data = tempfile::tempdir().unwrap();

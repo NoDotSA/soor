@@ -270,6 +270,25 @@ pub fn check_chain(
     Ok((l, i))
 }
 
+/// The code a DR and an enrolling agent both show: 8 digits derived from
+/// both node IDs, so a matching code proves the agent reached this DR.
+pub fn enrollment_code(dr: &[u8; 32], agent: &[u8; 32]) -> String {
+    let mut h = blake3::Hasher::new_derive_key("soor v1 enroll code");
+    h.update(dr);
+    h.update(agent);
+    let mut n = [0u8; 8];
+    n.copy_from_slice(&h.finalize().as_bytes()[..8]);
+    format!("{:08}", u64::from_le_bytes(n) % 100_000_000)
+}
+
+/// A random positive certificate serial (16 bytes).
+pub fn random_serial() -> Result<Vec<u8>, Error> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| Error::Random)?;
+    b[0] = (b[0] & 0x7f) | 0x01;
+    Ok(b.to_vec())
+}
+
 /// BLAKE3 of the root certificate: the fingerprint agents are given.
 pub fn fingerprint(root: &[u8]) -> [u8; 32] {
     *blake3::hash(root).as_bytes()
