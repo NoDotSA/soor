@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod db;
 pub mod enroll;
 mod error;
+pub mod hooks;
 pub mod meta;
 pub mod restore;
 pub mod scan;

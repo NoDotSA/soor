@@ -56,6 +56,13 @@ enum Cmd {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Started by the agent around hooks: runs the pending post hooks if
+    /// the agent dies before saying it is done.
+    #[command(hide = true)]
+    HookWatchdog {
+        #[arg(long)]
+        state: PathBuf,
+    },
     /// Back up now: one snapshot per priority group, high first.
     Backup {
         #[arg(long)]
@@ -217,6 +224,7 @@ where
             no_wait,
             token,
         } => finish(enroll(config.as_deref(), !no_wait, token.as_deref(), out)),
+        Cmd::HookWatchdog { state } => crate::hooks::watchdog(&state, input),
         Cmd::Backup { config, only } => finish(backup(config.as_deref(), &only, out)),
         Cmd::Snapshots { config } => finish(snapshots(config.as_deref(), out)),
         Cmd::Run { config } => finish(run_daemon(config.as_deref())),

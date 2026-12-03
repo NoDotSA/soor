@@ -26,6 +26,8 @@ pub enum Error {
     NoClusterFingerprint,
     #[error("enrollment: {0}")]
     Enroll(String),
+    #[error("pre hook: {0}")]
+    Hook(String),
     #[error("DR {addr}: {status}")]
     Dr {
         addr: String,

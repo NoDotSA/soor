@@ -258,6 +258,37 @@ pub struct Folder {
     pub nested: Vec<PathBuf>,
     /// The configured folder this one sits in, if any.
     pub parent: Option<PathBuf>,
+    /// Commands run before and after the folder's group is backed up.
+    pub hooks: Option<Hooks>,
+}
+
+/// A folder's application hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Hooks {
+    /// Run before the group is read; a failure fails the group's run.
+    pub pre: Option<String>,
+    /// Run after the group (always, also when the backup failed or the
+    /// agent died: then the watchdog runs it).
+    pub post: Option<String>,
+    /// Longest each hook may run.
+    pub timeout_ms: u64,
+}
+
+/// Longest a hook runs unless `hooks.timeout` says otherwise.
+pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+
+/// `30s`, `10m`, `2h`.
+pub fn parse_duration_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = n.parse().ok()?;
+    let mul = match unit.trim() {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => return None,
+    };
+    n.checked_mul(mul).filter(|&v| v > 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -447,7 +478,11 @@ enum Schema {
     TableArray(&'static [(&'static str, Schema)]),
 }
 
-const HOOKS: &[(&str, Schema)] = &[("pre", Schema::Leaf), ("post", Schema::Leaf)];
+const HOOKS: &[(&str, Schema)] = &[
+    ("pre", Schema::Leaf),
+    ("post", Schema::Leaf),
+    ("timeout", Schema::Leaf),
+];
 const RETENTION_COUNTS: [&str; 6] = [
     "keep_last",
     "hourly",
@@ -1001,9 +1036,10 @@ fn parse_folder(f: &Spanned<RawFolder>, d: &mut Diags<'_>, opts: Options) -> Opt
         }
         (Some(_), None) => None,
     };
-    if let Some(v) = &r.hooks {
-        d.warn(&v.span(), "`hooks` are not supported yet and are ignored");
-    }
+    let hooks = match &r.hooks {
+        None => Some(None),
+        Some(v) => parse_hooks(v, d).map(Some),
+    };
     let priority = priority?;
     let default_retention = Retention::default_for(priority.unwrap_or(Priority::Normal));
     Some(Folder {
@@ -1021,6 +1057,57 @@ fn parse_folder(f: &Spanned<RawFolder>, d: &mut Diags<'_>, opts: Options) -> Opt
         max_file_size: max_file_size?,
         nested: Vec::new(),
         parent: None,
+        hooks: hooks?,
+    })
+}
+
+/// `hooks = { pre = "...", post = "...", timeout = "10m" }`.
+fn parse_hooks(v: &Spanned<toml::Value>, d: &mut Diags<'_>) -> Option<Hooks> {
+    let Some(t) = v.get_ref().as_table() else {
+        d.err(
+            &v.span(),
+            "`hooks` must be a table like { pre = \"...\", post = \"...\" }",
+        );
+        return None;
+    };
+    let text = |k: &str, d: &mut Diags<'_>| match t.get(k) {
+        None => Some(None),
+        Some(toml::Value::String(s)) if !s.trim().is_empty() => Some(Some(s.clone())),
+        Some(_) => {
+            d.err(
+                &v.span(),
+                format!("`hooks.{k}` must be a non-empty command string"),
+            );
+            None
+        }
+    };
+    let pre = text("pre", d);
+    let post = text("post", d);
+    let timeout_ms = match t.get("timeout") {
+        None => Some(DEFAULT_HOOK_TIMEOUT_MS),
+        Some(toml::Value::String(s)) => {
+            let ms = parse_duration_ms(s);
+            if ms.is_none() {
+                d.err(
+                    &v.span(),
+                    format!("`hooks.timeout` `{s}` is not a duration like 30s, 10m or 2h"),
+                );
+            }
+            ms
+        }
+        Some(_) => {
+            d.err(&v.span(), "`hooks.timeout` must be a string like \"10m\"");
+            None
+        }
+    };
+    let (pre, post, timeout_ms) = (pre?, post?, timeout_ms?);
+    if pre.is_none() && post.is_none() {
+        d.warn(&v.span(), "`hooks` has neither `pre` nor `post`");
+    }
+    Some(Hooks {
+        pre,
+        post,
+        timeout_ms,
     })
 }
 

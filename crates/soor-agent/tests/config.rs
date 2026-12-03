@@ -189,10 +189,33 @@ hooks.pre = "/bin/true"
     let r = check(src);
     assert_eq!(r.exit_code(), 1, "{:?}", r.diagnostics);
     let w = messages(&r, Severity::Warning);
-    assert_eq!(w.len(), 3, "{w:?}");
+    assert_eq!(w.len(), 2, "{w:?}");
     assert!(w.iter().any(|x| x.1.contains("limits")));
     assert!(w.iter().any(|x| x.1.contains("`cache`")));
-    assert!(w.iter().any(|x| x.1.contains("hooks")));
+    // Hooks are supported: parsed with the default timeout.
+    let h = r.config.as_ref().unwrap().folders[0].hooks.clone().unwrap();
+    assert_eq!(h.pre.as_deref(), Some("/bin/true"));
+    assert_eq!(h.timeout_ms, soor_agent::config::DEFAULT_HOOK_TIMEOUT_MS);
+}
+
+#[test]
+fn bad_hooks_are_errors() {
+    for bad in [
+        "hooks = \"/bin/true\"",
+        "hooks = { pre = 3 }",
+        "hooks = { pre = \"x\", timeout = \"soon\" }",
+    ] {
+        let src = format!(
+            "config_version = 1
+[[dr]]
+address = \"a:7443\"
+[[folder]]
+path = \"@/srv/db\"
+{bad}
+"
+        );
+        assert_eq!(check(&src).exit_code(), 2, "{bad}");
+    }
 }
 
 #[test]

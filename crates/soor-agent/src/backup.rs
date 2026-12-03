@@ -288,6 +288,9 @@ impl Run<'_> {
                 skew_ms: hello.skew_ms,
             });
         }
+        for e in crate::hooks::recover(self.state.path()) {
+            tracing::error!(error = %e, "alert: post hook failed");
+        }
         let mut reports = Vec::new();
         for g in self.cfg.groups() {
             if !self.only.is_empty() && !self.only.contains(&g.priority) {
@@ -332,7 +335,60 @@ impl Run<'_> {
         Ok(r.session_id)
     }
 
+    /// Backs up one group between its folders' pre and post hooks.
     async fn group(&self, dr: &mut Dr, group: &Group<'_>) -> Result<GroupReport, Error> {
+        let hook =
+            |f: &Folder, phase: &str, command: &String, timeout_ms: u64| crate::hooks::Hook {
+                command: command.clone(),
+                timeout_ms,
+                env: vec![
+                    ("SOOR_HOOK".into(), phase.into()),
+                    ("SOOR_FOLDER".into(), f.path.display().to_string()),
+                    ("SOOR_PRIORITY".into(), group.priority.name().into()),
+                ],
+            };
+        let mut pres = Vec::new();
+        let mut posts = Vec::new();
+        for f in &group.folders {
+            if let Some(h) = &f.hooks {
+                if let Some(c) = &h.pre {
+                    pres.push(hook(f, "pre", c, h.timeout_ms));
+                }
+                if let Some(c) = &h.post {
+                    posts.push(hook(f, "post", c, h.timeout_ms));
+                }
+            }
+        }
+        if pres.is_empty() && posts.is_empty() {
+            return self.group_inner(dr, group).await;
+        }
+        // Post hooks undo pre hooks in reverse order.
+        posts.reverse();
+        let exe = crate::hooks::agent_exe();
+        let guard = crate::hooks::Guard::start(self.state.path(), posts, exe.as_deref())?;
+        for h in &pres {
+            if let Err(e) = crate::hooks::run(h) {
+                for pe in guard.finish() {
+                    tracing::error!(error = %pe, "alert: post hook failed");
+                }
+                return Err(Error::Hook(e));
+            }
+        }
+        let r = self.group_inner(dr, group).await;
+        let post_errors = guard.finish();
+        for e in &post_errors {
+            tracing::error!(error = %e, "alert: post hook failed");
+        }
+        let mut r = r?;
+        r.problems.extend(
+            post_errors
+                .into_iter()
+                .map(|e| (std::path::PathBuf::from("post hook"), e)),
+        );
+        Ok(r)
+    }
+
+    async fn group_inner(&self, dr: &mut Dr, group: &Group<'_>) -> Result<GroupReport, Error> {
         let (priority, folders) = (group.priority, &group.folders);
         let policy = group.retention.policy();
         // A successor continues its predecessor's series.
