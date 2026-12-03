@@ -74,6 +74,14 @@ message RetentionShrinkApproved {
   RetentionPolicy policy = 3;
 }
 
+// A deletion required by law (GDPR, PDPL...): applied by every DR,
+// immutable ones too, after a delay; the bytes are removed from disk.
+message LegalDeletion {
+  repeated bytes snapshot_ids = 1;
+  string reference = 2;            // the case or request number
+  string reason = 3;
+}
+
 // Quorum mode. Enabling it needs at least 3 admins and goes through an
 // approved request; so does every change to it.
 message QuorumModeChanged {

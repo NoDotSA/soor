@@ -25,6 +25,10 @@ use crate::pb;
 
 /// Slack between a signature's expiry and the entry carrying it.
 pub const SKEW_MS: u64 = 300_000;
+/// Delay before a legal deletion is carried out.
+pub const LEGAL_DELAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Most snapshots legally deleted per day, cluster-wide.
+pub const LEGAL_DAILY_CAP: usize = 10;
 /// Delay before turning a DR's immutability off takes effect, outside
 /// Quorum mode.
 pub const SLOW_TRACK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -75,6 +79,10 @@ pub struct Cluster {
     /// When an admin turned a DR's immutability off (effective after the
     /// slow-track period).
     pub immutable_off: BTreeMap<[u8; 32], Hlc>,
+    /// Legal deletions: snapshot, when it takes effect, its reference.
+    pub legal: BTreeMap<[u8; 16], (u64, String)>,
+    /// When each legally deleted snapshot was asked for (for the cap).
+    legal_times: Vec<u64>,
     /// Quorum mode, when on.
     pub quorum: Option<Quorum>,
     /// Requests, by ID.
@@ -155,6 +163,8 @@ pub enum Refused {
     TooFewAdmins,
     #[error("no such pending request, or not allowed on it")]
     BadRequest,
+    #[error("more than 10 snapshots legally deleted within a day")]
+    OverCap,
     #[error("malformed control entry")]
     Malformed,
 }
@@ -635,6 +645,36 @@ impl Cluster {
                 self.recovery_key = Some(pk);
                 Ok(())
             }
+            types::LEGAL_DELETION => {
+                let l = pb::LegalDeletion::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                if l.snapshot_ids.is_empty()
+                    || l.reference.trim().is_empty()
+                    || l.reason.trim().is_empty()
+                {
+                    return Err(Refused::Malformed);
+                }
+                let ids = l
+                    .snapshot_ids
+                    .iter()
+                    .map(|i| Self::request_id(i))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let day_ago = e.hlc.wall_ms.saturating_sub(86_400_000);
+                let recent = self.legal_times.iter().filter(|t| **t > day_ago).count();
+                if recent + ids.len() > LEGAL_DAILY_CAP {
+                    return Err(Refused::OverCap);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                let effective = e.hlc.wall_ms.saturating_add(LEGAL_DELAY_MS);
+                for id in ids {
+                    self.legal_times.push(e.hlc.wall_ms);
+                    self.legal
+                        .entry(id)
+                        .or_insert((effective, l.reference.clone()));
+                }
+                Ok(())
+            }
             types::QUORUM_MODE_CHANGED => {
                 let q = pb::QuorumModeChanged::decode(e.payload.as_slice())
                     .map_err(|_| Refused::Malformed)?;
@@ -687,7 +727,8 @@ impl Cluster {
             | types::DR_REMOVED
             | types::RECOVERY_KEY_USED
             | types::RECOVERY_KEY_ROTATED
-            | types::QUORUM_MODE_CHANGED => true,
+            | types::QUORUM_MODE_CHANGED
+            | types::LEGAL_DELETION => true,
             types::SETTING_CHANGED => {
                 pb::SettingChanged::decode(payload).is_ok_and(|s| match s.key.as_str() {
                     settings::TIME_ZONE | settings::FORMATS => true,
@@ -865,7 +906,9 @@ impl Cluster {
                 .filter(|a| admins.contains(*a) && **a != r.requester && Some(**a) != r.target)
                 .count();
             let fast = !r.slow_only && votes >= required;
-            let slow = r.kind != types::QUORUM_MODE_CHANGED || self.quorum.is_some();
+            // Legal deadlines are too short for the slow track.
+            let slow = r.kind != types::LEGAL_DELETION
+                && (r.kind != types::QUORUM_MODE_CHANGED || self.quorum.is_some());
             let slow = slow && !members.is_empty() && members.is_subset(&r.past_deadline);
             if fast || slow {
                 due.push(*id);

@@ -21,7 +21,8 @@ use tonic::{Request, Response, Status};
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 14] = [
+const SUBMITTABLE: [&str; 15] = [
+    types::LEGAL_DELETION,
     types::REQUEST_CREATED,
     types::REQUEST_APPROVED,
     types::REQUEST_CANCELLED,

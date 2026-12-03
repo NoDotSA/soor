@@ -256,6 +256,20 @@ impl Dr {
                 tracing::error!(problem = %p, "an admin setting could not be applied");
             }
             s.apply_admin_deletions(now).map_err(store_status)?;
+            // Legal deletions, once their delay passed (immutable DRs too).
+            let legal: Vec<[u8; 16]> = s
+                .cluster()
+                .map_err(store_status)?
+                .legal
+                .iter()
+                .filter(|(_, (effective, _))| now >= *effective)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in legal {
+                if s.has_snapshot(&id).map_err(store_status)? {
+                    s.legal_delete(&id, now).map_err(store_status)?;
+                }
+            }
             // Slow track: say so once this DR's clock passed a pending
             // request's deadline (not while catching up with its peers).
             if !refusing {

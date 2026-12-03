@@ -433,6 +433,20 @@ enum AdminCmd {
         #[arg(long)]
         reason: String,
     },
+    /// Delete snapshots by law (every DR, immutable ones too, after 24
+    /// hours; at most 10 a day). In Quorum mode add --request.
+    LegalDelete {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// Snapshot IDs (hex), comma separated.
+        #[arg(long, value_delimiter = ',')]
+        id: Vec<String>,
+        /// The case or request number.
+        #[arg(long)]
+        reference: String,
+    },
     /// List requests.
     Requests {
         #[command(flatten)]
@@ -1210,6 +1224,22 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             )
             .await?;
             println!("snapshot deleted");
+            Ok(())
+        }),
+        AdminCmd::LegalDelete {
+            to,
+            key,
+            id,
+            reference,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let ids = id.iter().map(|i| hex16(i)).collect::<Result<Vec<_>, _>>()?;
+            if to.reason.trim().is_empty() {
+                return Err(Error::Cluster("--reason is required for a legal deletion"));
+            }
+            let p = admin_cli::legal_deletion(&ids, &reference, &to.reason);
+            send(&to, &k, types::LEGAL_DELETION, p, "", "").await?;
+            println!("legal deletion recorded; every DR carries it out in 24 hours");
             Ok(())
         }),
         AdminCmd::Requests { to } => rt.block_on(async {

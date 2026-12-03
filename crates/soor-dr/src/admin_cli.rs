@@ -145,6 +145,15 @@ pub fn quorum(enabled: bool, slow_track_days: u32, required_approvals: u32) -> V
     .encode_to_vec()
 }
 
+pub fn legal_deletion(ids: &[[u8; 16]], reference: &str, reason: &str) -> Vec<u8> {
+    pb::LegalDeletion {
+        snapshot_ids: ids.iter().map(|i| i.to_vec()).collect(),
+        reference: reference.to_owned(),
+        reason: reason.to_owned(),
+    }
+    .encode_to_vec()
+}
+
 pub fn setting(key: &str, value: &str) -> Vec<u8> {
     pb::SettingChanged {
         key: key.to_owned(),
@@ -283,6 +292,18 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
             },
         ),
         types::RECOVERY_KEY_ROTATED => "replace the recovery admin key".into(),
+        types::LEGAL_DELETION => pb::LegalDeletion::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |l| {
+                format!(
+                    "LEGALLY DELETE {} snapshot(s) on every DR, immutable ones too, in 24 hours: {} (reference {}, reason: {})",
+                    l.snapshot_ids.len(),
+                    l.snapshot_ids.iter().map(hex::encode).collect::<Vec<_>>().join(", "),
+                    l.reference,
+                    l.reason
+                )
+            },
+        ),
         types::REQUEST_CREATED => pb::RequestCreated::decode(payload).map_or_else(
             |_| "malformed".into(),
             |r| {

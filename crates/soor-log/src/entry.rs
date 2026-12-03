@@ -29,6 +29,7 @@ pub mod types {
     pub const SETTING_CHANGED: &str = "SettingChanged";
     pub const RETENTION_SHRINK_APPROVED: &str = "RetentionShrinkApproved";
     pub const QUORUM_MODE_CHANGED: &str = "QuorumModeChanged";
+    pub const LEGAL_DELETION: &str = "LegalDeletion";
     pub const REQUEST_CREATED: &str = "RequestCreated";
     pub const REQUEST_APPROVED: &str = "RequestApproved";
     pub const REQUEST_CANCELLED: &str = "RequestCancelled";
@@ -74,6 +75,7 @@ pub mod types {
                 | SETTING_CHANGED
                 | RETENTION_SHRINK_APPROVED
                 | QUORUM_MODE_CHANGED
+                | LEGAL_DELETION
                 | REQUEST_CREATED
                 | REQUEST_APPROVED
                 | REQUEST_CANCELLED

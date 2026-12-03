@@ -408,6 +408,7 @@ fn shards_dir(root: &Path) -> PathBuf {
 
 mod gc;
 mod index_snapshot;
+mod legal;
 mod log;
 mod rebuild;
 mod repair;
@@ -418,6 +419,7 @@ mod space;
 mod versions;
 pub use gc::{CompactReport, GcReport};
 pub use index_snapshot::{IndexSnapshotReport, RestoreReport};
+pub use legal::LegalReport;
 pub use log::PeerEntry;
 pub use rebuild::{RebuildReport, SweepReport};
 pub use replica::{Announced, announced};

@@ -536,3 +536,121 @@ fn a_captured_request_cannot_be_replayed() {
     again.hlc.wall_ms += 1;
     assert!(c.apply(&again).is_err());
 }
+
+fn legal(ids: &[u8], reference: &str) -> Vec<u8> {
+    pb::LegalDeletion {
+        snapshot_ids: ids.iter().map(|i| vec![*i; 16]).collect(),
+        reference: reference.into(),
+        reason: "court order".into(),
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn legal_deletions_wait_a_day_and_are_capped() {
+    let mut c = three_admins();
+    let start = T + 20;
+    c.apply(&entry(
+        &dr(1),
+        start,
+        types::LEGAL_DELETION,
+        legal(&[1, 2], "case-1"),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    assert_eq!(c.legal[&[1; 16]].0, start + DAY, "effective after 24 hours");
+    // A reference is required.
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            start + 1,
+            types::LEGAL_DELETION,
+            legal(&[3], " "),
+            Some(&admin(10))
+        ))
+        .is_err()
+    );
+    // At most 10 snapshots a day.
+    let nine: Vec<u8> = (10..19).collect();
+    assert_eq!(
+        c.apply(&entry(
+            &dr(1),
+            start + 2,
+            types::LEGAL_DELETION,
+            legal(&nine, "case-2"),
+            Some(&admin(10))
+        )),
+        Err(Refused::OverCap)
+    );
+    let eight: Vec<u8> = (10..18).collect();
+    c.apply(&entry(
+        &dr(1),
+        start + 3,
+        types::LEGAL_DELETION,
+        legal(&eight, "case-2"),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    // The next day there is room again.
+    c.apply(&entry(
+        &dr(1),
+        start + DAY + 10,
+        types::LEGAL_DELETION,
+        legal(&[30], "case-3"),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn in_quorum_mode_a_legal_deletion_needs_approval_never_the_slow_track() {
+    let mut c = three_admins();
+    quorum_on(&mut c, T + 10);
+    assert_eq!(
+        c.apply(&entry(
+            &dr(1),
+            T + 20,
+            types::LEGAL_DELETION,
+            legal(&[4], "case"),
+            Some(&admin(10))
+        )),
+        Err(Refused::NeedsQuorum)
+    );
+    ask(
+        &mut c,
+        T + 21,
+        20,
+        types::LEGAL_DELETION,
+        legal(&[4], "case"),
+        10,
+    );
+    let due = T + 21 + 7 * DAY;
+    for d in [1, 2] {
+        c.apply(&entry(
+            &dr(d),
+            due,
+            types::REQUEST_EXECUTED,
+            executed(20),
+            None,
+        ))
+        .unwrap();
+    }
+    assert!(!c.legal.contains_key(&[4; 16]), "not by the slow track");
+    ask(
+        &mut c,
+        due + 1,
+        21,
+        types::LEGAL_DELETION,
+        legal(&[5], "case"),
+        10,
+    );
+    c.apply(&entry(
+        &dr(1),
+        due + 2,
+        types::REQUEST_APPROVED,
+        approve(21),
+        Some(&admin(11)),
+    ))
+    .unwrap();
+    assert!(c.legal.contains_key(&[5; 16]));
+}
