@@ -53,6 +53,10 @@ pub struct Identity {
     /// The agent's certificate and its issuing DR's intermediate, once
     /// enrolled.
     pub chain: Vec<Vec<u8>>,
+    /// DRs the cluster removed: never trusted.
+    pub removed: Vec<[u8; 32]>,
+    /// The state directory, where removed DRs learned from handshakes go.
+    state: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +80,8 @@ impl Identity {
             key: Some(SigningKey::from_bytes(&nk.seed())),
             trust,
             chain: state.certificate()?,
+            removed: state.removed_drs()?,
+            state: Some(state.path().to_path_buf()),
         })
     }
 
@@ -86,6 +92,8 @@ impl Identity {
             key: None,
             trust: Trust::InsecureDev,
             chain: Vec::new(),
+            removed: Vec::new(),
+            state: None,
         }
     }
 
@@ -125,8 +133,14 @@ async fn channel(address: &str, id: &Identity, seen: &SeenDr) -> Result<Channel,
         .as_ref()
         .ok_or_else(|| Error::Enroll("no node key".into()))?;
     let cfg = Arc::new(
-        soor_auth::tls::cluster_client_config(key, id.chain.clone(), fingerprint, None)
-            .map_err(|e| unreachable(&e))?,
+        soor_auth::tls::cluster_client_config(
+            key,
+            id.chain.clone(),
+            fingerprint,
+            None,
+            id.removed.clone(),
+        )
+        .map_err(|e| unreachable(&e))?,
     );
     let addr = address.to_owned();
     let seen = Arc::clone(seen);
@@ -165,6 +179,7 @@ pub struct Dr {
     pub rpc: Backup,
     pub enroll: EnrollmentClient<Channel>,
     seen: SeenDr,
+    state: Option<std::path::PathBuf>,
 }
 
 impl Dr {
@@ -187,6 +202,7 @@ impl Dr {
             rpc,
             enroll: EnrollmentClient::new(ch),
             seen,
+            state: id.state.clone(),
         })
     }
 
@@ -229,10 +245,28 @@ impl Dr {
             cluster_id: vec![],
             software: env!("CARGO_PKG_VERSION").to_owned(),
         };
-        match self.rpc.handshake(hello).await {
-            Ok(r) => Ok(r.into_inner()),
-            Err(s) => Err(self.status(s)),
+        let r = match self.rpc.handshake(hello).await {
+            Ok(r) => r.into_inner(),
+            Err(s) => return Err(self.status(s)),
+        };
+        // Remember removed DRs, so they are refused from now on.
+        let removed: Vec<[u8; 32]> = r
+            .removed_drs
+            .iter()
+            .filter_map(|n| n.id.as_slice().try_into().ok())
+            .collect();
+        if let Some(dir) = &self.state
+            && !removed.is_empty()
+        {
+            let state = StateDir::open(dir)?;
+            if state.add_removed_drs(&removed)? > 0 {
+                tracing::warn!(
+                    count = removed.len(),
+                    "learned of removed DRs; they are refused from now on"
+                );
+            }
         }
+        Ok(r)
     }
 }
 

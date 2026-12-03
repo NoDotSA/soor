@@ -42,6 +42,7 @@ message HelloReply {
   bool removed = 9;                // DRs: the caller was removed from the cluster
   bytes removal = 10;              // DRs: the signed DrRemoved entry, when removed
   string software = 11;            // the responder's release, "x.y.z"
+  repeated NodeId removed_drs = 12; // agents: DRs removed from the cluster; refuse them
 }
 
 // The highest entry of one DR's log held by the responder.

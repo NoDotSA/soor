@@ -24,6 +24,12 @@ struct Cluster {
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
     root: Vec<u8>,
+    dr: soor_dr::Dr,
+}
+
+/// A second DR that is only in the log (it joined before admins existed).
+fn ghost() -> soor_core::NodeKey {
+    soor_core::NodeKey::from_seed(&[77; 32])
 }
 
 fn admin() -> SigningKey {
@@ -84,6 +90,7 @@ impl Cluster {
             ..StoreConfig::default()
         };
         let (dr, _) = soor_dr::open(data.path(), cfg, std::sync::Arc::clone(&now)).unwrap();
+        let handle = dr.clone();
         let (tx, rx) = oneshot::channel::<()>();
         let path = data.path().to_path_buf();
         let task = rt.spawn(async move {
@@ -110,7 +117,23 @@ impl Cluster {
             stop: Some(tx),
             task: Some(task),
             root: Vec::new(),
+            dr: handle,
         };
+        // A ghost DR joins while the DR alone decides membership.
+        let joined = soor_log::pb::DrJoined {
+            node: Some(soor_core::catalogue::pb::NodeId {
+                id: ghost().node_id().to_vec(),
+            }),
+            public_key: ghost().public_key().to_vec(),
+            address: "127.0.0.1:1".into(),
+            immutable: false,
+            placement_seed_hash: vec![],
+        };
+        c.rt.block_on(c.dr.with_store(move |s, now| {
+            s.append_log(types::DR_JOINED, joined.encode_to_vec(), now)
+                .map_err(|e| tonic::Status::internal(e.to_string()))
+        }))
+        .unwrap();
         // The first admin.
         let dir = c.data.path().to_path_buf();
         let setup =
@@ -297,5 +320,28 @@ fn a_certificate_from_another_dr_key_is_refused() {
     .unwrap();
     state.save_certificate(&leaf, &fake_inter).unwrap();
     let (code, _) = a.run(&["backup"]);
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn agents_learn_removed_drs_and_refuse_them() {
+    let c = Cluster::start();
+    let a = Agent::new(&c, &c.fingerprint());
+    a.init();
+    let state = soor_agent::state::StateDir::open(&a.dir.path().join("state")).unwrap();
+    assert!(state.removed_drs().unwrap().is_empty());
+    // An admin removes the ghost DR; the next handshake tells the agent.
+    let removed = soor_dr::admin_cli::dr_removed(&ghost().node_id(), "compromised");
+    c.submit(types::DR_REMOVED, removed, "");
+    let (code, out) = a.run(&["init", "--silent"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state.removed_drs().unwrap(), vec![ghost().node_id()]);
+    // Learned again: kept once.
+    let (code, _) = a.run(&["init", "--silent"]);
+    assert_eq!(code, 0);
+    assert_eq!(state.removed_drs().unwrap().len(), 1);
+    // A DR on the list is refused even though its chain is valid.
+    state.add_removed_drs(&[c.node()]).unwrap();
+    let (code, _) = a.run(&["init", "--silent"]);
     assert_ne!(code, 0);
 }

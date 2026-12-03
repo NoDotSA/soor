@@ -670,11 +670,21 @@ impl Backup for Dr {
             .map_err(|_| Status::internal("lock poisoned"))?
             .insert(agent, verdict);
         let software = hello.software.clone();
-        self.with_store(move |s, now| {
-            s.note_version(&agent, true, &software, now)
-                .map_err(store_status)
-        })
-        .await?;
+        let removed_drs = self
+            .with_store(move |s, now| {
+                s.note_version(&agent, true, &software, now)
+                    .map_err(store_status)?;
+                Ok(s.cluster()
+                    .map_err(store_status)?
+                    .members
+                    .values()
+                    .filter(|m| m.removed.is_some())
+                    .map(|m| PbNodeId {
+                        id: m.node.to_vec(),
+                    })
+                    .collect())
+            })
+            .await?;
         Ok(Response::new(HelloReply {
             version,
             wall_clock_ms: now,
@@ -682,6 +692,7 @@ impl Backup for Dr {
             skew: verdict as i32,
             log_lag: self.lag.load(Ordering::Relaxed),
             software: crate::SOFTWARE.to_owned(),
+            removed_drs,
             ..HelloReply::default()
         }))
     }

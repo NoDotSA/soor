@@ -15,6 +15,8 @@ pub const MASTER_KEY: &str = "master.key";
 pub const CERTIFICATE: &str = "node.crt";
 /// The intermediate of the DR that issued it (DER).
 pub const INTERMEDIATE: &str = "issuer.crt";
+/// DRs the cluster removed (node IDs, one hex per line): never trusted.
+pub const REMOVED_DRS: &str = "removed-drs";
 
 pub struct StateDir {
     path: PathBuf,
@@ -111,6 +113,47 @@ impl StateDir {
             std::fs::rename(&tmp, &p).map_err(|e| Error::Io(p, e))?;
         }
         Ok(())
+    }
+
+    /// DRs this agent learned were removed.
+    pub fn removed_drs(&self) -> Result<Vec<[u8; 32]>, Error> {
+        let p = self.path.join(REMOVED_DRS);
+        if !p.exists() {
+            return Ok(Vec::new());
+        }
+        let text = std::fs::read_to_string(&p).map_err(|e| Error::Io(p.clone(), e))?;
+        let mut out = Vec::new();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let mut id = [0u8; 32];
+            if hex::decode_to_slice(line, &mut id).is_ok() && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds removed DRs to the list (never drops one). Returns how many
+    /// were new.
+    pub fn add_removed_drs(&self, ids: &[[u8; 32]]) -> Result<usize, Error> {
+        let mut all = self.removed_drs()?;
+        let before = all.len();
+        for id in ids {
+            if !all.contains(id) {
+                all.push(*id);
+            }
+        }
+        let added = all.len() - before;
+        if added > 0 {
+            let p = self.path.join(REMOVED_DRS);
+            let tmp = self.path.join(format!("{REMOVED_DRS}.tmp"));
+            let text: String = all
+                .iter()
+                .map(|id| format!("{}\n", hex::encode(id)))
+                .collect();
+            std::fs::write(&tmp, text).map_err(|e| Error::Io(tmp.clone(), e))?;
+            std::fs::rename(&tmp, &p).map_err(|e| Error::Io(p, e))?;
+        }
+        Ok(added)
     }
 
     pub fn key_ring(&self) -> Result<KeyRing, Error> {

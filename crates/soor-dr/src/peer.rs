@@ -154,6 +154,8 @@ impl Cluster for Dr {
             removed: removed.is_some(),
             removal: removed.unwrap_or_default(),
             software: crate::SOFTWARE.to_owned(),
+            // Peers read the log themselves.
+            removed_drs: Vec::new(),
         }))
     }
 

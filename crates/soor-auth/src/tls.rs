@@ -181,11 +181,13 @@ impl ServerCertVerifier for PinnedServer {
     }
 }
 
-/// Accepts a DR whose intermediate chains to the cluster root.
+/// Accepts a DR whose intermediate chains to the cluster root, unless it
+/// is one the cluster removed.
 #[derive(Debug)]
 struct ClusterRoot {
     fingerprint: [u8; 32],
     expected: Option<[u8; 32]>,
+    refused: Vec<[u8; 32]>,
 }
 
 impl ServerCertVerifier for ClusterRoot {
@@ -205,7 +207,7 @@ impl ServerCertVerifier for ClusterRoot {
         let i = ca::check_intermediate(end_entity.as_ref(), root.as_ref(), now_ms)
             .map_err(|_| refused())?;
         let node = *blake3::hash(&i.public_key).as_bytes();
-        if self.expected.is_some_and(|e| e != node) {
+        if self.expected.is_some_and(|e| e != node) || self.refused.contains(&node) {
             return Err(refused());
         }
         Ok(ServerCertVerified::assertion())
@@ -387,14 +389,16 @@ pub fn client_config(
 }
 
 /// Client side trusting DRs through the cluster root whose BLAKE3 is
-/// `fingerprint` (and, when given, only the DR `expected`), presenting
-/// `chain` (the node's certificate and its intermediate) or a self-signed
-/// certificate before it has one.
+/// `fingerprint` (and, when given, only the DR `expected`; never those in
+/// `refused`, DRs the cluster removed), presenting `chain` (the node's
+/// certificate and its intermediate) or a self-signed certificate before
+/// it has one.
 pub fn cluster_client_config(
     key: &SigningKey,
     chain: Vec<Vec<u8>>,
     fingerprint: [u8; 32],
     expected: Option<[u8; 32]>,
+    refused: Vec<[u8; 32]>,
 ) -> Result<rustls::ClientConfig, TlsError> {
     let (chain, private) = client_auth(key, chain)?;
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
@@ -403,6 +407,7 @@ pub fn cluster_client_config(
         .with_custom_certificate_verifier(Arc::new(ClusterRoot {
             fingerprint,
             expected,
+            refused,
         }))
         .with_client_auth_cert(chain, private)?;
     cfg.alpn_protocols = vec![b"h2".to_vec()];
