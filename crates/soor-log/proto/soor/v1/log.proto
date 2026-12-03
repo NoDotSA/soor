@@ -74,6 +74,32 @@ message RetentionShrinkApproved {
   RetentionPolicy policy = 3;
 }
 
+// Quorum mode. Enabling it needs at least 3 admins and goes through an
+// approved request; so does every change to it.
+message QuorumModeChanged {
+  bool enabled = 1;
+  uint32 slow_track_days = 2;      // 7..30
+  uint32 required_approvals = 3;   // 0: the default formula; never below it
+}
+
+// A request (signed by its requester) to carry out an action once enough
+// other admins approve it (fast track) or its slow-track period has passed
+// without a cancel (slow track).
+message RequestCreated {
+  bytes request_id = 1;            // 16 random bytes
+  string entry_type = 2;           // the action, as the entry it becomes
+  bytes payload = 3;
+  string reason = 4;
+}
+message RequestApproved { bytes request_id = 1; }
+message RequestCancelled { bytes request_id = 1; string reason = 2; }
+// A note on a request (the admin a removal targets may only object).
+message RequestObjected { bytes request_id = 1; string note = 2; }
+// Written by each DR (signed by the DR only) once its clock passed a
+// request's slow-track deadline: the slow track runs when every member
+// DR has written one, so no DR acts while cut off from the others.
+message RequestExecuted { bytes request_id = 1; }
+
 message RecoveryKeyRotated {
   bytes public_key = 1;             // the new recovery admin key
 }

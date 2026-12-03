@@ -13,14 +13,19 @@ use soor_log::entry::{Entry, types};
 use soor_log::hlc::Hlc;
 use soor_proto::v1::control_server::Control;
 use soor_proto::v1::{
-    PendingJoinReq, PendingJoinResp, PendingShrinksReq, PendingShrinksResp, SubmitReq, SubmitResp,
+    PendingJoinReq, PendingJoinResp, PendingShrinksReq, PendingShrinksResp, RequestInfo,
+    RequestsReq, RequestsResp, SubmitReq, SubmitResp,
 };
 use tonic::{Request, Response, Status};
 
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 10] = [
+const SUBMITTABLE: [&str; 14] = [
+    types::REQUEST_CREATED,
+    types::REQUEST_APPROVED,
+    types::REQUEST_CANCELLED,
+    types::REQUEST_OBJECTED,
     types::SETTING_CHANGED,
     types::SNAPSHOT_DELETED,
     types::RETENTION_SHRINK_APPROVED,
@@ -181,5 +186,38 @@ impl Control for Dr {
             })
             .collect();
         Ok(Response::new(PendingShrinksResp { shrinks }))
+    }
+
+    async fn requests(&self, _req: Request<RequestsReq>) -> Result<Response<RequestsResp>, Status> {
+        use soor_log::cluster::RequestState;
+        let c = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?;
+        let required = u32::try_from(c.required_approvals()).unwrap_or(u32::MAX);
+        let mut requests: Vec<RequestInfo> = c
+            .requests
+            .values()
+            .map(|r| RequestInfo {
+                request_id: r.id.to_vec(),
+                entry_type: r.kind.clone(),
+                payload: r.payload.clone(),
+                reason: r.reason.clone(),
+                requester: r.requester.to_vec(),
+                state: match &r.state {
+                    RequestState::Pending => "pending".into(),
+                    RequestState::Executed(_) => "executed".into(),
+                    RequestState::Cancelled(_) => "cancelled".into(),
+                    RequestState::Expired => "expired".into(),
+                    RequestState::Failed(why) => format!("failed: {why}"),
+                },
+                approvals: u32::try_from(r.approvals.len()).unwrap_or(u32::MAX),
+                required,
+                deadline_ms: r.deadline_ms,
+                objections: r.objections.iter().map(|(_, n)| n.clone()).collect(),
+                slow_only: r.slow_only,
+            })
+            .collect();
+        requests.sort_by_key(|r| std::cmp::Reverse(r.deadline_ms));
+        Ok(Response::new(RequestsResp { requests }))
     }
 }

@@ -28,6 +28,12 @@ pub mod types {
     pub const RECOVERY_KEY_ROTATED: &str = "RecoveryKeyRotated";
     pub const SETTING_CHANGED: &str = "SettingChanged";
     pub const RETENTION_SHRINK_APPROVED: &str = "RetentionShrinkApproved";
+    pub const QUORUM_MODE_CHANGED: &str = "QuorumModeChanged";
+    pub const REQUEST_CREATED: &str = "RequestCreated";
+    pub const REQUEST_APPROVED: &str = "RequestApproved";
+    pub const REQUEST_CANCELLED: &str = "RequestCancelled";
+    pub const REQUEST_OBJECTED: &str = "RequestObjected";
+    pub const REQUEST_EXECUTED: &str = "RequestExecuted";
 
     /// Setting keys (unknown keys are kept and ignored).
     pub mod settings {
@@ -39,6 +45,18 @@ pub mod types {
         pub const IMMUTABLE_SUFFIX: &str = ".immutable";
         /// `dr.<node hex>.address`: where peers reach that DR (host:port).
         pub const ADDRESS_SUFFIX: &str = ".address";
+    }
+
+    /// Request bookkeeping types (never the action of a request).
+    pub fn is_request(t: &str) -> bool {
+        matches!(
+            t,
+            REQUEST_CREATED
+                | REQUEST_APPROVED
+                | REQUEST_CANCELLED
+                | REQUEST_OBJECTED
+                | REQUEST_EXECUTED
+        )
     }
 
     /// Types that change who is in the cluster or who administers it.
@@ -55,6 +73,12 @@ pub mod types {
                 | RECOVERY_KEY_ROTATED
                 | SETTING_CHANGED
                 | RETENTION_SHRINK_APPROVED
+                | QUORUM_MODE_CHANGED
+                | REQUEST_CREATED
+                | REQUEST_APPROVED
+                | REQUEST_CANCELLED
+                | REQUEST_OBJECTED
+                | REQUEST_EXECUTED
         )
     }
 }

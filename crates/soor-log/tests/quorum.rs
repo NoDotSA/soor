@@ -1,0 +1,538 @@
+//! Quorum mode in the cluster fold: requests, approvals, the slow track
+//! across DRs, cancels, the admin floor, the recovery key.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use ed25519_dalek::SigningKey;
+use prost::Message;
+use soor_auth::action::{self, Action, admin_id};
+use soor_core::NodeKey;
+use soor_core::catalogue::pb::NodeId;
+use soor_log::cluster::{Cluster, Refused, RequestState};
+use soor_log::entry::{Entry, types};
+use soor_log::hlc::Hlc;
+use soor_log::pb;
+
+const T: u64 = 1_700_000_000_000;
+const DAY: u64 = 86_400_000;
+
+fn dr(n: u8) -> NodeKey {
+    NodeKey::from_seed(&[n; 32])
+}
+
+fn admin(n: u8) -> SigningKey {
+    SigningKey::from_bytes(&[n; 32])
+}
+
+fn id_of(k: &SigningKey) -> [u8; 32] {
+    admin_id(&k.verifying_key().to_bytes())
+}
+
+fn entry(
+    by: &NodeKey,
+    wall: u64,
+    kind: &str,
+    payload: Vec<u8>,
+    signer: Option<&SigningKey>,
+) -> Entry {
+    let admin_sigs = signer
+        .map(|k| {
+            let a = Action::new(kind, vec![], &payload, id_of(k), wall, 600_000).unwrap();
+            vec![action::sign(k, &a).encode_to_vec()]
+        })
+        .unwrap_or_default();
+    Entry {
+        dr_id: by.node_id(),
+        seq: 1,
+        hlc: Hlc {
+            wall_ms: wall,
+            logical: 0,
+            node: by.node_id(),
+        },
+        kind: kind.to_owned(),
+        payload,
+        admin_sigs,
+    }
+}
+
+fn node(k: &NodeKey) -> Option<NodeId> {
+    Some(NodeId {
+        id: k.node_id().to_vec(),
+    })
+}
+
+fn added(k: &SigningKey, name: &str) -> Vec<u8> {
+    pb::AdminAdded {
+        admin_id: id_of(k).to_vec(),
+        public_key: k.verifying_key().to_bytes().to_vec(),
+        passkeys: vec![],
+        name: name.into(),
+    }
+    .encode_to_vec()
+}
+
+/// DRs 1 and 2, admins 10, 11, 12 (recovery key 99).
+fn three_admins() -> Cluster {
+    let mut c = Cluster::default();
+    let g = pb::ClusterGenesis {
+        cluster_id: vec![1; 16],
+        founder: node(&dr(1)),
+        founder_public_key: dr(1).public_key().to_vec(),
+        founder_address: "dr1".into(),
+        founder_immutable: false,
+    };
+    c.apply(&entry(
+        &dr(1),
+        T,
+        types::CLUSTER_GENESIS,
+        g.encode_to_vec(),
+        None,
+    ))
+    .unwrap();
+    let j = pb::DrJoined {
+        node: node(&dr(2)),
+        public_key: dr(2).public_key().to_vec(),
+        address: "dr2".into(),
+        immutable: false,
+        placement_seed_hash: vec![],
+    };
+    c.apply(&entry(
+        &dr(1),
+        T + 1,
+        types::DR_JOINED,
+        j.encode_to_vec(),
+        None,
+    ))
+    .unwrap();
+    let i = pb::AdminsInitialized {
+        first_admin_public_key: admin(10).verifying_key().to_bytes().to_vec(),
+        first_admin_name: "a".into(),
+        recovery_public_key: admin(99).verifying_key().to_bytes().to_vec(),
+        root_ca_certificate: vec![],
+    };
+    c.apply(&entry(
+        &dr(1),
+        T + 2,
+        types::ADMINS_INITIALIZED,
+        i.encode_to_vec(),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    for (n, w) in [(11u8, 3u64), (12, 4)] {
+        c.apply(&entry(
+            &dr(1),
+            T + w,
+            types::ADMIN_ADDED,
+            added(&admin(n), "x"),
+            Some(&admin(10)),
+        ))
+        .unwrap();
+    }
+    c
+}
+
+fn request(id: u8, kind: &str, payload: Vec<u8>) -> Vec<u8> {
+    pb::RequestCreated {
+        request_id: vec![id; 16],
+        entry_type: kind.into(),
+        payload,
+        reason: "because".into(),
+    }
+    .encode_to_vec()
+}
+
+fn approve(id: u8) -> Vec<u8> {
+    pb::RequestApproved {
+        request_id: vec![id; 16],
+    }
+    .encode_to_vec()
+}
+
+fn executed(id: u8) -> Vec<u8> {
+    pb::RequestExecuted {
+        request_id: vec![id; 16],
+    }
+    .encode_to_vec()
+}
+
+fn cancel(id: u8) -> Vec<u8> {
+    pb::RequestCancelled {
+        request_id: vec![id; 16],
+        reason: "no".into(),
+    }
+    .encode_to_vec()
+}
+
+fn quorum_on(c: &mut Cluster, wall: u64) {
+    let q = pb::QuorumModeChanged {
+        enabled: true,
+        slow_track_days: 7,
+        required_approvals: 0,
+    };
+    let r = request(1, types::QUORUM_MODE_CHANGED, q.encode_to_vec());
+    c.apply(&entry(
+        &dr(1),
+        wall,
+        types::REQUEST_CREATED,
+        r,
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    c.apply(&entry(
+        &dr(1),
+        wall + 1,
+        types::REQUEST_APPROVED,
+        approve(1),
+        Some(&admin(11)),
+    ))
+    .unwrap();
+    assert!(c.quorum.is_some(), "on with one other admin's approval");
+}
+
+fn deletion(snap: u8) -> Vec<u8> {
+    pb::SnapshotDeleted {
+        snapshot_id: vec![snap; 16],
+        reason: "r".into(),
+        request_id: vec![],
+    }
+    .encode_to_vec()
+}
+
+fn ask(c: &mut Cluster, wall: u64, id: u8, kind: &str, payload: Vec<u8>, by: u8) {
+    c.apply(&entry(
+        &dr(1),
+        wall,
+        types::REQUEST_CREATED,
+        request(id, kind, payload),
+        Some(&admin(by)),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn quorum_mode_needs_three_admins_and_an_approval() {
+    let mut c = three_admins();
+    let q = pb::QuorumModeChanged {
+        enabled: true,
+        slow_track_days: 7,
+        required_approvals: 0,
+    };
+    // Never directly.
+    assert_eq!(
+        c.apply(&entry(
+            &dr(1),
+            T + 10,
+            types::QUORUM_MODE_CHANGED,
+            q.encode_to_vec(),
+            Some(&admin(10))
+        )),
+        Err(Refused::NeedsQuorum)
+    );
+    quorum_on(&mut c, T + 11);
+    assert_eq!(c.required_approvals(), 1);
+}
+
+#[test]
+fn a_deletion_waits_unless_another_admin_approves() {
+    let mut c = three_admins();
+    quorum_on(&mut c, T + 10);
+    assert_eq!(
+        c.apply(&entry(
+            &dr(1),
+            T + 20,
+            types::SNAPSHOT_DELETED,
+            deletion(5),
+            Some(&admin(10))
+        )),
+        Err(Refused::NeedsQuorum),
+        "not directly"
+    );
+    ask(&mut c, T + 21, 2, types::SNAPSHOT_DELETED, deletion(5), 10);
+    assert!(!c.deletions.contains_key(&[5; 16]), "waits");
+    // The requester cannot approve its own request.
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 22,
+            types::REQUEST_APPROVED,
+            approve(2),
+            Some(&admin(10))
+        ))
+        .is_err()
+    );
+    c.apply(&entry(
+        &dr(2),
+        T + 23,
+        types::REQUEST_APPROVED,
+        approve(2),
+        Some(&admin(12)),
+    ))
+    .unwrap();
+    assert!(
+        c.deletions.contains_key(&[5; 16]),
+        "requester and one other: at once"
+    );
+    assert!(matches!(
+        c.requests[&[2; 16]].state,
+        RequestState::Executed(_)
+    ));
+}
+
+#[test]
+fn the_slow_track_needs_every_dr_past_the_deadline_and_no_earlier_cancel() {
+    let mut c = three_admins();
+    quorum_on(&mut c, T + 10);
+    let start = T + 20;
+    ask(&mut c, start, 3, types::SNAPSHOT_DELETED, deletion(6), 10);
+    let due = start + 7 * DAY;
+    // Before the deadline a DR saying so does not count.
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            due - 1,
+            types::REQUEST_EXECUTED,
+            executed(3),
+            None
+        ))
+        .is_err()
+    );
+    // Only DR1 past it: DR2, maybe cut off holding a cancel, has not spoken.
+    c.apply(&entry(
+        &dr(1),
+        due,
+        types::REQUEST_EXECUTED,
+        executed(3),
+        None,
+    ))
+    .unwrap();
+    assert!(!c.deletions.contains_key(&[6; 16]));
+    c.apply(&entry(
+        &dr(2),
+        due + 5,
+        types::REQUEST_EXECUTED,
+        executed(3),
+        None,
+    ))
+    .unwrap();
+    assert!(c.deletions.contains_key(&[6; 16]), "every member past it");
+
+    // Cancelled before its deadline: never runs.
+    ask(&mut c, start, 4, types::SNAPSHOT_DELETED, deletion(7), 10);
+    c.apply(&entry(
+        &dr(2),
+        due - 10,
+        types::REQUEST_CANCELLED,
+        cancel(4),
+        Some(&admin(11)),
+    ))
+    .unwrap();
+    for d in [1, 2] {
+        let _ = c.apply(&entry(
+            &dr(d),
+            due + 10,
+            types::REQUEST_EXECUTED,
+            executed(4),
+            None,
+        ));
+    }
+    assert!(!c.deletions.contains_key(&[7; 16]));
+    assert!(matches!(
+        c.requests[&[4; 16]].state,
+        RequestState::Cancelled(_)
+    ));
+
+    // A cancel after the deadline is too late.
+    ask(
+        &mut c,
+        start + 1,
+        5,
+        types::SNAPSHOT_DELETED,
+        deletion(8),
+        10,
+    );
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            due + 100,
+            types::REQUEST_CANCELLED,
+            cancel(5),
+            Some(&admin(11))
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn admins_never_drop_below_three_and_the_target_only_objects() {
+    let mut c = three_admins();
+    quorum_on(&mut c, T + 10);
+    let rm = pb::AdminRemoved {
+        admin_id: id_of(&admin(12)).to_vec(),
+        reason: "r".into(),
+    }
+    .encode_to_vec();
+    ask(&mut c, T + 20, 6, types::ADMIN_REMOVED, rm, 10);
+    // The target may object, but not approve or cancel.
+    let obj = pb::RequestObjected {
+        request_id: vec![6; 16],
+        note: "please no".into(),
+    }
+    .encode_to_vec();
+    c.apply(&entry(
+        &dr(1),
+        T + 21,
+        types::REQUEST_OBJECTED,
+        obj,
+        Some(&admin(12)),
+    ))
+    .unwrap();
+    assert_eq!(c.requests[&[6; 16]].objections.len(), 1);
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 22,
+            types::REQUEST_APPROVED,
+            approve(6),
+            Some(&admin(12))
+        ))
+        .is_err()
+    );
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 23,
+            types::REQUEST_CANCELLED,
+            cancel(6),
+            Some(&admin(12))
+        ))
+        .is_err()
+    );
+    // Approved, but it would leave two admins: refused.
+    c.apply(&entry(
+        &dr(1),
+        T + 24,
+        types::REQUEST_APPROVED,
+        approve(6),
+        Some(&admin(11)),
+    ))
+    .unwrap();
+    assert!(matches!(
+        c.requests[&[6; 16]].state,
+        RequestState::Failed(_)
+    ));
+    assert!(c.is_admin(&id_of(&admin(12))));
+}
+
+#[test]
+fn recovery_key_requests_wait_the_slow_track() {
+    let mut c = three_admins();
+    quorum_on(&mut c, T + 10);
+    ask(
+        &mut c,
+        T + 20,
+        7,
+        types::RECOVERY_KEY_USED,
+        added(&admin(20), "r"),
+        99,
+    );
+    assert!(c.requests[&[7; 16]].slow_only);
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 21,
+            types::REQUEST_APPROVED,
+            approve(7),
+            Some(&admin(11))
+        ))
+        .is_err()
+    );
+    // An admin cannot use the recovery path.
+    let r = request(8, types::RECOVERY_KEY_USED, added(&admin(21), "r"));
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 22,
+            types::REQUEST_CREATED,
+            r,
+            Some(&admin(10))
+        ))
+        .is_err()
+    );
+    let due = T + 20 + 7 * DAY;
+    for d in [1, 2] {
+        c.apply(&entry(
+            &dr(d),
+            due,
+            types::REQUEST_EXECUTED,
+            executed(7),
+            None,
+        ))
+        .unwrap();
+    }
+    assert!(c.is_admin(&id_of(&admin(20))));
+}
+
+#[test]
+fn a_removed_requesters_requests_are_cancelled_and_stale_ones_expire() {
+    let mut c = three_admins();
+    // Outside Quorum mode, requests still work (slow track 7 days).
+    ask(&mut c, T + 20, 9, types::SNAPSHOT_DELETED, deletion(9), 11);
+    let rm = pb::AdminRemoved {
+        admin_id: id_of(&admin(11)).to_vec(),
+        reason: "left".into(),
+    }
+    .encode_to_vec();
+    c.apply(&entry(
+        &dr(1),
+        T + 21,
+        types::ADMIN_REMOVED,
+        rm,
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    assert!(matches!(
+        c.requests[&[9; 16]].state,
+        RequestState::Cancelled(_)
+    ));
+
+    // Nobody acts: it expires after the slow track plus 7 days.
+    ask(
+        &mut c,
+        T + 30,
+        10,
+        types::SNAPSHOT_DELETED,
+        deletion(10),
+        10,
+    );
+    let set = pb::SettingChanged {
+        key: "cluster.links".into(),
+        value: String::new(),
+    };
+    c.apply(&entry(
+        &dr(1),
+        T + 30 + 15 * DAY,
+        types::SETTING_CHANGED,
+        set.encode_to_vec(),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    assert_eq!(c.requests[&[10; 16]].state, RequestState::Expired);
+}
+
+#[test]
+fn a_captured_request_cannot_be_replayed() {
+    let mut c = three_admins();
+    quorum_on(&mut c, T + 10);
+    let e = entry(
+        &dr(1),
+        T + 20,
+        types::REQUEST_CREATED,
+        request(11, types::SNAPSHOT_DELETED, deletion(11)),
+        Some(&admin(10)),
+    );
+    c.apply(&e).unwrap();
+    // The same signed request again, in another DR's log.
+    let mut again = e.clone();
+    again.dr_id = dr(2).node_id();
+    again.hlc.wall_ms += 1;
+    assert!(c.apply(&again).is_err());
+}

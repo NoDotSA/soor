@@ -292,6 +292,13 @@ struct Target {
     /// Sign without asking.
     #[arg(long)]
     yes: bool,
+    /// Submit as a request (Quorum mode: approved by other admins, or
+    /// carried out after the slow track).
+    #[arg(long)]
+    request: bool,
+    /// Why (shown to the other admins with the request).
+    #[arg(long, default_value = "")]
+    reason: String,
 }
 
 #[derive(Subcommand)]
@@ -425,6 +432,56 @@ enum AdminCmd {
         id: String,
         #[arg(long)]
         reason: String,
+    },
+    /// List requests.
+    Requests {
+        #[command(flatten)]
+        to: Target,
+    },
+    /// Approve another admin's request.
+    Approve {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The request ID (hex).
+        #[arg(long)]
+        id: String,
+    },
+    /// Cancel a pending request (before its slow-track deadline).
+    Cancel {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// Object to a request (the admin a removal targets may only do this).
+    Object {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        note: String,
+    },
+    /// Ask to turn Quorum mode on (needs 3 admins and approval) or off.
+    Quorum {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        off: bool,
+        /// Slow-track period, 7 to 30 days.
+        #[arg(long, default_value_t = 7)]
+        slow_track_days: u32,
+        /// Approvals needed (0: the default formula; never below it).
+        #[arg(long, default_value_t = 0)]
+        approvals: u32,
     },
     /// List retention shrinks waiting for approval, or approve one.
     ApproveRetention {
@@ -916,6 +973,14 @@ async fn send(
     setup: &str,
     join: &str,
 ) -> Result<u64, Error> {
+    // As a request, the action becomes its payload.
+    let (kind, payload) = if to.request && !soor_log::entry::types::is_request(kind) {
+        let (id, p) = admin_cli::request(kind, payload, &to.reason)?;
+        println!("request {}", hex::encode(id));
+        (soor_log::entry::types::REQUEST_CREATED, p)
+    } else {
+        (kind, payload)
+    };
     confirm(kind, &payload, to.yes)?;
     let addr = tokio::net::lookup_host(to.dr.as_str())
         .await
@@ -1147,6 +1212,97 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             println!("snapshot deleted");
             Ok(())
         }),
+        AdminCmd::Requests { to } => rt.block_on(async {
+            let addr = tokio::net::lookup_host(to.dr.as_str())
+                .await
+                .map_err(|e| Error::Peer(to.dr.clone(), e.to_string()))?
+                .next()
+                .ok_or_else(|| Error::Peer(to.dr.clone(), "no address".into()))?;
+            let dr_id = hex32(&to.dr_id, "--dr-id must be 64 hex characters")?;
+            let list = admin_cli::Conn::connect(addr, dr_id)
+                .await?
+                .requests()
+                .await?;
+            if list.is_empty() {
+                println!("no requests");
+            }
+            for r in list {
+                println!(
+                    "{} {} - {} (approvals {}/{}{}; reason: {})",
+                    hex::encode(&r.request_id),
+                    r.state,
+                    admin_cli::describe(&r.entry_type, &r.payload),
+                    r.approvals,
+                    r.required,
+                    if r.slow_only { ", slow track only" } else { "" },
+                    r.reason
+                );
+                for o in r.objections {
+                    println!("    objection: {o}");
+                }
+            }
+            Ok(())
+        }),
+        AdminCmd::Approve { to, key, id } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let rid = hex16(&id)?;
+            send(
+                &to,
+                &k,
+                types::REQUEST_APPROVED,
+                admin_cli::approve(&rid),
+                "",
+                "",
+            )
+            .await?;
+            println!("approved");
+            Ok(())
+        }),
+        AdminCmd::Cancel { to, key, id } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let rid = hex16(&id)?;
+            let reason = to.reason.clone();
+            send(
+                &to,
+                &k,
+                types::REQUEST_CANCELLED,
+                admin_cli::cancel(&rid, &reason),
+                "",
+                "",
+            )
+            .await?;
+            println!("cancelled");
+            Ok(())
+        }),
+        AdminCmd::Object { to, key, id, note } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let rid = hex16(&id)?;
+            send(
+                &to,
+                &k,
+                types::REQUEST_OBJECTED,
+                admin_cli::object(&rid, &note),
+                "",
+                "",
+            )
+            .await?;
+            println!("objection recorded");
+            Ok(())
+        }),
+        AdminCmd::Quorum {
+            mut to,
+            key,
+            off,
+            slow_track_days,
+            approvals,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            to.request = true; // always through a request
+            let p = admin_cli::quorum(!off, slow_track_days, approvals);
+            send(&to, &k, types::QUORUM_MODE_CHANGED, p, "", "").await?;
+            println!("requested; other admins approve it with `soor-dr admin approve`");
+            Ok(())
+        }),
         AdminCmd::ApproveRetention { to, key, series } => rt.block_on(async {
             let addr = tokio::net::lookup_host(to.dr.as_str())
                 .await
@@ -1198,4 +1354,11 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             Ok(())
         }),
     }
+}
+
+fn hex16(s: &str) -> Result<[u8; 16], Error> {
+    let mut b = [0u8; 16];
+    hex::decode_to_slice(s.trim(), &mut b)
+        .map_err(|_| Error::Cluster("--id must be 32 hex characters"))?;
+    Ok(b)
 }

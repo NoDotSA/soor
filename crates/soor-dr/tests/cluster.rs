@@ -879,3 +879,150 @@ async fn a_retention_shrink_takes_effect_once_approved() {
     dr2.stop().await;
     dr1.stop().await;
 }
+
+/// Submits `kind` as a request signed by `by`; returns the request ID and
+/// the signed submission (to try replaying it).
+async fn ask(
+    n: &Node,
+    by: &ed25519_dalek::SigningKey,
+    kind: &str,
+    payload: Vec<u8>,
+) -> ([u8; 16], Vec<u8>, Vec<u8>) {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (id, req) = cli::request(kind, payload, "acceptance").unwrap();
+    let sig = cli::sign(by, types::REQUEST_CREATED, vec![], &req).unwrap();
+    control(n)
+        .await
+        .submit(
+            types::REQUEST_CREATED,
+            req.clone(),
+            vec![sig.clone()],
+            "",
+            "",
+        )
+        .await
+        .unwrap();
+    (id, req, sig)
+}
+
+async fn approve_as(
+    n: &Node,
+    by: &ed25519_dalek::SigningKey,
+    id: &[u8; 16],
+) -> Result<u64, soor_dr::Error> {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let p = cli::approve(id);
+    let sig = cli::sign(by, types::REQUEST_APPROVED, vec![], &p).unwrap();
+    control(n)
+        .await
+        .submit(types::REQUEST_APPROVED, p, vec![sig], "", "")
+        .await
+}
+
+async fn request_state(n: &Node, id: &[u8; 16]) -> String {
+    control(n)
+        .await
+        .requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == id.to_vec())
+        .map(|r| r.state)
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quorum_mode_acceptance() {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (dr1, dr2) = with_admin().await;
+    let (a, b, c) = (admin_key(1), admin_key(2), admin_key(3));
+    for (k, name) in [(&b, "b"), (&c, "c")] {
+        let add = cli::admin_added(&k.verifying_key().to_bytes(), name);
+        let sig = cli::sign(&a, types::ADMIN_ADDED, vec![], &add).unwrap();
+        control(&dr1)
+            .await
+            .submit(types::ADMIN_ADDED, add, vec![sig], "", "")
+            .await
+            .unwrap();
+    }
+    // Quorum mode on: proposed by A, approved by B.
+    let (q, _, _) = ask(
+        &dr1,
+        &a,
+        types::QUORUM_MODE_CHANGED,
+        cli::quorum(true, 7, 0),
+    )
+    .await;
+    approve_as(&dr1, &b, &q).await.unwrap();
+    assert_eq!(request_state(&dr1, &q).await, "executed");
+
+    // A snapshot on both DRs.
+    commit_on(&dr1, 0x81, 700, None).await;
+    wait_until("DR2 to replicate", async || has(&dr2, 0x81).await).await;
+
+    // One admin's deletion waits for the slow track...
+    let del = cli::snapshot_deleted(&[0x81; 16], "customer request");
+    let sig = cli::sign(&a, types::SNAPSHOT_DELETED, vec![], &del).unwrap();
+    assert!(
+        control(&dr1)
+            .await
+            .submit(types::SNAPSHOT_DELETED, del.clone(), vec![sig], "", "")
+            .await
+            .is_err(),
+        "not directly in Quorum mode"
+    );
+    let (r, req, sig) = ask(&dr1, &a, types::SNAPSHOT_DELETED, del).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(request_state(&dr1, &r).await, "pending");
+    assert!(has(&dr1, 0x81).await && has(&dr2, 0x81).await);
+
+    // ...a captured signed request cannot be replayed, through either DR...
+    for n in [&dr1, &dr2] {
+        assert!(
+            control(n)
+                .await
+                .submit(
+                    types::REQUEST_CREATED,
+                    req.clone(),
+                    vec![sig.clone()],
+                    "",
+                    ""
+                )
+                .await
+                .is_err()
+        );
+    }
+    // ...the requester cannot approve it; one other admin's approval runs it.
+    assert!(approve_as(&dr1, &a, &r).await.is_err());
+    approve_as(&dr2, &c, &r).await.unwrap();
+    wait_until("both DRs to delete", async || {
+        !has(&dr1, 0x81).await && !has(&dr2, 0x81).await
+    })
+    .await;
+
+    // Removing an admin below three is refused.
+    let rm = cli::admin_removed(
+        &soor_auth::action::admin_id(&c.verifying_key().to_bytes()),
+        "x",
+    );
+    let (r, _, _) = ask(&dr1, &a, types::ADMIN_REMOVED, rm).await;
+    approve_as(&dr1, &b, &r).await.unwrap();
+    assert!(request_state(&dr1, &r).await.starts_with("failed"));
+    assert_eq!(
+        dr1.admin()
+            .await
+            .status()
+            .await
+            .unwrap()
+            .admins
+            .iter()
+            .filter(|x| !x.removed)
+            .count(),
+        3
+    );
+    dr2.stop().await;
+    dr1.stop().await;
+}

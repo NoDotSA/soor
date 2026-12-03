@@ -75,6 +75,54 @@ pub struct Cluster {
     /// When an admin turned a DR's immutability off (effective after the
     /// slow-track period).
     pub immutable_off: BTreeMap<[u8; 32], Hlc>,
+    /// Quorum mode, when on.
+    pub quorum: Option<Quorum>,
+    /// Requests, by ID.
+    pub requests: BTreeMap<[u8; 16], Request>,
+    /// While a request is carried out: its requester (no new signature is
+    /// needed for its action).
+    executing: Option<[u8; 32]>,
+}
+
+/// Quorum mode settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quorum {
+    pub slow_track_ms: u64,
+    /// Never below the default formula.
+    pub required_approvals: u32,
+}
+
+/// Where a request stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestState {
+    Pending,
+    Executed(Hlc),
+    Cancelled(Hlc),
+    Expired,
+    /// Approved or due, but its action no longer applies.
+    Failed(String),
+}
+
+/// A request to carry out an action once approved or after the slow track.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub id: [u8; 16],
+    pub requester: [u8; 32],
+    pub kind: String,
+    pub payload: Vec<u8>,
+    pub reason: String,
+    /// The admin it would remove, who may object but not vote or cancel.
+    pub target: Option<[u8; 32]>,
+    pub created: Hlc,
+    pub deadline_ms: u64,
+    pub expires_ms: u64,
+    /// Made with the recovery key: slow track only.
+    pub slow_only: bool,
+    pub approvals: HashSet<[u8; 32]>,
+    pub objections: Vec<([u8; 32], String)>,
+    /// DRs whose clock passed the deadline (they wrote RequestExecuted).
+    pub past_deadline: HashSet<[u8; 32]>,
+    pub state: RequestState,
 }
 
 /// What an applied signature used (recorded by the fold).
@@ -101,6 +149,12 @@ pub enum Refused {
     Duplicate,
     #[error("the cluster cannot be left without admins")]
     LastAdmin,
+    #[error("in Quorum mode this needs an approved request")]
+    NeedsQuorum,
+    #[error("Quorum mode needs at least 3 admins")]
+    TooFewAdmins,
+    #[error("no such pending request, or not allowed on it")]
+    BadRequest,
     #[error("malformed control entry")]
     Malformed,
 }
@@ -169,7 +223,7 @@ impl Cluster {
             && !self
                 .immutable_off
                 .get(node)
-                .is_some_and(|h| now_ms >= h.wall_ms.saturating_add(SLOW_TRACK_MS))
+                .is_some_and(|h| now_ms >= h.wall_ms.saturating_add(self.slow_track_ms()))
     }
 
     /// Current admins.
@@ -198,6 +252,16 @@ impl Cluster {
     /// The admin (or key) that authorised `e`, checking every rule of the
     /// fold; records the action as applied by the caller on success.
     fn authorised(&self, e: &Entry, by: By<'_>) -> Result<([u8; 32], Used), Refused> {
+        if let Some(requester) = self.executing {
+            return Ok((
+                requester,
+                Used {
+                    hash: *blake3::hash(&e.payload).as_bytes(),
+                    nonce: (requester, [0; 16]),
+                    counter: None,
+                },
+            ));
+        }
         let mut duplicate = false;
         for raw in &e.admin_sigs {
             let Ok(a) = AdminAssertion::decode(raw.as_slice()) else {
@@ -307,8 +371,36 @@ impl Cluster {
     }
 
     /// Applies one entry; entries must come in HLC order. Entries of other
-    /// types are ignored.
+    /// types are ignored. Afterwards, requests that became due run.
     pub fn apply(&mut self, e: &Entry) -> Result<(), Refused> {
+        let r = self.apply_one(e);
+        self.settle(e);
+        r
+    }
+
+    fn apply_one(&mut self, e: &Entry) -> Result<(), Refused> {
+        match e.kind.as_str() {
+            types::REQUEST_CREATED
+            | types::REQUEST_APPROVED
+            | types::REQUEST_CANCELLED
+            | types::REQUEST_OBJECTED
+            | types::REQUEST_EXECUTED => return self.apply_request(e),
+            // Only through a request.
+            types::QUORUM_MODE_CHANGED if self.executing.is_none() => {
+                return Err(Refused::NeedsQuorum);
+            }
+            k if self.executing.is_none()
+                && self.quorum.is_some()
+                && self.is_quorum_action(k, &e.payload) =>
+            {
+                return Err(Refused::NeedsQuorum);
+            }
+            _ => {}
+        }
+        self.apply_direct(e)
+    }
+
+    fn apply_direct(&mut self, e: &Entry) -> Result<(), Refused> {
         match e.kind.as_str() {
             types::CLUSTER_GENESIS => {
                 if self.cluster_id.is_some() {
@@ -451,7 +543,8 @@ impl Cluster {
                     .map_err(|_| Refused::Malformed)?;
                 let id = key32(&r.admin_id)?;
                 let used = self.authorised(e, By::Admin)?.1;
-                if self.is_admin(&id) && self.current_admins().count() <= 1 {
+                let floor = if self.quorum.is_some() { 3 } else { 1 };
+                if self.is_admin(&id) && self.current_admins().count() <= floor {
                     return Err(Refused::LastAdmin);
                 }
                 self.record(Some(used));
@@ -542,7 +635,265 @@ impl Cluster {
                 self.recovery_key = Some(pk);
                 Ok(())
             }
+            types::QUORUM_MODE_CHANGED => {
+                let q = pb::QuorumModeChanged::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                if q.enabled {
+                    if !(7..=30).contains(&q.slow_track_days) {
+                        return Err(Refused::Malformed);
+                    }
+                    if self.current_admins().count() < 3 {
+                        return Err(Refused::TooFewAdmins);
+                    }
+                    self.quorum = Some(Quorum {
+                        slow_track_ms: u64::from(q.slow_track_days) * 86_400_000,
+                        required_approvals: q.required_approvals,
+                    });
+                } else {
+                    self.quorum = None;
+                }
+                Ok(())
+            }
             _ => Ok(()),
+        }
+    }
+
+    /// The slow-track period in force.
+    pub fn slow_track_ms(&self) -> u64 {
+        self.quorum.map_or(SLOW_TRACK_MS, |q| q.slow_track_ms)
+    }
+
+    /// Approvals a request needs from admins other than its requester:
+    /// max(1, admins / 2), at least 2 with 4 or more admins, never below
+    /// the configured number.
+    pub fn required_approvals(&self) -> usize {
+        let admins = self.current_admins().count();
+        let mut n = (admins / 2).max(1);
+        if admins >= 4 {
+            n = n.max(2);
+        }
+        let configured = self.quorum.map_or(0, |q| q.required_approvals as usize);
+        n.max(configured)
+    }
+
+    /// Whether `kind` (with `payload`) needs a request in Quorum mode.
+    pub fn is_quorum_action(&self, kind: &str, payload: &[u8]) -> bool {
+        use types::settings;
+        match kind {
+            types::SNAPSHOT_DELETED
+            | types::RETENTION_SHRINK_APPROVED
+            | types::ADMIN_ADDED
+            | types::ADMIN_REMOVED
+            | types::DR_REMOVED
+            | types::RECOVERY_KEY_USED
+            | types::RECOVERY_KEY_ROTATED
+            | types::QUORUM_MODE_CHANGED => true,
+            types::SETTING_CHANGED => {
+                pb::SettingChanged::decode(payload).is_ok_and(|s| match s.key.as_str() {
+                    settings::TIME_ZONE | settings::FORMATS => true,
+                    settings::CLEANUP_GRACE_HOURS => {
+                        let cur = self
+                            .settings
+                            .get(settings::CLEANUP_GRACE_HOURS)
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(48);
+                        s.value.parse::<u64>().map_or(true, |v| v < cur)
+                    }
+                    k => k.ends_with(settings::IMMUTABLE_SUFFIX),
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// The admin an action would remove (who may not vote on it).
+    fn target_of(kind: &str, payload: &[u8]) -> Option<[u8; 32]> {
+        (kind == types::ADMIN_REMOVED)
+            .then(|| pb::AdminRemoved::decode(payload).ok())
+            .flatten()
+            .and_then(|r| r.admin_id.as_slice().try_into().ok())
+    }
+
+    fn request_id(b: &[u8]) -> Result<[u8; 16], Refused> {
+        b.try_into().map_err(|_| Refused::Malformed)
+    }
+
+    fn apply_request(&mut self, e: &Entry) -> Result<(), Refused> {
+        match e.kind.as_str() {
+            types::REQUEST_CREATED => {
+                let r = pb::RequestCreated::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let id = Self::request_id(&r.request_id)?;
+                if self.requests.contains_key(&id) || types::is_request(&r.entry_type) {
+                    return Err(Refused::BadRequest);
+                }
+                // The recovery key may only ask to add an admin.
+                let (requester, used, slow_only) = match self.authorised(e, By::Admin) {
+                    Ok((who, used)) => (who, used, false),
+                    Err(err) => {
+                        let rk = self.recovery_key.ok_or(err.clone())?;
+                        if r.entry_type != types::RECOVERY_KEY_USED {
+                            return Err(err);
+                        }
+                        let (who, used) = self.authorised(e, By::Key(&rk))?;
+                        (who, used, true)
+                    }
+                };
+                if !slow_only && r.entry_type == types::RECOVERY_KEY_USED {
+                    return Err(Refused::BadRequest);
+                }
+                self.record(Some(used));
+                let period = self.slow_track_ms();
+                let deadline_ms = e.hlc.wall_ms.saturating_add(period);
+                self.requests.insert(
+                    id,
+                    Request {
+                        id,
+                        requester,
+                        target: Self::target_of(&r.entry_type, &r.payload),
+                        kind: r.entry_type,
+                        payload: r.payload,
+                        reason: r.reason,
+                        created: e.hlc,
+                        deadline_ms,
+                        expires_ms: deadline_ms.saturating_add(7 * 86_400_000),
+                        slow_only,
+                        approvals: HashSet::new(),
+                        objections: Vec::new(),
+                        past_deadline: HashSet::new(),
+                        state: RequestState::Pending,
+                    },
+                );
+                Ok(())
+            }
+            types::REQUEST_APPROVED | types::REQUEST_CANCELLED | types::REQUEST_OBJECTED => {
+                let (id, note) = match e.kind.as_str() {
+                    types::REQUEST_APPROVED => {
+                        let r = pb::RequestApproved::decode(e.payload.as_slice())
+                            .map_err(|_| Refused::Malformed)?;
+                        (r.request_id, String::new())
+                    }
+                    types::REQUEST_CANCELLED => {
+                        let r = pb::RequestCancelled::decode(e.payload.as_slice())
+                            .map_err(|_| Refused::Malformed)?;
+                        (r.request_id, r.reason)
+                    }
+                    _ => {
+                        let r = pb::RequestObjected::decode(e.payload.as_slice())
+                            .map_err(|_| Refused::Malformed)?;
+                        (r.request_id, r.note)
+                    }
+                };
+                let id = Self::request_id(&id)?;
+                // The target of an admin removal is no longer a voter but
+                // may still object.
+                let (who, used) = match self.authorised(e, By::Admin) {
+                    Ok(x) => x,
+                    Err(_) if e.kind == types::REQUEST_OBJECTED => {
+                        let target = self.requests.get(&id).and_then(|r| r.target);
+                        let t = target.ok_or(Refused::NeedsAdmin)?;
+                        let pk = self
+                            .admins
+                            .get(&t)
+                            .and_then(|a| a.public_key)
+                            .ok_or(Refused::NeedsAdmin)?;
+                        self.authorised(e, By::Key(&pk))?
+                    }
+                    Err(err) => return Err(err),
+                };
+                let req = self.requests.get_mut(&id).ok_or(Refused::BadRequest)?;
+                if req.state != RequestState::Pending {
+                    return Err(Refused::BadRequest);
+                }
+                match e.kind.as_str() {
+                    types::REQUEST_APPROVED => {
+                        if who == req.requester || Some(who) == req.target || req.slow_only {
+                            return Err(Refused::BadRequest);
+                        }
+                        req.approvals.insert(who);
+                    }
+                    types::REQUEST_CANCELLED => {
+                        // Too late once the deadline passed; never by the
+                        // admin the request would remove.
+                        if Some(who) == req.target || e.hlc.wall_ms >= req.deadline_ms {
+                            return Err(Refused::BadRequest);
+                        }
+                        req.state = RequestState::Cancelled(e.hlc);
+                        let _ = note;
+                    }
+                    _ => req.objections.push((who, note)),
+                }
+                self.record(Some(used));
+                Ok(())
+            }
+            _ => {
+                // RequestExecuted: a member DR's clock passed the deadline.
+                let r = pb::RequestExecuted::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let id = Self::request_id(&r.request_id)?;
+                if !self.is_member(&e.dr_id) {
+                    return Err(Refused::NotAMember);
+                }
+                let req = self.requests.get_mut(&id).ok_or(Refused::BadRequest)?;
+                if e.hlc.wall_ms < req.deadline_ms {
+                    return Err(Refused::BadRequest);
+                }
+                req.past_deadline.insert(e.dr_id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs requests that became due, and expires stale ones.
+    fn settle(&mut self, e: &Entry) {
+        let required = self.required_approvals();
+        let admins: HashSet<[u8; 32]> = self.current_admins().map(|a| a.id).collect();
+        let members: HashSet<[u8; 32]> = self.current().map(|m| m.node).collect();
+        let mut due = Vec::new();
+        for (id, r) in &mut self.requests {
+            if r.state != RequestState::Pending {
+                continue;
+            }
+            if !admins.contains(&r.requester) && !r.slow_only {
+                // Its requester was removed.
+                r.state = RequestState::Cancelled(e.hlc);
+                continue;
+            }
+            let votes = r
+                .approvals
+                .iter()
+                .filter(|a| admins.contains(*a) && **a != r.requester && Some(**a) != r.target)
+                .count();
+            let fast = !r.slow_only && votes >= required;
+            let slow = r.kind != types::QUORUM_MODE_CHANGED || self.quorum.is_some();
+            let slow = slow && !members.is_empty() && members.is_subset(&r.past_deadline);
+            if fast || slow {
+                due.push(*id);
+            } else if e.hlc.wall_ms >= r.expires_ms {
+                r.state = RequestState::Expired;
+            }
+        }
+        for id in due {
+            let Some(r) = self.requests.get(&id).cloned() else {
+                continue;
+            };
+            let inner = Entry {
+                dr_id: e.dr_id,
+                seq: e.seq,
+                hlc: e.hlc,
+                kind: r.kind.clone(),
+                payload: r.payload.clone(),
+                admin_sigs: Vec::new(),
+            };
+            self.executing = Some(r.requester);
+            let outcome = self.apply_direct(&inner);
+            self.executing = None;
+            if let Some(req) = self.requests.get_mut(&id) {
+                req.state = match outcome {
+                    Ok(()) => RequestState::Executed(e.hlc),
+                    Err(err) => RequestState::Failed(err.to_string()),
+                };
+            }
         }
     }
 

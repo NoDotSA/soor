@@ -55,7 +55,24 @@ service Control {
   rpc PendingJoin(PendingJoinReq) returns (PendingJoinResp);
   // Retention shrinks agents asked for, waiting for an admin.
   rpc PendingShrinks(PendingShrinksReq) returns (PendingShrinksResp);
+  // Requests (Quorum mode and slow-track actions), newest first.
+  rpc Requests(RequestsReq) returns (RequestsResp);
 }
+message RequestsReq {}
+message RequestInfo {
+  bytes request_id = 1;
+  string entry_type = 2;
+  bytes payload = 3;
+  string reason = 4;
+  bytes requester = 5;
+  string state = 6;                // pending, executed, cancelled, expired, failed: ...
+  uint32 approvals = 7;
+  uint32 required = 8;
+  uint64 deadline_ms = 9;
+  repeated string objections = 10;
+  bool slow_only = 11;
+}
+message RequestsResp { repeated RequestInfo requests = 1; }
 message PendingShrinksReq {}
 message PendingShrink {
   bytes agent = 1;

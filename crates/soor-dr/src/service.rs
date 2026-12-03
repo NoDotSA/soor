@@ -189,6 +189,7 @@ impl Dr {
         let snapshot_at = Arc::clone(&self.snapshot_at);
         let needs_repair = Arc::clone(&self.needs_repair);
         let links = Arc::clone(&self.links);
+        let refusing = self.refusing_agents();
         let pull_now = Arc::clone(&self.pull_now);
         self.with_store(move |s, now| {
             let changed = s.refresh_disks(now).map_err(store_status)?;
@@ -255,6 +256,34 @@ impl Dr {
                 tracing::error!(problem = %p, "an admin setting could not be applied");
             }
             s.apply_admin_deletions(now).map_err(store_status)?;
+            // Slow track: say so once this DR's clock passed a pending
+            // request's deadline (not while catching up with its peers).
+            if !refusing {
+                let me = key.node_id();
+                let due: Vec<[u8; 16]> = s
+                    .cluster()
+                    .map_err(store_status)?
+                    .requests
+                    .values()
+                    .filter(|r| {
+                        r.state == soor_log::cluster::RequestState::Pending
+                            && now >= r.deadline_ms
+                            && !r.past_deadline.contains(&me)
+                    })
+                    .map(|r| r.id)
+                    .collect();
+                for id in due {
+                    let e = soor_log::pb::RequestExecuted {
+                        request_id: id.to_vec(),
+                    };
+                    s.append_log(
+                        soor_log::entry::types::REQUEST_EXECUTED,
+                        prost::Message::encode_to_vec(&e),
+                        now,
+                    )
+                    .map_err(store_status)?;
+                }
+            }
             if let Some(text) = s
                 .cluster()
                 .map_err(store_status)?

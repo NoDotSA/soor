@@ -12,7 +12,7 @@ use soor_core::catalogue::pb::NodeId;
 use soor_log::entry::types;
 use soor_log::pb;
 use soor_proto::v1::control_client::ControlClient;
-use soor_proto::v1::{PendingJoinReq, PendingShrinksReq, SubmitReq};
+use soor_proto::v1::{PendingJoinReq, PendingShrinksReq, RequestsReq, SubmitReq};
 use tonic::transport::Channel;
 
 use crate::Error;
@@ -78,6 +78,16 @@ impl Conn {
 }
 
 impl Conn {
+    /// Every request the DR knows.
+    pub async fn requests(&mut self) -> Result<Vec<soor_proto::v1::RequestInfo>, Error> {
+        let r = self
+            .client
+            .requests(RequestsReq {})
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?;
+        Ok(r.into_inner().requests)
+    }
+
     /// Retention shrinks waiting for an admin.
     pub async fn pending_shrinks(&mut self) -> Result<Vec<soor_proto::v1::PendingShrink>, Error> {
         let r = self
@@ -87,6 +97,52 @@ impl Conn {
             .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?;
         Ok(r.into_inner().shrinks)
     }
+}
+
+/// Wraps an action into a request; returns its ID and payload.
+pub fn request(kind: &str, payload: Vec<u8>, reason: &str) -> Result<([u8; 16], Vec<u8>), Error> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::Cluster("random source failed"))?;
+    let p = pb::RequestCreated {
+        request_id: id.to_vec(),
+        entry_type: kind.to_owned(),
+        payload,
+        reason: reason.to_owned(),
+    }
+    .encode_to_vec();
+    Ok((id, p))
+}
+
+pub fn approve(id: &[u8; 16]) -> Vec<u8> {
+    pb::RequestApproved {
+        request_id: id.to_vec(),
+    }
+    .encode_to_vec()
+}
+
+pub fn cancel(id: &[u8; 16], reason: &str) -> Vec<u8> {
+    pb::RequestCancelled {
+        request_id: id.to_vec(),
+        reason: reason.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub fn object(id: &[u8; 16], note: &str) -> Vec<u8> {
+    pb::RequestObjected {
+        request_id: id.to_vec(),
+        note: note.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub fn quorum(enabled: bool, slow_track_days: u32, required_approvals: u32) -> Vec<u8> {
+    pb::QuorumModeChanged {
+        enabled,
+        slow_track_days,
+        required_approvals,
+    }
+    .encode_to_vec()
 }
 
 pub fn setting(key: &str, value: &str) -> Vec<u8> {
@@ -227,6 +283,47 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
             },
         ),
         types::RECOVERY_KEY_ROTATED => "replace the recovery admin key".into(),
+        types::REQUEST_CREATED => pb::RequestCreated::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |r| {
+                format!(
+                    "request {} to {} (reason: {})",
+                    hex::encode(&r.request_id),
+                    describe(&r.entry_type, &r.payload),
+                    r.reason
+                )
+            },
+        ),
+        types::REQUEST_APPROVED => pb::RequestApproved::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |r| format!("approve request {}", hex::encode(&r.request_id)),
+        ),
+        types::REQUEST_CANCELLED => pb::RequestCancelled::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |r| format!("cancel request {} ({})", hex::encode(&r.request_id), r.reason),
+        ),
+        types::REQUEST_OBJECTED => pb::RequestObjected::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |r| format!("object to request {}: {}", hex::encode(&r.request_id), r.note),
+        ),
+        types::QUORUM_MODE_CHANGED => pb::QuorumModeChanged::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |q| {
+                if q.enabled {
+                    format!(
+                        "turn Quorum mode on (slow track {} days, approvals {})",
+                        q.slow_track_days,
+                        if q.required_approvals == 0 {
+                            "default".to_owned()
+                        } else {
+                            q.required_approvals.to_string()
+                        }
+                    )
+                } else {
+                    "turn Quorum mode off".into()
+                }
+            },
+        ),
         types::SETTING_CHANGED => pb::SettingChanged::decode(payload).map_or_else(
             |_| "malformed".into(),
             |p| format!("set {} = {}", p.key, p.value),
