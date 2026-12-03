@@ -335,7 +335,9 @@ impl Run<'_> {
     async fn group(&self, dr: &mut Dr, group: &Group<'_>) -> Result<GroupReport, Error> {
         let (priority, folders) = (group.priority, &group.folders);
         let policy = group.retention.policy();
-        let series = self.ring.series_id(&self.node, priority.byte(), &policy);
+        // A successor continues its predecessor's series.
+        let lineage = self.state.lineage()?.unwrap_or(self.node);
+        let series = self.ring.series_id(&lineage, priority.byte(), &policy);
         let started_ms = client::now_ms();
         let session = self.open_session(dr, priority, &series).await?;
         let mut previous = self.db.load_cache(&series)?;

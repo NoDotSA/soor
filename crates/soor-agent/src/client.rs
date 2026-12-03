@@ -97,6 +97,13 @@ impl Identity {
         }
     }
 
+    /// The node's public key (zeros for a development identity).
+    pub fn public_key(&self) -> [u8; 32] {
+        self.key
+            .as_ref()
+            .map_or([0; 32], |k| k.verifying_key().to_bytes())
+    }
+
     /// Whether DRs are reached over TLS.
     pub fn is_tls(&self) -> bool {
         matches!(self.trust, Trust::Cluster(_))

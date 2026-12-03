@@ -57,7 +57,12 @@ service Enrollment {
   // Once approved, issues (or returns) the agent's certificate.
   rpc EnrollStatus(EnrollStatusReq) returns (EnrollStatusResp);
 }
-message EnrollReq { string hostname = 1; }
+message EnrollReq {
+  string hostname = 1;
+  // With an enrollment token: approved at once, no code.
+  bytes token_id = 2;
+  bytes token_signature = 3;       // the token key's signature over the agent's public key
+}
 message EnrollResp { uint64 expires_ms = 1; }
 message EnrollStatusReq {}
 message EnrollStatusResp {
@@ -66,6 +71,7 @@ message EnrollStatusResp {
   bytes certificate = 2;           // APPROVED: the agent's certificate, DER
   bytes intermediate = 3;          // APPROVED: the issuing DR's intermediate, DER
   bytes root = 4;                  // APPROVED: the cluster root, DER
+  NodeId lineage = 5;              // APPROVED: the first agent of its line (series IDs use it)
 }
 
 service Backup {

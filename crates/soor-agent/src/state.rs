@@ -17,6 +17,9 @@ pub const CERTIFICATE: &str = "node.crt";
 pub const INTERMEDIATE: &str = "issuer.crt";
 /// DRs the cluster removed (node IDs, one hex per line): never trusted.
 pub const REMOVED_DRS: &str = "removed-drs";
+/// The first agent of this machine's line, when it succeeded another
+/// (64 hex characters).
+pub const LINEAGE: &str = "lineage";
 
 pub struct StateDir {
     path: PathBuf,
@@ -113,6 +116,27 @@ impl StateDir {
             std::fs::rename(&tmp, &p).map_err(|e| Error::Io(p, e))?;
         }
         Ok(())
+    }
+
+    /// The lineage this agent's series belong to, if it succeeded another.
+    pub fn lineage(&self) -> Result<Option<[u8; 32]>, Error> {
+        let p = self.path.join(LINEAGE);
+        if !p.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&p).map_err(|e| Error::Io(p.clone(), e))?;
+        let mut id = [0u8; 32];
+        hex::decode_to_slice(text.trim(), &mut id)
+            .map_err(|_| Error::Io(p, std::io::Error::other("malformed lineage file")))?;
+        Ok(Some(id))
+    }
+
+    /// Records the lineage (as the DR reported it at enrollment).
+    pub fn set_lineage(&self, lineage: &[u8; 32]) -> Result<(), Error> {
+        let p = self.path.join(LINEAGE);
+        let tmp = self.path.join(format!("{LINEAGE}.tmp"));
+        std::fs::write(&tmp, hex::encode(lineage)).map_err(|e| Error::Io(tmp.clone(), e))?;
+        std::fs::rename(&tmp, &p).map_err(|e| Error::Io(p, e))
     }
 
     /// DRs this agent learned were removed.

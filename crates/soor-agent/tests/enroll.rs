@@ -345,3 +345,96 @@ fn agents_learn_removed_drs_and_refuse_them() {
     let (code, _) = a.run(&["init", "--silent"]);
     assert_ne!(code, 0);
 }
+
+#[test]
+fn an_enrollment_token_approves_up_to_its_limit() {
+    let c = Cluster::start();
+    let t = soor_auth::token::Token::generate().unwrap();
+    let created = soor_log::pb::EnrollmentTokenCreated {
+        token_id: t.id.to_vec(),
+        public_key: t.public_key().to_vec(),
+        max_uses: 1,
+        expires_ms: soor_agent::client::now_ms() + 3_600_000,
+        default_settings: vec![],
+        name: "rollout".into(),
+    };
+    c.submit(types::ENROLLMENT_TOKEN_CREATED, created.encode_to_vec(), "");
+    let token = t.encode();
+    let a = Agent::new(&c, &c.fingerprint());
+    a.init();
+    let (code, out) = a.run(&["enroll", "--token", token.as_str()]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("approved with the enrollment token"), "{out}");
+    let (code, out) = a.run(&["backup"]);
+    assert_eq!(code, 0, "{out}");
+    // Used up.
+    let b = Agent::new(&c, &c.fingerprint());
+    b.init();
+    let (code, _) = b.run(&["enroll", "--token", token.as_str()]);
+    assert_ne!(code, 0);
+    // A malformed or foreign token.
+    let (code, _) = b.run(&["enroll", "--token", "soortk1-AAAA"]);
+    assert_ne!(code, 0);
+    let foreign = soor_auth::token::Token::generate().unwrap().encode();
+    let (code, _) = b.run(&["enroll", "--token", foreign.as_str()]);
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn a_successor_takes_over_the_snapshots_and_series_of_the_old_machine() {
+    let c = Cluster::start();
+    // The old machine, enrolled and backed up.
+    let old = Agent::new(&c, &c.fingerprint());
+    old.init();
+    let code = old.enroll();
+    let p = c.pending(&code).unwrap();
+    c.submit(types::AGENT_APPROVED, p[0].clone(), "");
+    assert_eq!(old.run(&["enroll", "--no-wait"]).0, 0);
+    let (code, out) = old.run(&["backup"]);
+    assert_eq!(code, 0, "{out}");
+    let old_state = soor_agent::state::StateDir::open(&old.dir.path().join("state")).unwrap();
+    let old_node = old_state.node_key().unwrap().node_id();
+    // The new machine shares the master key and enrolls; the admin approves
+    // it as the successor.
+    let new = Agent::new(&c, &c.fingerprint());
+    let (code, out) = new.run(&["init", "--silent"]);
+    assert_eq!(code, 0, "{out}");
+    let key = old.dir.path().join("state").join("master.key");
+    let (code, out) = new.run(&["key", "import", "--from", key.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    let code = new.enroll();
+    let p = c.pending(&code).unwrap();
+    let a = soor_log::pb::AgentApproved::decode(p[0].as_slice()).unwrap();
+    let s = soor_log::pb::AgentSucceeded {
+        old_node: Some(soor_core::catalogue::pb::NodeId {
+            id: old_node.to_vec(),
+        }),
+        node: a.node,
+        public_key: a.public_key,
+        hostname: a.hostname,
+        reason: "replaced".into(),
+    };
+    c.submit(types::AGENT_SUCCEEDED, s.encode_to_vec(), "");
+    let (code, out) = new.run(&["enroll", "--no-wait"]);
+    assert_eq!(code, 0, "{out}");
+    let new_state = soor_agent::state::StateDir::open(&new.dir.path().join("state")).unwrap();
+    assert_eq!(new_state.lineage().unwrap(), Some(old_node));
+    // It sees the old machine's snapshot, and its own backup continues
+    // the same series.
+    let (code, out) = new.run(&["snapshots"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let (code, out) = new.run(&["backup"]);
+    assert_eq!(code, 0, "{out}");
+    let snaps =
+        c.rt.block_on(c.dr.with_store(|s, _| {
+            s.list_snapshots(None)
+                .map_err(|e| tonic::Status::internal(e.to_string()))
+        }))
+        .unwrap();
+    assert_eq!(snaps.len(), 2);
+    assert_eq!(snaps[0].series_id, snaps[1].series_id);
+    // The old machine is revoked.
+    let (code, _) = old.run(&["snapshots"]);
+    assert_ne!(code, 0);
+}

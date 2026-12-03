@@ -173,19 +173,27 @@ impl Store {
         series: [u8; 16],
         now_ms: u64,
     ) -> Result<Vec<[u8; 16]>, Error> {
+        // A series belongs to the agent's lineage: a successor's snapshots
+        // and its predecessors' are pruned together.
+        let cluster = self.cluster()?;
+        let lineage = cluster.lineage_of(&agent);
+        let members = cluster.lineage_members(&lineage);
         let mut snaps: Vec<SnapshotMeta> = self
-            .list_snapshots(Some(agent))?
+            .list_snapshots(None)?
             .into_iter()
-            .filter(|m| m.series_id == series)
+            .filter(|m| m.series_id == series && members.contains(&m.agent))
             .collect();
         snaps.sort_by_key(|m| std::cmp::Reverse(m.committed_at));
         let Some(newest) = snaps.first() else {
             return Ok(Vec::new());
         };
-        let policy = self.series_policy(&agent, &series, newest.retention)?;
+        let policy = self.series_policy(&lineage, &series, newest.retention)?;
+        // A retired agent whose snapshots are kept until an admin decides.
+        let kept = cluster.kept_agents().contains(&newest.agent);
         if !self.cfg.cleanup
+            || kept
             || self.manifests_missing()?
-            || self.cluster()?.is_immutable(&self.node, now_ms)
+            || cluster.is_immutable(&self.node, now_ms)
         {
             return Ok(Vec::new());
         }

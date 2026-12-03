@@ -935,8 +935,17 @@ impl Backup for Dr {
                 "agents list only their own snapshots",
             ));
         }
+        // The agent's own snapshots and those of the agents it succeeded.
         let list = self
-            .with_store(move |s, _| s.list_snapshots(Some(agent)).map_err(store_status))
+            .with_store(move |s, _| {
+                let c = s.cluster().map_err(store_status)?;
+                let members = c.lineage_members(&c.lineage_of(&agent));
+                Ok(s.list_snapshots(None)
+                    .map_err(store_status)?
+                    .into_iter()
+                    .filter(|m| members.contains(&m.agent))
+                    .collect::<Vec<_>>())
+            })
             .await?;
         Ok(Response::new(ListSnapshotsResp {
             snapshots: list.into_iter().map(snapshot_info).collect(),

@@ -52,6 +52,9 @@ enum Cmd {
         /// the certificate after approval.
         #[arg(long)]
         no_wait: bool,
+        /// An enrollment token from an admin: approved at once, no code.
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Back up now: one snapshot per priority group, high first.
     Backup {
@@ -209,7 +212,11 @@ where
         }
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
         Cmd::Key { cmd } => finish(key(cmd, out)),
-        Cmd::Enroll { config, no_wait } => finish(enroll(config.as_deref(), !no_wait, out)),
+        Cmd::Enroll {
+            config,
+            no_wait,
+            token,
+        } => finish(enroll(config.as_deref(), !no_wait, token.as_deref(), out)),
         Cmd::Backup { config, only } => finish(backup(config.as_deref(), &only, out)),
         Cmd::Snapshots { config } => finish(snapshots(config.as_deref(), out)),
         Cmd::Run { config } => finish(run_daemon(config.as_deref())),
@@ -305,10 +312,15 @@ fn init(
     Ok(())
 }
 
-fn enroll(path: Option<&Path>, wait: bool, out: &mut dyn Write) -> Result<(), Error> {
+fn enroll(
+    path: Option<&Path>,
+    wait: bool,
+    token: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
     let cfg = load_config(path)?;
     let state = StateDir::open(&cfg.state_dir.value)?;
-    runtime()?.block_on(crate::enroll::enroll(&cfg, &state, wait, out))?;
+    runtime()?.block_on(crate::enroll::enroll(&cfg, &state, wait, token, out))?;
     Ok(())
 }
 

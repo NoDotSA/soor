@@ -38,10 +38,10 @@ impl Token {
 
     /// `soortk1-` + base32 (no padding) of ID || seed.
     pub fn encode(&self) -> Zeroizing<String> {
-        let mut b = Zeroizing::new([0u8; 48]);
-        b[..16].copy_from_slice(&self.id);
-        b[16..].copy_from_slice(&self.key.to_bytes());
-        Zeroizing::new(format!("{PREFIX}{}", BASE32_NOPAD.encode(b.as_slice())))
+        let mut b = Zeroizing::new(Vec::with_capacity(48));
+        b.extend_from_slice(&self.id);
+        b.extend_from_slice(&self.key.to_bytes());
+        Zeroizing::new(format!("{PREFIX}{}", BASE32_NOPAD.encode(&b)))
     }
 
     /// Parses a token string (case-insensitive base32).
@@ -59,8 +59,10 @@ impl Token {
         );
         let (id, seed): ([u8; 16], [u8; 32]) = match (b.get(..16), b.get(16..)) {
             (Some(i), Some(k)) if b.len() == 48 => (
-                i.try_into().map_err(|_| Error::Malformed("enrollment token"))?,
-                k.try_into().map_err(|_| Error::Malformed("enrollment token"))?,
+                i.try_into()
+                    .map_err(|_| Error::Malformed("enrollment token"))?,
+                k.try_into()
+                    .map_err(|_| Error::Malformed("enrollment token"))?,
             ),
             _ => return Err(Error::Malformed("enrollment token")),
         };

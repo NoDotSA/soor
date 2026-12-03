@@ -31,6 +31,21 @@ pub fn hostname() -> String {
     }
 }
 
+/// Stores an approved enrollment: the certificate and the lineage.
+fn store(resp: &EnrollStatusResp, id: &Identity, state: &StateDir) -> Result<(), Error> {
+    check(resp, id)?;
+    state.save_certificate(&resp.certificate, &resp.intermediate)?;
+    if let Some(l) = resp
+        .lineage
+        .as_ref()
+        .and_then(|n| <[u8; 32]>::try_from(n.id.as_slice()).ok())
+        && l != id.node
+    {
+        state.set_lineage(&l)?;
+    }
+    Ok(())
+}
+
 fn check(resp: &EnrollStatusResp, id: &Identity) -> Result<(), Error> {
     let now = client::now_ms();
     let (leaf, _) = ca::check_chain(&resp.certificate, &resp.intermediate, &resp.root, now)
@@ -50,15 +65,21 @@ async fn status(dr: &mut Dr) -> Result<EnrollStatusResp, Error> {
     }
 }
 
-/// Asks the first reachable DR to enroll this machine, prints the code
-/// for the admin, and (with `wait`) waits for the approval and stores the
-/// certificate. Returns whether the certificate was stored.
+/// Asks the first reachable DR to enroll this machine. With an enrollment
+/// `token` it is approved at once; otherwise it prints the code for the
+/// admin and (with `wait`) waits for the approval. Stores the certificate
+/// once approved; returns whether it did.
 pub async fn enroll(
     cfg: &Config,
     state: &StateDir,
     wait: bool,
+    token: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<bool, Error> {
+    let token = token
+        .map(soor_auth::token::Token::decode)
+        .transpose()
+        .map_err(|e| Error::Enroll(e.to_string()))?;
     let mut id = Identity::load(cfg, state)?;
     if !id.is_tls() {
         return Err(Error::NoClusterFingerprint);
@@ -68,8 +89,7 @@ pub async fn enroll(
     let mut dr = Dr::connect_first(&cfg.drs, &id).await?;
     let first = status(&mut dr).await?;
     if first.state == State::Approved as i32 {
-        check(&first, &id)?;
-        state.save_certificate(&first.certificate, &first.intermediate)?;
+        store(&first, &id, state)?;
         let _ = writeln!(out, "approved; certificate stored");
         return Ok(true);
     }
@@ -77,20 +97,34 @@ pub async fn enroll(
         return Err(Error::Enroll("an admin revoked this machine".into()));
     }
     let host = hostname();
-    let expires = match dr
-        .enroll
-        .enroll(EnrollReq {
-            hostname: if host.is_empty() {
-                "unknown".into()
-            } else {
-                host
-            },
-        })
-        .await
-    {
+    let req = EnrollReq {
+        hostname: if host.is_empty() {
+            "unknown".into()
+        } else {
+            host
+        },
+        token_id: token.as_ref().map(|t| t.id.to_vec()).unwrap_or_default(),
+        token_signature: token
+            .as_ref()
+            .map(|t| t.sign(&id.public_key()).to_vec())
+            .unwrap_or_default(),
+    };
+    let expires = match dr.enroll.enroll(req).await {
         Ok(r) => r.into_inner().expires_ms,
         Err(s) => return Err(dr.status(s)),
     };
+    if token.is_some() {
+        let s = status(&mut dr).await?;
+        if s.state != State::Approved as i32 {
+            return Err(Error::Enroll("the DR did not approve the token".into()));
+        }
+        store(&s, &id, state)?;
+        let _ = writeln!(
+            out,
+            "approved with the enrollment token; certificate stored"
+        );
+        return Ok(true);
+    }
     let dr_node = dr
         .dr_node()
         .ok_or_else(|| Error::Enroll("the DR presented no certificate".into()))?;
@@ -111,8 +145,7 @@ pub async fn enroll(
         let s = status(&mut dr).await?;
         match State::try_from(s.state) {
             Ok(State::Approved) => {
-                check(&s, &id)?;
-                state.save_certificate(&s.certificate, &s.intermediate)?;
+                store(&s, &id, state)?;
                 let _ = writeln!(out, "approved; certificate stored");
                 return Ok(true);
             }
@@ -151,7 +184,7 @@ pub async fn renew_if_due(dr: &mut Dr, id: &Identity, state: &StateDir) -> Resul
     if s.certificate.as_slice() == id.chain.first().map_or(&[][..], Vec::as_slice) {
         return Ok(false);
     }
-    state.save_certificate(&s.certificate, &s.intermediate)?;
+    store(&s, id, state)?;
     tracing::info!("certificate renewed");
     Ok(true)
 }

@@ -338,6 +338,41 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
                 )
             },
         ),
+        types::AGENT_RETIRED => pb::AgentRetired::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |a| {
+                format!(
+                    "retire agent {} ({}){}",
+                    node(a.node.as_ref()),
+                    a.reason,
+                    if a.keep_snapshots { ", keeping its snapshots" } else { "" }
+                )
+            },
+        ),
+        types::AGENT_SUCCEEDED => pb::AgentSucceeded::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |a| {
+                format!(
+                    "approve agent \"{}\" ({}) as the successor of {} (which is revoked)",
+                    a.hostname,
+                    a.node.as_ref().map_or_else(String::new, |n| hex::encode(&n.id)),
+                    node(a.old_node.as_ref())
+                )
+            },
+        ),
+        types::ENROLLMENT_TOKEN_CREATED => pb::EnrollmentTokenCreated::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |t| {
+                format!(
+                    "create enrollment token \"{}\" for up to {} agents per DR",
+                    t.name, t.max_uses
+                )
+            },
+        ),
+        types::ENROLLMENT_TOKEN_REVOKED => pb::EnrollmentTokenRevoked::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |t| format!("revoke enrollment token {}", hex::encode(&t.token_id)),
+        ),
         types::AGENT_REVOKED => pb::AgentRevoked::decode(payload).map_or_else(
             |_| "malformed".into(),
             |a| format!("revoke agent {} ({})", node(a.node.as_ref()), a.reason),

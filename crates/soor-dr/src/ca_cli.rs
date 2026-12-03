@@ -93,6 +93,56 @@ pub enum AgentCmd {
         #[arg(long)]
         node: String,
     },
+    /// Retire an agent: revoked; its snapshots stay restorable and follow
+    /// retention, or (`--keep-snapshots`) stay until an admin deletes them.
+    Retire {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        keep_snapshots: bool,
+    },
+    /// Approve the agent showing `code` as the successor of `--old`: it
+    /// takes over the old agent's snapshots and retention; the old one is
+    /// revoked.
+    Succeed {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The replaced agent's node ID (hex).
+        #[arg(long)]
+        old: String,
+        #[arg(long)]
+        code: String,
+    },
+    /// Create an enrollment token for mass installs; prints it once.
+    TokenCreate {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        name: String,
+        /// Agents it may approve (per DR).
+        #[arg(long)]
+        max_uses: u32,
+        #[arg(long, default_value_t = 7)]
+        expires_days: u64,
+    },
+    /// Revoke an enrollment token (agents it approved stay approved).
+    TokenRevoke {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The token ID (hex), as `token-create` printed it.
+        #[arg(long)]
+        token_id: String,
+    },
 }
 
 /// The root key passphrase: `SOOR_ROOT_PASSPHRASE`, or a line from stdin.
@@ -346,6 +396,92 @@ pub fn agent_command(cmd: AgentCmd) -> Result<(), Error> {
             .encode_to_vec();
             send(&to, &k, types::AGENT_REVOKED, p, "", "").await?;
             println!("agent revoked");
+            Ok(())
+        }),
+        AgentCmd::Retire {
+            to,
+            key,
+            node,
+            keep_snapshots,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            if to.reason.trim().is_empty() {
+                return Err(Error::Cluster("--reason is required"));
+            }
+            let p = pb::AgentRetired {
+                node: Some(PbNodeId {
+                    id: hex32(&node, "--node must be 64 hex characters")?.to_vec(),
+                }),
+                reason: to.reason.clone(),
+                keep_snapshots,
+            }
+            .encode_to_vec();
+            send(&to, &k, types::AGENT_RETIRED, p, "", "").await?;
+            println!("agent retired");
+            Ok(())
+        }),
+        AgentCmd::Succeed { to, key, old, code } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let old = hex32(&old, "--old must be 64 hex characters")?;
+            let found = conn(&to).await?.pending_enroll(&code, false).await?;
+            let [p] = found.as_slice() else {
+                return Err(Error::Admin("no agent is waiting with that code".into()));
+            };
+            let a = pb::AgentApproved::decode(p.as_slice())
+                .map_err(|_| Error::Cluster("malformed pending enrollment"))?;
+            let s = pb::AgentSucceeded {
+                old_node: Some(PbNodeId { id: old.to_vec() }),
+                node: a.node,
+                public_key: a.public_key,
+                hostname: a.hostname,
+                reason: to.reason.clone(),
+            }
+            .encode_to_vec();
+            send(&to, &k, types::AGENT_SUCCEEDED, s, "", "").await?;
+            println!("successor approved; `soor enroll` on it now finishes");
+            Ok(())
+        }),
+        AgentCmd::TokenCreate {
+            to,
+            key,
+            name,
+            max_uses,
+            expires_days,
+        } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            if max_uses == 0 {
+                return Err(Error::Cluster("--max-uses must be at least 1"));
+            }
+            let t = soor_auth::token::Token::generate().map_err(cert_err)?;
+            let p = pb::EnrollmentTokenCreated {
+                token_id: t.id.to_vec(),
+                public_key: t.public_key().to_vec(),
+                max_uses,
+                expires_ms: crate::system_now()()
+                    .saturating_add(expires_days.saturating_mul(86_400_000)),
+                default_settings: Vec::new(),
+                name,
+            }
+            .encode_to_vec();
+            send(&to, &k, types::ENROLLMENT_TOKEN_CREATED, p, "", "").await?;
+            println!("token id: {}", hex::encode(t.id));
+            println!("token (shown once; anyone holding it can enroll machines):");
+            println!("{}", t.encode().as_str());
+            Ok(())
+        }),
+        AgentCmd::TokenRevoke { to, key, token_id } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            let id = hex::decode(token_id.trim())
+                .ok()
+                .filter(|b| b.len() == 16)
+                .ok_or(Error::Cluster("--token-id must be 32 hex characters"))?;
+            let p = pb::EnrollmentTokenRevoked {
+                token_id: id,
+                reason: to.reason.clone(),
+            }
+            .encode_to_vec();
+            send(&to, &k, types::ENROLLMENT_TOKEN_REVOKED, p, "", "").await?;
+            println!("token revoked");
             Ok(())
         }),
     }

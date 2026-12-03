@@ -112,6 +112,59 @@ impl Enrollments {
 }
 
 impl Dr {
+    /// Approves an agent holding an enrollment token: checked against the
+    /// log here, logged by this DR with the token signature (which every
+    /// DR checks again).
+    async fn enroll_with_token(
+        &self,
+        node: [u8; 32],
+        public_key: [u8; 32],
+        hostname: String,
+        token_id: Vec<u8>,
+        token_signature: Vec<u8>,
+    ) -> Result<Response<EnrollResp>, Status> {
+        let id: [u8; 16] = token_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| Status::invalid_argument("a token ID has 16 bytes"))?;
+        let me = self.key.node_id();
+        self.with_store(move |s, now| {
+            let c = s.cluster().map_err(store_status)?;
+            if c.agents.contains_key(&node) {
+                return Err(Status::failed_precondition(
+                    "this machine is already known; an admin must approve it",
+                ));
+            }
+            let t = c
+                .tokens
+                .get(&id)
+                .filter(|t| t.usable_by(&me, now))
+                .ok_or_else(|| {
+                    Status::permission_denied("the token is unknown, revoked, expired or used up")
+                })?;
+            soor_auth::token::verify(&t.public_key, &id, &public_key, &token_signature)
+                .map_err(|_| Status::permission_denied("the token signature is wrong"))?;
+            let p = soor_log::pb::AgentApproved {
+                node: Some(PbNodeId { id: node.to_vec() }),
+                public_key: public_key.to_vec(),
+                hostname: hostname.clone(),
+                policy: Vec::new(),
+                token_id: id.to_vec(),
+                token_signature: token_signature.clone(),
+            };
+            s.append_log(types::AGENT_APPROVED, p.encode_to_vec(), now)
+                .map_err(store_status)?;
+            if t.total_uses() + 1 >= t.max_uses {
+                tracing::warn!(token = %hex::encode(id), "enrollment token used up");
+            }
+            tracing::warn!(node = %hex::encode(node), %hostname, "agent approved with an enrollment token");
+            Ok(())
+        })
+        .await?;
+        self.announce();
+        Ok(Response::new(EnrollResp { expires_ms: 0 }))
+    }
+
     /// The chain this DR presents to agents: its intermediate and the
     /// root, once the log has them; empty (self-signed) before.
     pub async fn agent_chain(&self) -> Result<Vec<Vec<u8>>, Status> {
@@ -181,7 +234,8 @@ impl Enrollment for Dr {
         let public_key = caller
             .public_key()
             .ok_or_else(|| Status::unauthenticated("enrollment needs TLS"))?;
-        let hostname = req.into_inner().hostname;
+        let r = req.into_inner();
+        let hostname = r.hostname;
         if hostname.is_empty()
             || hostname.len() > MAX_HOSTNAME
             || hostname.chars().any(char::is_control)
@@ -192,6 +246,11 @@ impl Enrollment for Dr {
         }
         let node = *blake3::hash(&public_key).as_bytes();
         let now = self.now_ms();
+        if !r.token_id.is_empty() {
+            return self
+                .enroll_with_token(node, public_key, hostname, r.token_id, r.token_signature)
+                .await;
+        }
         let expires_ms = now.saturating_add(PENDING_MS);
         self.enrollments()?.add(
             Pending {
@@ -249,8 +308,12 @@ impl Enrollment for Dr {
                         certificate: i.certificate.clone(),
                         intermediate: inter,
                         root,
+                        lineage: Some(PbNodeId {
+                            id: c.lineage_of(&node).to_vec(),
+                        }),
                     });
                 }
+                let lineage = c.lineage_of(&node);
                 drop(c);
                 let serial = ca::random_serial().map_err(|e| Status::internal(e.to_string()))?;
                 let cert = ca::leaf(
@@ -275,6 +338,9 @@ impl Enrollment for Dr {
                     certificate: cert,
                     intermediate: inter,
                     root,
+                    lineage: Some(PbNodeId {
+                        id: lineage.to_vec(),
+                    }),
                 })
             })
             .await?;
