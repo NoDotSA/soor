@@ -2,6 +2,7 @@
 //! admin key.
 
 pub mod action;
+pub mod ca;
 pub mod keyfile;
 pub mod licence;
 pub mod recovery;
@@ -41,6 +42,8 @@ pub enum Error {
     Passphrase,
     #[error("wrong passphrase")]
     WrongPassphrase,
+    #[error("certificate: {0}")]
+    Certificate(String),
     #[error("licence refused: {0}")]
     Licence(&'static str),
     #[error("the operating system's random source failed")]

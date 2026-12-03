@@ -8,8 +8,10 @@
 //! admin_id = BLAKE3(public key)
 //! ```
 //!
-//! A distinct magic and AAD keep admin key files from being mistaken for
-//! other key files.
+//! The cluster root CA key file has the same layout with magic "SOORCA01"
+//! and AAD "soor root ca key v1"; the trailing ID is BLAKE3 of its public
+//! key. A distinct magic and AAD keep the two from being mistaken for each
+//! other.
 
 use std::path::Path;
 
@@ -22,8 +24,23 @@ use zeroize::Zeroizing;
 use crate::Error;
 use crate::action::admin_id;
 
-const MAGIC: &[u8; 8] = b"SOORADM1";
-const AAD: &[u8] = b"soor admin key v1";
+/// Which kind of key file.
+#[derive(Clone, Copy)]
+struct Format {
+    magic: &'static [u8; 8],
+    aad: &'static [u8],
+    what: &'static str,
+}
+const ADMIN: Format = Format {
+    magic: b"SOORADM1",
+    aad: b"soor admin key v1",
+    what: "admin key file",
+};
+const ROOT: Format = Format {
+    magic: b"SOORCA01",
+    aad: b"soor root ca key v1",
+    what: "root CA key file",
+};
 const LEN: usize = 8 + 16 + 12 + 24 + 48 + 32;
 const MIN_PASSPHRASE: usize = 12;
 const MAX_PASSPHRASE: usize = 1024;
@@ -71,6 +88,15 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
 
 /// Encodes `key` as an admin key file locked by `passphrase`.
 pub fn lock(key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u8>, Error> {
+    lock_as(ADMIN, key, passphrase, cost)
+}
+
+/// Encodes the cluster root CA key as a root key file.
+pub fn lock_root(key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u8>, Error> {
+    lock_as(ROOT, key, passphrase, cost)
+}
+
+fn lock_as(f: Format, key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u8>, Error> {
     let salt: [u8; 16] = random()?;
     let nonce: [u8; 24] = random()?;
     let wk = wrap_key(passphrase, &salt, cost)?;
@@ -81,12 +107,12 @@ pub fn lock(key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u8>, E
             &XNonce::from(nonce),
             Payload {
                 msg: seed.as_slice(),
-                aad: AAD,
+                aad: f.aad,
             },
         )
         .map_err(|_| Error::Random)?;
     let mut out = Vec::with_capacity(LEN);
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(f.magic);
     out.extend_from_slice(&salt);
     for v in [cost.m_cost_kib, cost.t_cost, cost.p] {
         out.extend_from_slice(&v.to_le_bytes());
@@ -100,20 +126,42 @@ pub fn lock(key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u8>, E
 fn take<const N: usize>(b: &[u8], at: usize) -> Result<[u8; N], Error> {
     b.get(at..at + N)
         .and_then(|s| s.try_into().ok())
-        .ok_or(Error::Malformed("admin key file"))
+        .ok_or(Error::Malformed("key file"))
 }
 
-/// The admin ID a key file holds, without unlocking it.
-pub fn admin_of(file: &[u8]) -> Result<[u8; 32], Error> {
-    if file.len() != LEN || file.get(..8) != Some(MAGIC.as_slice()) {
-        return Err(Error::Malformed("not an admin key file"));
+fn id_of(f: Format, file: &[u8]) -> Result<[u8; 32], Error> {
+    if file.len() != LEN || file.get(..8) != Some(f.magic.as_slice()) {
+        return Err(Error::Malformed(if f.magic == ADMIN.magic {
+            "not an admin key file"
+        } else {
+            "not a root CA key file"
+        }));
     }
     take::<32>(file, LEN - 32)
 }
 
+/// The admin ID a key file holds, without unlocking it.
+pub fn admin_of(file: &[u8]) -> Result<[u8; 32], Error> {
+    id_of(ADMIN, file)
+}
+
+/// BLAKE3 of the root public key a root key file holds.
+pub fn root_of(file: &[u8]) -> Result<[u8; 32], Error> {
+    id_of(ROOT, file)
+}
+
 /// Unlocks an admin key file.
 pub fn unlock(file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
-    let id = admin_of(file)?;
+    unlock_as(ADMIN, file, passphrase)
+}
+
+/// Unlocks a root CA key file.
+pub fn unlock_root(file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
+    unlock_as(ROOT, file, passphrase)
+}
+
+fn unlock_as(f: Format, file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
+    let id = id_of(f, file)?;
     let salt: [u8; 16] = take(file, 8)?;
     let u32_at = |at| take::<4>(file, at).map(u32::from_le_bytes);
     let cost = Cost {
@@ -122,9 +170,7 @@ pub fn unlock(file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
         p: u32_at(32)?,
     };
     let nonce: [u8; 24] = take(file, 36)?;
-    let wrapped = file
-        .get(60..108)
-        .ok_or(Error::Malformed("admin key file"))?;
+    let wrapped = file.get(60..108).ok_or(Error::Malformed(f.what))?;
     let wk = wrap_key(passphrase, &salt, cost)?;
     let cipher = XChaCha20Poly1305::new_from_slice(wk.as_slice()).map_err(|_| Error::Random)?;
     let seed = Zeroizing::new(
@@ -133,7 +179,7 @@ pub fn unlock(file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
                 &XNonce::from(nonce),
                 Payload {
                     msg: wrapped,
-                    aad: AAD,
+                    aad: f.aad,
                 },
             )
             .map_err(|_| Error::WrongPassphrase)?,
@@ -141,10 +187,10 @@ pub fn unlock(file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
     let seed: [u8; 32] = seed
         .as_slice()
         .try_into()
-        .map_err(|_| Error::Malformed("admin key file"))?;
+        .map_err(|_| Error::Malformed(f.what))?;
     let key = SigningKey::from_bytes(&seed);
     if admin_id(&key.verifying_key().to_bytes()) != id {
-        return Err(Error::Malformed("admin key file does not match its ID"));
+        return Err(Error::Malformed("key file does not match its ID"));
     }
     Ok(key)
 }
