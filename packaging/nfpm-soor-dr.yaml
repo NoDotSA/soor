@@ -1,0 +1,20 @@
+# DR package (.deb / .rpm): `nfpm package -f packaging/nfpm-soor-dr.yaml -p rpm`
+name: soor-dr
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+maintainer: SOOR
+description: SOOR DR node
+license: BUSL-1.1
+contents:
+  - src: dist/${ARCH}/soor-dr
+    dst: /usr/bin/soor-dr
+    file_info: { mode: 0755 }
+  - src: packaging/systemd/soor-dr.service
+    dst: /usr/lib/systemd/system/soor-dr.service
+  - dst: /var/lib/soor-dr
+    type: dir
+    file_info: { mode: 0700 }
+scripts:
+  postinstall: packaging/scripts/dr-postinstall.sh

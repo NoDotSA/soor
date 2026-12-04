@@ -1,0 +1,22 @@
+# Agent package (.deb / .rpm): `nfpm package -f packaging/nfpm-soor.yaml -p deb`
+# with ARCH (amd64 | arm64) and VERSION set and the binaries in dist/$ARCH/.
+name: soor
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+maintainer: SOOR
+description: SOOR backup agent and its privilege helper
+license: BUSL-1.1
+contents:
+  - src: dist/${ARCH}/soor
+    dst: /usr/bin/soor
+    file_info: { mode: 0755 }
+  - src: dist/${ARCH}/soor-helper
+    dst: /usr/bin/soor-helper
+    file_info: { mode: 0755 }
+  - dst: /etc/soor
+    type: dir
+    file_info: { mode: 0755 }
+scripts:
+  postinstall: packaging/scripts/agent-postinstall.sh

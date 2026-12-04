@@ -498,6 +498,7 @@ impl Dr {
             if self.refusing_agents() {
                 tracing::warn!(lag, "catching up with peers: agent sessions refused");
             }
+            self.sync_updates().await;
         }
     }
 

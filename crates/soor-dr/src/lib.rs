@@ -21,6 +21,7 @@ pub mod replicate;
 pub mod seed;
 pub mod service;
 pub mod tls;
+pub mod update;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -84,6 +85,7 @@ pub fn open(data: &Path, mut cfg: StoreConfig, now: Now) -> Result<(Dr, [u8; 32]
     let links = links::Links::load(data)?;
     let dr = Dr::new(store, key, now);
     dr.set_links(links);
+    let _ = dr.data.set(data.to_path_buf());
     Ok((dr, id))
 }
 
@@ -329,7 +331,20 @@ enum Cmd {
         /// Export every chunk and log here once a day (cold export).
         #[arg(long)]
         export_to: Option<PathBuf>,
+        /// Never install pushed updates (for sites that update with their
+        /// own tools).
+        #[arg(long)]
+        no_auto_update: bool,
     },
+    /// Install an update the service left for its privileged start step
+    /// (run as root by the unit's ExecStartPre); then the old binary is
+    /// kept for `rollback`.
+    InstallStaged {
+        #[arg(long)]
+        data: PathBuf,
+    },
+    /// Put the previous binary back (before new formats are switched on).
+    Rollback,
     /// Add to a cold export now (DR stopped).
     Export {
         #[arg(long)]
@@ -599,6 +614,22 @@ enum AdminCmd {
         #[arg(long)]
         compromise: bool,
     },
+    /// Make a signed release binary available for pushed updates: stored on
+    /// the DR, copied to the others, then published. Nodes install it once
+    /// `admin set update.version <version>` names it (DRs one at a time,
+    /// then agents).
+    UpdatePublish {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The binary.
+        #[arg(long)]
+        file: PathBuf,
+        /// Its minisign signature by the release key (default: <file>.minisig).
+        #[arg(long)]
+        sig: Option<PathBuf>,
+    },
     /// Install a licence file (replaces an older one).
     LicenceInstall {
         #[command(flatten)]
@@ -832,6 +863,27 @@ fn exec(cli: Cli) -> Result<(), Error> {
         Cmd::Admin { cmd } => admin_command(cmd),
         Cmd::Ca { cmd } => ca_cli::ca_command(cmd),
         Cmd::Agent { cmd } => ca_cli::agent_command(cmd),
+        Cmd::InstallStaged { data } => {
+            let exe = std::env::current_exe().map_err(|e| Error::Io(PathBuf::from("soor-dr"), e))?;
+            match soor_auth::release::install_staged(
+                &update::dir(&data).join("staged"),
+                "soor-dr",
+                &exe,
+                SOFTWARE,
+            ) {
+                Ok(Some(v)) => println!("installed soor-dr {v}"),
+                Ok(None) => {}
+                // A refused update must not keep the DR from starting.
+                Err(e) => tracing::error!(error = %e, "alert: staged update refused"),
+            }
+            Ok(())
+        }
+        Cmd::Rollback => {
+            let exe = std::env::current_exe().map_err(|e| Error::Io(PathBuf::from("soor-dr"), e))?;
+            soor_auth::release::rollback(&exe).map_err(Error::Admin)?;
+            println!("the previous binary is back at {}; restart the service", exe.display());
+            Ok(())
+        }
         Cmd::Export { data, to } => runtime(&data)?.block_on(async {
             let (store, key) = cluster::open_store(&data, now())?;
             let dr = Dr::new(store, key, now);
@@ -1151,6 +1203,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
             data_listen,
             admin_listen,
             export_to,
+            no_auto_update,
         } => {
             let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Io(data.clone(), e))?;
             rt.block_on(async {
@@ -1184,7 +1237,29 @@ fn exec(cli: Cli) -> Result<(), Error> {
                     );
                 }
                 tracing::info!(node = %hex::encode(id), %listen, "serving");
-                serve_all(
+                let restart = std::sync::Arc::new(tokio::sync::Notify::new());
+                if !no_auto_update {
+                    let (dr, restart) = (dr.clone(), std::sync::Arc::clone(&restart));
+                    tokio::spawn(async move {
+                        let Ok(exe) = std::env::current_exe() else {
+                            return;
+                        };
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                            match dr.self_update(&exe).await {
+                                Ok(Some(_)) => {
+                                    restart.notify_one();
+                                    return;
+                                }
+                                Ok(None) => {}
+                                Err(e) => tracing::warn!(error = %e, "update check failed"),
+                            }
+                        }
+                    });
+                }
+                let updated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = std::sync::Arc::clone(&updated);
+                let r = serve_all(
                     dr,
                     Listeners {
                         backup: listener,
@@ -1193,11 +1268,18 @@ fn exec(cli: Cli) -> Result<(), Error> {
                         peers: Some(peers),
                         admin: Some((admin, data.clone())),
                     },
-                    async {
-                        let _ = tokio::signal::ctrl_c().await;
+                    async move {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            () = restart.notified() => flag.store(true, std::sync::atomic::Ordering::SeqCst),
+                        }
                     },
                 )
-                .await
+                .await;
+                if r.is_ok() && updated.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::process::exit(update::RESTART_EXIT);
+                }
+                r
             })
         }
     }
@@ -1640,6 +1722,21 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
                     key_file.display()
                 );
             }
+            Ok(())
+        }),
+        AdminCmd::UpdatePublish { to, key, file, sig } => rt.block_on(async {
+            let binary = std::fs::read(&file).map_err(|e| Error::Io(file.clone(), e))?;
+            let sig = sig.unwrap_or_else(|| {
+                let mut s = file.as_os_str().to_owned();
+                s.push(".minisig");
+                PathBuf::from(s)
+            });
+            let minisig = std::fs::read_to_string(&sig).map_err(|e| Error::Io(sig.clone(), e))?;
+            let p = admin_cli::update_published(&binary, &minisig)?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            conn(&to).await?.put_update(p.clone(), &binary).await?;
+            send(&to, &k, types::UPDATE_PUBLISHED, p, "", "").await?;
+            println!("update published; push it with `soor-dr admin set update.version <version>`");
             Ok(())
         }),
         AdminCmd::LicenceInstall { to, key, file } => rt.block_on(async {

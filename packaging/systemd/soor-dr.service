@@ -1,0 +1,25 @@
+[Unit]
+Description=SOOR DR node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Installs an update the DR staged (verified again, newer only), as root.
+ExecStartPre=+/usr/bin/soor-dr install-staged --data /var/lib/soor-dr
+ExecStart=/usr/bin/soor-dr serve --data /var/lib/soor-dr --listen 0.0.0.0:7443 --data-listen 0.0.0.0:7444 --peer-listen 0.0.0.0:7445
+User=soor-dr
+Group=soor-dr
+AmbientCapabilities=CAP_LINUX_IMMUTABLE
+CapabilityBoundingSet=CAP_LINUX_IMMUTABLE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/soor-dr
+SystemCallFilter=@system-service
+# 75: an update was installed; start the new binary.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

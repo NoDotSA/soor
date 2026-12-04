@@ -92,6 +92,10 @@ service Backup {
   // The published key file and the keys sent to the caller after
   // `have_key_id`.
   rpc KeyRing(KeyRingReq) returns (KeyRingResp);
+  // Whether a pushed update is due for the caller (its component, platform
+  // and running version), and the binary.
+  rpc UpdateCheck(UpdateCheckReq) returns (UpdateCheckResp);
+  rpc GetUpdate(GetUpdateReq) returns (stream UpdatePart);
 }
 
 // Upload sessions. kind: 0 = backup, 1 = stream (database logs), 2 = seed.
@@ -211,4 +215,24 @@ message KeyRingResp {
   uint32 current_key_id = 2;
   bytes key_file = 3;
   repeated DeliveredKey keys = 4;
+}
+
+message UpdateCheckReq {
+  string component = 1;
+  string platform = 2;
+  string version = 3;               // what the caller runs
+}
+message UpdateCheckResp {
+  string version = 1;               // empty: nothing due now
+  bytes blake3 = 2;
+  uint64 size = 3;
+  string signature = 4;             // .minisig by the release key
+  string waiting_for = 5;           // why not yet (e.g. DRs still updating)
+}
+message GetUpdateReq { bytes blake3 = 1; }
+// A release binary in parts: the first part of an upload carries the
+// UpdatePublished payload it belongs to.
+message UpdatePart {
+  bytes publication = 1;
+  bytes data = 2;
 }

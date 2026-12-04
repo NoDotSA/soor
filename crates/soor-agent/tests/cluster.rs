@@ -844,3 +844,92 @@ async fn a_key_rotation_reaches_agents_and_new_machines_fetch_the_key_file() {
     assert_eq!(ring.current_key_id(), 3);
     dr1.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pushed_update_reaches_the_agent_after_every_dr_and_rolls_back() {
+    use soor_auth::release;
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let k = admin_with_licence(&dr1).await;
+    let a = Agent::new(&[dr1.agent_addr]);
+    approve_agent(&dr1, &k, &a).await;
+
+    // A "binary" standing in for the installed agent.
+    let exe = a.dir.path().join("soor-test-exe");
+    std::fs::write(&exe, b"old binary").unwrap();
+    let exe_s = exe.to_str().unwrap().to_owned();
+    let update = |a: &Agent| {
+        soor(
+            &[
+                "self",
+                "update",
+                "--config",
+                &a.cfg(0),
+                "--exe",
+                &exe_s,
+                "--as-version",
+                "0.0.1",
+            ],
+            "",
+        )
+    };
+
+    // The release the DR runs (so every DR is on it): signed by the test
+    // release key, its comment naming component, version, platform, file.
+    let new = b"new binary".repeat(300_000);
+    let hash = *blake3::hash(&new).as_bytes();
+    let platform = release::platform();
+    let comment = release::update_comment("soor", soor_dr::SOFTWARE, &platform, &hash);
+    let key = ed25519_dalek::SigningKey::from_bytes(&release::TEST_RELEASE_SEED);
+    let sig = release::sign(&key, release::TEST_RELEASE_KEY_ID, &new, &comment);
+    // A file the signature does not cover is refused.
+    assert!(cli::update_published(b"tampered", &sig).is_err());
+    let p = cli::update_published(&new, &sig).unwrap();
+    // A publication naming another version than the signature does.
+    let mut w = <soor_log::pb::UpdatePublished as prost::Message>::decode(p.as_slice()).unwrap();
+    w.version = "9.9.9".into();
+    let wrong = prost::Message::encode_to_vec(&w);
+    assert!(control(&dr1).await.put_update(wrong, &new).await.is_err());
+    control(&dr1)
+        .await
+        .put_update(p.clone(), &new)
+        .await
+        .unwrap();
+    let s = cli::sign(&k, types::UPDATE_PUBLISHED, vec![], &p).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::UPDATE_PUBLISHED, p, vec![s], "", "")
+        .await
+        .unwrap();
+
+    // Published but not pushed: nothing happens.
+    let (code, out) = update(&a);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("no update due"), "{out}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old binary");
+
+    let p = cli::setting("update.version", soor_dr::SOFTWARE);
+    let s = cli::sign(&k, types::SETTING_CHANGED, vec![], &p).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::SETTING_CHANGED, p, vec![s], "", "")
+        .await
+        .unwrap();
+    let (code, out) = update(&a);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("updated"), "{out}");
+    assert_eq!(std::fs::read(&exe).unwrap(), new);
+
+    let (code, out) = soor(&["self", "rollback", "--exe", &exe_s], "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old binary");
+    dr1.stop().await;
+}

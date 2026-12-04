@@ -48,6 +48,7 @@ pub mod types {
     pub const REQUEST_EXECUTED: &str = "RequestExecuted";
     pub const RESTORE_VERIFIED: &str = "RestoreVerified";
     pub const KEY_RING_UPDATED: &str = "KeyRingUpdated";
+    pub const UPDATE_PUBLISHED: &str = "UpdatePublished";
 
     /// Setting keys (unknown keys are kept and ignored).
     pub mod settings {
@@ -55,6 +56,11 @@ pub mod types {
         pub const CLEANUP_GRACE_HOURS: &str = "cluster.cleanup_grace_hours";
         pub const FORMATS: &str = "cluster.formats";
         pub const LINKS: &str = "cluster.links";
+        /// The release version nodes update to (DRs one at a time, then
+        /// agents); unset: no pushed updates.
+        pub const UPDATE_VERSION: &str = "update.version";
+        /// Days between one DR's update and the next (default 7).
+        pub const UPDATE_SOAK_DAYS: &str = "update.soak_days";
         /// `dr.<node hex>.immutable`
         pub const IMMUTABLE_SUFFIX: &str = ".immutable";
         /// `dr.<node hex>.address`: where peers reach that DR (host:port).
@@ -107,6 +113,7 @@ pub mod types {
                 | REQUEST_EXECUTED
                 | RESTORE_VERIFIED
                 | KEY_RING_UPDATED
+                | UPDATE_PUBLISHED
         )
     }
 }

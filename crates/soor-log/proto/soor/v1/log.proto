@@ -279,3 +279,16 @@ message SealedKey {
   NodeId node = 1;
   bytes sealed = 2;                 // {key_id u32 LE, reason u8, key 32}, sealed to the node
 }
+
+// A release binary admins made available to the cluster (admin-signed).
+// The signature is by the SOOR release key; its trusted comment names the
+// component, version, platform and BLAKE3 of the file. Nodes install it
+// when the `update.version` setting names its version and it is their turn.
+message UpdatePublished {
+  string component = 1;             // soor, soor-helper, soor-dr
+  string version = 2;
+  string platform = 3;              // <os>-<arch>, e.g. linux-x86_64
+  bytes blake3 = 4;
+  uint64 size = 5;
+  string signature = 6;             // the .minisig text
+}

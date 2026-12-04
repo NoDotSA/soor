@@ -404,6 +404,8 @@ pub struct Config {
     pub cluster_fingerprint: Option<[u8; 32]>,
     /// Plaintext to DRs serving `--insecure-dev`, for development only.
     pub insecure_dev: bool,
+    /// Install updates admins push through the DRs (default true).
+    pub auto_update: bool,
     pub offline: Setting<OfflineMode>,
     /// Where `cache` mode keeps encrypted chunks (excluded from backups).
     pub cache_dir: Setting<PathBuf>,
@@ -631,6 +633,7 @@ struct RawConfig {
     default_exclusions: Option<Spanned<bool>>,
     cluster_fingerprint: Option<Spanned<String>>,
     insecure_dev: Option<Spanned<bool>>,
+    auto_update: Option<Spanned<bool>>,
     snapshot: Option<Spanned<String>>,
     transport: Option<Spanned<String>>,
     lane_streams: Option<Spanned<i64>>,
@@ -755,6 +758,7 @@ const TOP: &[(&str, Schema)] = &[
     ("cluster_fingerprint", Schema::Leaf),
     ("snapshot", Schema::Leaf),
     ("insecure_dev", Schema::Leaf),
+    ("auto_update", Schema::Leaf),
     ("transport", Schema::Leaf),
     ("lane_streams", Schema::Leaf),
     ("dr", Schema::TableArray(&[("address", Schema::Leaf)])),
@@ -980,6 +984,7 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
         }
     }
     let insecure_dev = raw.insecure_dev.as_ref().is_some_and(|v| *v.get_ref());
+    let auto_update = raw.auto_update.as_ref().is_none_or(|v| *v.get_ref());
     if let Some(v) = &raw.insecure_dev
         && *v.get_ref()
     {
@@ -1299,6 +1304,7 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             drs,
             cluster_fingerprint,
             insecure_dev,
+            auto_update,
             offline,
             cache_dir: cache_dir_setting,
             cache_max_bytes,

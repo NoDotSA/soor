@@ -23,6 +23,7 @@ pub mod scan;
 pub mod schedule;
 pub mod setup;
 pub mod state;
+pub mod update;
 #[cfg(windows)]
 pub mod usn;
 pub mod verify;

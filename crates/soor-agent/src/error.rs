@@ -14,6 +14,8 @@ pub enum Error {
         "no master key at {0}; run `soor key init` on the first machine and `soor key import` on the others"
     )]
     NoMasterKey(PathBuf),
+    #[error("updated to {0}; restart to run it")]
+    Updated(String),
     #[error("key: {0}")]
     Key(String),
     #[error("{0} already exists")]

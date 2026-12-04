@@ -100,6 +100,8 @@ pub struct Dr {
     /// Batches from data lane streams, stored together (group commit).
     pub(crate) ingest: Arc<std::sync::OnceLock<mpsc::Sender<crate::lane::Job>>>,
     pub(crate) lane_out: Arc<AtomicU64>,
+    /// The data directory (release binaries live under it).
+    pub(crate) data: Arc<std::sync::OnceLock<std::path::PathBuf>>,
 }
 
 /// How long a restore hold lasts; agents renew it while they restore.
@@ -160,6 +162,7 @@ impl Dr {
             lane_in: Arc::new(AtomicU64::new(0)),
             ingest: Arc::new(std::sync::OnceLock::new()),
             lane_out: Arc::new(AtomicU64::new(0)),
+            data: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -1210,6 +1213,57 @@ impl Backup for Dr {
             key_file: k.key_file,
             keys,
         }))
+    }
+
+    async fn update_check(
+        &self,
+        req: Request<soor_proto::v1::UpdateCheckReq>,
+    ) -> Result<Response<soor_proto::v1::UpdateCheckResp>, Status> {
+        let agent = self.enrolled(Caller::of(&req)).await?;
+        let r = req.into_inner();
+        let seen = self.seen_versions().await?;
+        let c = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?;
+        let now = self.now_ms();
+        Ok(Response::new(
+            match crate::update::due(
+                &c,
+                &seen,
+                &crate::update::Asker {
+                    node: &agent,
+                    dr: false,
+                    component: &r.component,
+                    platform: &r.platform,
+                    running: &r.version,
+                },
+                now,
+            ) {
+                Ok(p) => soor_proto::v1::UpdateCheckResp {
+                    version: p.version.clone(),
+                    blake3: p.blake3.to_vec(),
+                    size: p.size,
+                    signature: p.signature.clone(),
+                    waiting_for: String::new(),
+                },
+                Err(why) => soor_proto::v1::UpdateCheckResp {
+                    waiting_for: why,
+                    ..Default::default()
+                },
+            },
+        ))
+    }
+
+    type GetUpdateStream =
+        tokio_stream::wrappers::ReceiverStream<Result<soor_proto::v1::UpdatePart, Status>>;
+
+    async fn get_update(
+        &self,
+        req: Request<soor_proto::v1::GetUpdateReq>,
+    ) -> Result<Response<Self::GetUpdateStream>, Status> {
+        self.enrolled(Caller::of(&req)).await?;
+        let bytes = self.update_binary(&req.into_inner().blake3).await?;
+        Ok(Response::new(crate::update::stream(bytes)))
     }
 
     async fn report_verified(

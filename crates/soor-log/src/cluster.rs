@@ -113,6 +113,8 @@ pub struct Cluster {
     pub licence: Option<InstalledLicence>,
     /// The published key file (none until an admin publishes it).
     pub key_ring: Option<KeyRingState>,
+    /// Published release binaries, by (component, platform, version).
+    pub updates: BTreeMap<(String, String, String), Publication>,
     /// Quorum mode, when on.
     pub quorum: Option<Quorum>,
     /// Requests, by ID.
@@ -203,6 +205,17 @@ pub struct KeyRingState {
     pub current_key_id: u32,
     /// Per added key: its reason and the copies sealed to each agent.
     pub added: BTreeMap<u32, (u32, SealedCopies)>,
+}
+
+/// A published release binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Publication {
+    pub component: String,
+    pub version: String,
+    pub platform: String,
+    pub blake3: [u8; 32],
+    pub size: u64,
+    pub signature: String,
 }
 
 /// A key's copies sealed to each agent, by node ID.
@@ -303,6 +316,8 @@ pub enum Refused {
         "the key ring update does not follow the published key ring (another repository, or not the next key ID)"
     )]
     KeyRing,
+    #[error("the update is not signed by the SOOR release key for what it names")]
+    BadRelease,
     #[error("malformed control entry")]
     Malformed,
 }
@@ -1278,6 +1293,39 @@ impl Cluster {
                         st.added.insert(k.key_id, (k.reason, sealed));
                     }
                 }
+                Ok(())
+            }
+            types::UPDATE_PUBLISHED => {
+                let u = pb::UpdatePublished::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let blake3 = key32(&u.blake3)?;
+                let signed = soor_auth::release::verify_comment(
+                    &u.signature,
+                    &soor_auth::release::release_keys(),
+                )
+                .map_err(|_| Refused::BadRelease)?;
+                let names = soor_auth::release::update_comment(
+                    &u.component,
+                    &u.version,
+                    &u.platform,
+                    &blake3,
+                );
+                if signed.trusted_comment != names || u.size == 0 {
+                    return Err(Refused::BadRelease);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.updates.insert(
+                    (u.component.clone(), u.platform.clone(), u.version.clone()),
+                    Publication {
+                        component: u.component,
+                        version: u.version,
+                        platform: u.platform,
+                        blake3,
+                        size: u.size,
+                        signature: u.signature,
+                    },
+                );
                 Ok(())
             }
             types::RESTORE_VERIFIED => {

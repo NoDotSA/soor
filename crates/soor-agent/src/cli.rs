@@ -160,10 +160,16 @@ enum Cmd {
         #[arg(long)]
         print: bool,
     },
-    /// Manage the master key.
+    /// Manage the key ring.
     Key {
         #[command(subcommand)]
         cmd: KeyCmd,
+    },
+    /// This program's own binary: pushed updates and rollback.
+    #[command(name = "self")]
+    Binary {
+        #[command(subcommand)]
+        cmd: SelfCmd,
     },
     /// Test that a snapshot restores: a random sample of files (or all,
     /// `--full`) restored into a temporary folder and checked, then wiped.
@@ -206,6 +212,32 @@ enum SeedCmd {
         /// The portable disk's directory.
         #[arg(long)]
         to: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum SelfCmd {
+    /// Install a pushed update now, if it is this machine's turn.
+    Update {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// The binary to replace (default: this one).
+        #[arg(long, hide = true)]
+        exe: Option<PathBuf>,
+        /// The version to report as running (default: this one's).
+        #[arg(long, hide = true)]
+        as_version: Option<String>,
+    },
+    /// Install updates the service left for its privileged start step
+    /// (run as root by the unit's ExecStartPre).
+    InstallStaged {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Put the previous binary back (before new formats are switched on).
+    Rollback {
+        #[arg(long, hide = true)]
+        exe: Option<PathBuf>,
     },
 }
 
@@ -358,6 +390,7 @@ where
         }
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
         Cmd::Key { cmd } => finish(key(cmd, input, out)),
+        Cmd::Binary { cmd } => finish(self_cmd(cmd, out)),
         Cmd::Verify {
             config,
             snapshot,
@@ -423,7 +456,13 @@ where
         Cmd::HookWatchdog { state } => crate::hooks::watchdog(&state, input),
         Cmd::Backup { config, only } => finish(backup(config.as_deref(), &only, out)),
         Cmd::Snapshots { config } => finish(snapshots(config.as_deref(), out)),
-        Cmd::Run { config } => finish(run_daemon(config.as_deref())),
+        Cmd::Run { config } => match run_daemon(config.as_deref()) {
+            Err(Error::Updated(v)) => {
+                eprintln!("soor: updated to {v}; restarting");
+                crate::update::RESTART_EXIT
+            }
+            r => finish(r),
+        },
         Cmd::Install { config, print } => finish(install(config.as_deref(), print, out)),
         Cmd::Restore {
             config,
@@ -508,6 +547,51 @@ where
             }
         }
     }
+}
+
+fn self_cmd(cmd: SelfCmd, out: &mut dyn Write) -> Result<(), Error> {
+    let current = || std::env::current_exe().map_err(|e| Error::Io(PathBuf::from("soor"), e));
+    match cmd {
+        SelfCmd::Update {
+            config,
+            exe,
+            as_version,
+        } => {
+            let cfg = load_config(config.as_deref())?;
+            let state = StateDir::open(&cfg.state_dir.value)?;
+            let exe = exe.map_or_else(current, Ok)?;
+            let running = as_version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            let id = crate::client::Identity::load(&cfg, &state)?;
+            let r = runtime()?.block_on(async {
+                let mut dr = Dr::connect_first(&cfg.drs, &id).await?;
+                crate::update::check(&mut dr, &exe, &running, state.path()).await
+            })?;
+            let _ = match r {
+                Some(v) => writeln!(
+                    out,
+                    "updated {} to {v}; restart it to run the new version",
+                    exe.display()
+                ),
+                None => writeln!(out, "no update due"),
+            };
+        }
+        SelfCmd::InstallStaged { config } => {
+            let cfg = load_config(config.as_deref())?;
+            for done in crate::update::install_staged(&cfg.state_dir.value, &current()?)? {
+                let _ = writeln!(out, "installed {done}");
+            }
+        }
+        SelfCmd::Rollback { exe } => {
+            let exe = exe.map_or_else(current, Ok)?;
+            crate::update::rollback(&exe)?;
+            let _ = writeln!(
+                out,
+                "the previous binary is back at {}; restart it",
+                exe.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn finish(r: Result<(), Error>) -> i32 {
@@ -1265,6 +1349,7 @@ After=network-online.target soor-journal.socket soor-snapshot.socket soor-hook.s
 Wants=network-online.target soor-journal.socket soor-snapshot.socket soor-hook.socket
 
 [Service]
+ExecStartPre=+{exe} self install-staged --config {config}
 ExecStart={exe} run --config {config}
 {credential}User={user}
 Group={user}

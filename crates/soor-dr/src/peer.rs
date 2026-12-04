@@ -281,6 +281,17 @@ impl Cluster for Dr {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
+    type GetUpdateStream = ReceiverStream<Result<soor_proto::v1::UpdatePart, Status>>;
+
+    async fn get_update(
+        &self,
+        req: Request<soor_proto::v1::GetUpdateReq>,
+    ) -> Result<Response<Self::GetUpdateStream>, Status> {
+        self.member(&req).await?;
+        let bytes = self.update_binary(&req.into_inner().blake3).await?;
+        Ok(Response::new(crate::update::stream(bytes)))
+    }
+
     async fn join(&self, req: Request<JoinReq>) -> Result<Response<JoinResp>, Status> {
         let (who, public_key) = caller(&req)?;
         let r = req.into_inner();

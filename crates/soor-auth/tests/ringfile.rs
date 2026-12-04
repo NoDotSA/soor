@@ -160,3 +160,95 @@ fn a_delivered_key_opens_only_for_its_node() {
     let again = delivery::seal_for(&a.verifying_key().to_bytes(), &id(&a), b"the new key").unwrap();
     assert_ne!(sealed, again);
 }
+
+#[test]
+fn release_signatures_bind_the_file_and_the_trusted_comment() {
+    use soor_auth::release::{self, PublicKey};
+    let key = ed25519_dalek::SigningKey::from_bytes(&release::TEST_RELEASE_SEED);
+    let keys = release::release_keys();
+    assert!(
+        keys.iter()
+            .any(|k| k.key_id == release::TEST_RELEASE_KEY_ID),
+        "debug builds trust the test key"
+    );
+    let file = b"a binary".repeat(1000);
+    let hash = *blake3::hash(&file).as_bytes();
+    let comment = release::update_comment("soor", "0.2.0", "linux-x86_64", &hash);
+    let sig = release::sign(&key, release::TEST_RELEASE_KEY_ID, &file, &comment);
+    let ok = release::verify(&file, &sig, &keys).unwrap();
+    assert_eq!(ok.trusted_comment, comment);
+    assert_eq!(release::verify_comment(&sig, &keys).unwrap(), ok);
+
+    // Another file, an edited comment, or an unknown key: refused.
+    assert!(release::verify(b"other", &sig, &keys).is_err());
+    let edited = sig.replace("version=0.2.0", "version=9.9.9");
+    assert!(release::verify(&file, &edited, &keys).is_err());
+    assert!(release::verify_comment(&edited, &keys).is_err());
+    let other = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+    let foreign = release::sign(&other, [9; 8], &file, &comment);
+    assert!(release::verify(&file, &foreign, &keys).is_err());
+    // A foreign key under the trusted key ID does not verify either.
+    let spoof = release::sign(&other, release::TEST_RELEASE_KEY_ID, &file, &comment);
+    assert!(release::verify(&file, &spoof, &keys).is_err());
+
+    // A real minisign public key line parses; garbage does not.
+    let line = {
+        use base64::Engine;
+        let mut b = b"Ed".to_vec();
+        b.extend_from_slice(&release::TEST_RELEASE_KEY_ID);
+        b.extend_from_slice(&key.verifying_key().to_bytes());
+        base64::engine::general_purpose::STANDARD.encode(b)
+    };
+    assert_eq!(
+        release::parse_public_key(&line).unwrap(),
+        PublicKey {
+            key_id: release::TEST_RELEASE_KEY_ID,
+            key: key.verifying_key().to_bytes()
+        }
+    );
+    assert!(release::parse_public_key("RWQ=").is_err());
+}
+
+#[test]
+fn a_staged_update_installs_only_when_signed_and_newer() {
+    use soor_auth::release;
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("soor");
+    std::fs::write(&exe, b"old").unwrap();
+    let staged = dir.path().join("staged");
+    let key = ed25519_dalek::SigningKey::from_bytes(&release::TEST_RELEASE_SEED);
+    let signed = |version: &str, file: &[u8]| {
+        let c = release::update_comment(
+            "soor",
+            version,
+            &release::platform(),
+            blake3::hash(file).as_bytes(),
+        );
+        release::sign(&key, release::TEST_RELEASE_KEY_ID, file, &c)
+    };
+    assert_eq!(
+        release::install_staged(&staged, "soor", &exe, "1.0.0"),
+        Ok(None)
+    );
+    // Older than what runs: refused (and removed).
+    release::stage(&staged, "soor", b"older", &signed("0.9.0", b"older")).unwrap();
+    assert!(release::install_staged(&staged, "soor", &exe, "1.0.0").is_err());
+    assert!(!staged.join("soor").exists());
+    // Swapped file: refused.
+    release::stage(&staged, "soor", b"evil", &signed("2.0.0", b"new")).unwrap();
+    assert!(release::install_staged(&staged, "soor", &exe, "1.0.0").is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    release::stage(&staged, "soor", b"new", &signed("2.0.0", b"new")).unwrap();
+    assert_eq!(
+        release::install_staged(&staged, "soor", &exe, "1.0.0"),
+        Ok(Some("2.0.0".into()))
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+    release::rollback(&exe).unwrap();
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    assert!(
+        release::newer("1.10.0", "1.9.9")
+            && !release::newer("1.0", "0.9.0")
+            && !release::newer("1.0.0", "1.0.0")
+    );
+}

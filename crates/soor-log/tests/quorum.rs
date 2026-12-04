@@ -933,3 +933,56 @@ fn the_free_tier_and_the_licence_limit_new_approvals_only() {
     assert!(c.quorum.is_some());
     assert!(c.may_approve_agent(late).is_err());
 }
+
+#[test]
+fn an_update_publication_needs_the_release_key_and_matching_names() {
+    use soor_auth::release;
+    let mut c = three_admins();
+    let file = b"binary";
+    let hash = *blake3::hash(file).as_bytes();
+    let key = SigningKey::from_bytes(&release::TEST_RELEASE_SEED);
+    let comment = release::update_comment("soor", "2.0.0", "linux-x86_64", &hash);
+    let publish = |version: &str, sig: String| {
+        pb::UpdatePublished {
+            component: "soor".into(),
+            version: version.into(),
+            platform: "linux-x86_64".into(),
+            blake3: hash.to_vec(),
+            size: file.len() as u64,
+            signature: sig,
+        }
+        .encode_to_vec()
+    };
+    let good = release::sign(&key, release::TEST_RELEASE_KEY_ID, file, &comment);
+    // Another version than the signed one, or another signer: refused.
+    assert_eq!(
+        c.apply(&entry(
+            &dr(1),
+            T + 10,
+            types::UPDATE_PUBLISHED,
+            publish("3.0.0", good.clone()),
+            Some(&admin(10))
+        )),
+        Err(Refused::BadRelease)
+    );
+    let other = release::sign(&admin(5), [1; 8], file, &comment);
+    assert_eq!(
+        c.apply(&entry(
+            &dr(1),
+            T + 11,
+            types::UPDATE_PUBLISHED,
+            publish("2.0.0", other),
+            Some(&admin(10))
+        )),
+        Err(Refused::BadRelease)
+    );
+    c.apply(&entry(
+        &dr(1),
+        T + 12,
+        types::UPDATE_PUBLISHED,
+        publish("2.0.0", good),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    assert_eq!(c.updates.len(), 1);
+}

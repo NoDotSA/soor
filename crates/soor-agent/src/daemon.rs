@@ -120,6 +120,9 @@ async fn group_loop(
         let start = client::now_ms();
         let mut failures = 0u32;
         loop {
+            if sh.cfg.auto_update {
+                sh.update().await?;
+            }
             sh.refresh_keys().await;
             let ring = sh.ring();
             let run = Run {
@@ -222,6 +225,25 @@ impl Shared {
         self.ring
             .read()
             .map_or_else(|p| Arc::clone(&p.into_inner()), |r| Arc::clone(&r))
+    }
+
+    /// Installs a pushed update when it is due; the agent then stops so
+    /// the service manager starts the new binary.
+    async fn update(&self) -> Result<(), Error> {
+        let r = async {
+            let exe = std::env::current_exe().map_err(|e| Error::Io("soor".into(), e))?;
+            let mut dr = self.dr().await?;
+            crate::update::check(&mut dr, &exe, env!("CARGO_PKG_VERSION"), self.state.path()).await
+        }
+        .await;
+        match r {
+            Ok(Some(v)) => Err(Error::Updated(v)),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not check for updates");
+                Ok(())
+            }
+        }
     }
 
     /// Picks up keys a rotation added; new runs use them.

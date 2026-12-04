@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Agent installer (WiX 4): wix build -arch x64 -d Version=$VERSION -d Bin=dist\x86_64 packaging\windows\soor.wxs -o soor.msi
+     Installs soor.exe; the service is registered by `soor install` after
+     `soor init`, as on Linux. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="SOOR agent" Manufacturer="SOOR" Version="$(var.Version)"
+           UpgradeCode="6f2b8f0e-3c1d-4a57-9b52-5d1e0a7c4b31" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer SOOR agent is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="SOOR">
+        <Component Id="AgentExe" Guid="*">
+          <File Source="$(var.Bin)\soor.exe" KeyPath="yes" />
+          <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main">
+      <ComponentRef Id="AgentExe" />
+    </Feature>
+  </Package>
+</Wix>

@@ -21,8 +21,9 @@ use tonic::{Request, Response, Status};
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 27] = [
+const SUBMITTABLE: [&str; 28] = [
     types::KEY_RING_UPDATED,
+    types::UPDATE_PUBLISHED,
     types::ENROLLMENT_TOKEN_CREATED,
     types::ENROLLMENT_TOKEN_REVOKED,
     types::AGENT_RETIRED,
@@ -228,6 +229,22 @@ impl Control for Dr {
                 })
                 .collect(),
         }))
+    }
+
+    async fn put_update(
+        &self,
+        req: Request<tonic::Streaming<soor_proto::v1::UpdatePart>>,
+    ) -> Result<Response<soor_proto::v1::Ack>, Status> {
+        let data = self.data_dir()?;
+        let (publication, bytes) =
+            crate::update::collect(req.into_inner(), crate::update::MAX_BINARY).await?;
+        let p = crate::update::publication(&publication).map_err(Status::invalid_argument)?;
+        // The release key vouches for the file: nothing else is stored.
+        tokio::task::spawn_blocking(move || crate::update::store(&data, &p, &bytes))
+            .await
+            .map_err(|_| Status::internal("store task failed"))?
+            .map_err(Status::permission_denied)?;
+        Ok(Response::new(soor_proto::v1::Ack {}))
     }
 
     async fn key_ring_info(

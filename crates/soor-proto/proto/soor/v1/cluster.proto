@@ -20,6 +20,8 @@ service Cluster {
   rpc GetManifest(GetManifestReq) returns (stream ManifestPart);
   rpc Join(JoinReq) returns (JoinResp);
   rpc JoinStatus(JoinStatusReq) returns (JoinStatusResp);
+  // A release binary another DR holds (for a published update).
+  rpc GetUpdate(GetUpdateReq) returns (stream UpdatePart);
 }
 
 message LogFetchReq {
@@ -66,6 +68,9 @@ service Control {
   // The published key file and the agents a new key is sent to (approved,
   // not revoked), for a key rotation.
   rpc KeyRingInfo(KeyRingInfoReq) returns (KeyRingInfoResp);
+  // Stores a release binary for an update (checked against the release
+  // key and the publication); then the publication is submitted.
+  rpc PutUpdate(stream UpdatePart) returns (Ack);
 }
 message KeyRingInfoReq {}
 message AgentKey {

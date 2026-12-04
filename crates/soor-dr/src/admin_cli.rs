@@ -94,6 +94,27 @@ impl Conn {
 }
 
 impl Conn {
+    /// Uploads a release binary with its publication payload.
+    pub async fn put_update(&mut self, publication: Vec<u8>, binary: &[u8]) -> Result<(), Error> {
+        let mut parts = vec![soor_proto::v1::UpdatePart {
+            publication,
+            data: Vec::new(),
+        }];
+        parts.extend(
+            binary
+                .chunks(crate::update::PART)
+                .map(|c| soor_proto::v1::UpdatePart {
+                    publication: Vec::new(),
+                    data: c.to_vec(),
+                }),
+        );
+        self.client
+            .put_update(tokio_stream::iter(parts))
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?;
+        Ok(())
+    }
+
     /// The published key file and the agents keys are sent to.
     pub async fn key_ring_info(&mut self) -> Result<soor_proto::v1::KeyRingInfoResp, Error> {
         Ok(self
@@ -263,6 +284,40 @@ pub fn rotation(
     }
     .encode_to_vec();
     Ok((new_file, payload))
+}
+
+/// The publication of a signed release binary, read from the trusted
+/// comment of its signature (`soor-update component=.. version=..
+/// platform=.. blake3=..`), checked against the file.
+pub fn update_published(binary: &[u8], minisig: &str) -> Result<Vec<u8>, Error> {
+    let s = soor_auth::release::verify(binary, minisig, &soor_auth::release::release_keys())
+        .map_err(|e| Error::Admin(format!("release signature: {e}")))?;
+    let field = |name: &str| {
+        s.trusted_comment
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(name).and_then(|v| v.strip_prefix('=')))
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Admin(format!("the signature's trusted comment has no {name}")))
+    };
+    let (component, version, platform) =
+        (field("component")?, field("version")?, field("platform")?);
+    let blake3 = *blake3::hash(binary).as_bytes();
+    if s.trusted_comment
+        != soor_auth::release::update_comment(&component, &version, &platform, &blake3)
+    {
+        return Err(Error::Admin(
+            "the signature's trusted comment does not name this file".into(),
+        ));
+    }
+    Ok(pb::UpdatePublished {
+        component,
+        version,
+        platform,
+        blake3: blake3.to_vec(),
+        size: binary.len() as u64,
+        signature: minisig.to_owned(),
+    }
+    .encode_to_vec())
 }
 
 pub fn licence_installed(file: Vec<u8>) -> Vec<u8> {
@@ -549,6 +604,13 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
         types::REQUEST_OBJECTED => pb::RequestObjected::decode(payload).map_or_else(
             |_| "malformed".into(),
             |r| format!("object to request {}: {}", hex::encode(&r.request_id), r.note),
+        ),
+        types::UPDATE_PUBLISHED => pb::UpdatePublished::decode(payload).map_or_else(
+            |_| "publish an update (unreadable)".into(),
+            |u| format!(
+                "publish {} {} for {} ({} bytes)",
+                u.component, u.version, u.platform, u.size
+            ),
         ),
         types::KEY_RING_UPDATED => pb::KeyRingUpdated::decode(payload).map_or_else(
             |_| "update the key ring (unreadable)".into(),
