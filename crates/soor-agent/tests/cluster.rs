@@ -495,3 +495,106 @@ async fn a_restore_reads_from_every_dr_in_parallel_and_releases_its_holds() {
     assert_eq!(code, 0, "{msg}");
     assert_eq!(tree(&under(out.path(), &agent.data())), tree(&agent.data()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seed_disk_is_imported_and_a_snapshot_comes_back_on_a_disk() {
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let agent = Agent::new(&[dr.agent_addr]);
+    agent.write("docs/a.txt", b"alpha");
+    agent.write("bin/big.bin", &noise(3_000_000, 3));
+    let cfg0 = agent.cfg(0);
+
+    // The first backup goes on a disk, not over the network.
+    let seed = tempfile::tempdir().unwrap();
+    let to = seed.path().to_str().unwrap().to_owned();
+    let c = cfg0.clone();
+    let (code, out) = tokio::task::spawn_blocking(move || {
+        soor(&["seed", "export", "--config", &c, "--to", &to], "")
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(dr.snapshots().await, 0, "nothing committed yet");
+    assert!(seed.path().join("seed.toml").exists());
+
+    // A damaged chunk is found and nothing is committed.
+    let files = soor_proto::disk::chunk_files(seed.path()).unwrap();
+    let victim = files[0].clone();
+    let good = std::fs::read(&victim).unwrap();
+    let mut bad = good.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    std::fs::write(&victim, &bad).unwrap();
+    let r = dr.admin().await.import_seed(seed.path()).await.unwrap();
+    assert_eq!(r.damaged.len(), 1, "{r:?}");
+    assert!(
+        r.committed.is_empty() && !r.not_committed.is_empty(),
+        "{r:?}"
+    );
+    assert_eq!(dr.snapshots().await, 0);
+    // Repaired disk: imported and committed.
+    std::fs::write(&victim, &good).unwrap();
+    let r = dr.admin().await.import_seed(seed.path()).await.unwrap();
+    assert!(r.damaged.is_empty() && r.not_committed.is_empty(), "{r:?}");
+    assert_eq!(r.committed.len(), 1);
+    assert_eq!(dr.snapshots().await, 1);
+
+    // The next backup over the network sends only what changed.
+    let c = cfg0.clone();
+    let (code, out) = tokio::task::spawn_blocking(move || soor(&["backup", "--config", &c], ""))
+        .await
+        .unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("uploaded 0 chunks (0 bytes)"), "{out}");
+
+    // Bulk restore: the DR writes the snapshot to a disk; the agent
+    // restores from it without a DR.
+    let snap = dr
+        .dr
+        .with_store(|s, _| Ok(s.list_snapshots(None).unwrap()[0].snapshot_id))
+        .await
+        .unwrap();
+    let carry = tempfile::tempdir().unwrap();
+    let w = dr
+        .admin()
+        .await
+        .snapshot_to_disk(snap, carry.path())
+        .await
+        .unwrap();
+    assert!(w.chunks > 0);
+    let _ = dr.stop().await;
+    let target = tempfile::tempdir().unwrap();
+    let t = target.path().to_str().unwrap().to_owned();
+    let from = carry.path().to_str().unwrap().to_owned();
+    let id = hex::encode(snap);
+    let (code, out) = tokio::task::spawn_blocking(move || {
+        soor(
+            &[
+                "restore",
+                "--snapshot",
+                &id,
+                "--from-disk",
+                &from,
+                "--target",
+                &t,
+                "--config",
+                &cfg0,
+            ],
+            "",
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        tree(&under(target.path(), &agent.data())),
+        tree(&agent.data())
+    );
+}

@@ -92,34 +92,59 @@ pub struct Report {
     pub owners: std::collections::BTreeSet<String>,
 }
 
-/// One DR chunks are read from: gRPC, and its data lane while it works.
+/// Where chunks are read from: a DR (gRPC, and its data lane while it
+/// works), or a portable disk a DR wrote (`soor-dr restore --to-disk`).
+// A few of these per restore: their size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
-pub struct Source {
-    pub address: String,
-    pub rpc: Backup,
-    pub lane: std::sync::Arc<tokio::sync::Mutex<Option<crate::lane::Lane>>>,
+pub enum Source {
+    Dr {
+        address: String,
+        rpc: Backup,
+        lane: std::sync::Arc<tokio::sync::Mutex<Option<crate::lane::Lane>>>,
+    },
+    Disk(PathBuf),
 }
 
 impl Source {
     pub fn new(address: String, rpc: Backup, lane: Option<crate::lane::Lane>) -> Self {
-        Self {
+        Self::Dr {
             address,
             rpc,
             lane: std::sync::Arc::new(tokio::sync::Mutex::new(lane)),
         }
     }
 
-    /// These copies, in order; `None` for copies this DR lacks. A copy
-    /// whose bytes are not the one asked for is an error.
+    fn name(&self) -> String {
+        match self {
+            Self::Dr { address, .. } => address.clone(),
+            Self::Disk(d) => d.display().to_string(),
+        }
+    }
+
+    /// These copies, in order; `None` for copies this source lacks. A copy
+    /// whose bytes are not the one asked for is an error (on a disk: as
+    /// good as missing).
     async fn fetch(&self, ids: &[ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+        let (address, rpc, lane) = match self {
+            Self::Dr { address, rpc, lane } => (address, rpc, lane),
+            Self::Disk(dir) => {
+                return ids
+                    .iter()
+                    .map(|p| {
+                        soor_proto::disk::read_chunk(dir, p).map_err(|e| Error::Io(dir.clone(), e))
+                    })
+                    .collect();
+            }
+        };
         let mut out = None;
         {
-            let mut guard = self.lane.lock().await;
+            let mut guard = lane.lock().await;
             if let Some(lane) = guard.as_mut() {
                 match lane.get(ids).await {
                     Ok(v) => out = Some(v),
                     Err(e) => {
-                        tracing::warn!(dr = %self.address, error = %e, "data lane failed; continuing over gRPC");
+                        tracing::warn!(dr = %address, error = %e, "data lane failed; continuing over gRPC");
                         *guard = None;
                     }
                 }
@@ -130,7 +155,7 @@ impl Source {
             None => {
                 let mut v = Vec::with_capacity(ids.len());
                 for part in ids.chunks(MAX_HAVE_IDS) {
-                    let mut rpc = self.rpc.clone();
+                    let mut rpc = rpc.clone();
                     let req = GetChunksReq {
                         chunks: part.iter().map(|c| (*c).into()).collect(),
                     };
@@ -209,7 +234,7 @@ async fn fetch_from(
                 }
             }
             Err(e) => {
-                tracing::warn!(dr = %src.address, error = %e, "reading from this DR failed; trying another");
+                tracing::warn!(source = %src.name(), error = %e, "reading from this source failed; trying another");
                 last_err = Some(e);
             }
         }

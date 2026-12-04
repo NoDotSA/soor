@@ -18,6 +18,7 @@ pub mod lane;
 pub mod links;
 pub mod peer;
 pub mod replicate;
+pub mod seed;
 pub mod service;
 pub mod tls;
 
@@ -367,6 +368,40 @@ enum Cmd {
     Agent {
         #[command(subcommand)]
         cmd: ca_cli::AgentCmd,
+    },
+    /// Seeding: an agent's first backup brought on a portable disk.
+    Seed {
+        #[command(subcommand)]
+        cmd: SeedCmd,
+    },
+    /// Bulk restore: write a snapshot to a portable disk for an agent to
+    /// restore from (`soor restore --from-disk`).
+    Restore {
+        #[arg(long)]
+        data: PathBuf,
+        /// Snapshot ID (hex).
+        #[arg(long)]
+        snapshot: String,
+        /// The disk's directory (on this DR).
+        #[arg(long)]
+        to_disk: PathBuf,
+        #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
+        admin: SocketAddr,
+    },
+}
+
+#[derive(Subcommand)]
+enum SeedCmd {
+    /// Import a seed disk mounted on this DR: every chunk is checked;
+    /// damaged ones are listed; snapshots are committed when complete.
+    Import {
+        #[arg(long)]
+        data: PathBuf,
+        /// The disk's directory.
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
+        admin: SocketAddr,
     },
 }
 
@@ -960,6 +995,51 @@ fn exec(cli: Cli) -> Result<(), Error> {
                 .remove(id, &reason)
                 .await?;
             println!("removed {node}");
+            Ok(())
+        }),
+        Cmd::Seed {
+            cmd: SeedCmd::Import { data, from, admin },
+        } => runtime(&data)?.block_on(async {
+            let r = admin::AdminConn::connect(&data, admin)
+                .await?
+                .import_seed(&from)
+                .await?;
+            println!(
+                "{} chunks stored; {} snapshots committed",
+                r.chunks_stored,
+                r.committed.len()
+            );
+            for d in &r.damaged {
+                println!("  damaged, not imported: {d}");
+            }
+            for n in &r.not_committed {
+                println!("  not committed: {n}");
+            }
+            if r.damaged.is_empty() && r.not_committed.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Cluster("the seed was not imported completely"))
+            }
+        }),
+        Cmd::Restore {
+            data,
+            snapshot,
+            to_disk,
+            admin,
+        } => runtime(&data)?.block_on(async {
+            let mut id = [0u8; 16];
+            hex::decode_to_slice(&snapshot, &mut id)
+                .map_err(|_| Error::Cluster("--snapshot must be 32 hex characters"))?;
+            let r = admin::AdminConn::connect(&data, admin)
+                .await?
+                .snapshot_to_disk(id, &to_disk)
+                .await?;
+            println!(
+                "wrote {} chunks ({} bytes) to {}",
+                r.chunks,
+                r.bytes,
+                to_disk.display()
+            );
             Ok(())
         }),
         Cmd::Cluster {

@@ -239,6 +239,33 @@ impl Admin for AdminService {
         Ok(Response::new(CreateSetupCodeResp { code, expires_ms }))
     }
 
+    async fn import_seed(
+        &self,
+        req: Request<soor_proto::v1::ImportSeedReq>,
+    ) -> Result<Response<soor_proto::v1::ImportSeedResp>, Status> {
+        self.check(&req)?;
+        let path = std::path::PathBuf::from(req.into_inner().path);
+        Ok(Response::new(self.dr.import_seed(&path).await?))
+    }
+
+    async fn snapshot_to_disk(
+        &self,
+        req: Request<soor_proto::v1::SnapshotToDiskReq>,
+    ) -> Result<Response<soor_proto::v1::SnapshotToDiskResp>, Status> {
+        self.check(&req)?;
+        let r = req.into_inner();
+        let id: [u8; 16] = r
+            .snapshot_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| Status::invalid_argument("snapshot ID must be 16 bytes"))?;
+        Ok(Response::new(
+            self.dr
+                .snapshot_to_disk(id, std::path::Path::new(&r.path))
+                .await?,
+        ))
+    }
+
     async fn cluster_status(
         &self,
         req: Request<ClusterStatusReq>,
@@ -420,6 +447,40 @@ impl AdminConn {
         Ok(self
             .client
             .create_setup_code(r)
+            .await
+            .map_err(status)?
+            .into_inner())
+    }
+
+    /// Imports a seed disk mounted on the DR at `path`.
+    pub async fn import_seed(
+        &mut self,
+        path: &Path,
+    ) -> Result<soor_proto::v1::ImportSeedResp, Error> {
+        let r = self.req(soor_proto::v1::ImportSeedReq {
+            path: path.to_string_lossy().into_owned(),
+        })?;
+        Ok(self
+            .client
+            .import_seed(r)
+            .await
+            .map_err(status)?
+            .into_inner())
+    }
+
+    /// Writes a snapshot to a portable disk mounted on the DR at `path`.
+    pub async fn snapshot_to_disk(
+        &mut self,
+        id: [u8; 16],
+        path: &Path,
+    ) -> Result<soor_proto::v1::SnapshotToDiskResp, Error> {
+        let r = self.req(soor_proto::v1::SnapshotToDiskReq {
+            snapshot_id: id.to_vec(),
+            path: path.to_string_lossy().into_owned(),
+        })?;
+        Ok(self
+            .client
+            .snapshot_to_disk(r)
             .await
             .map_err(status)?
             .into_inner())

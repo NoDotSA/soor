@@ -1670,6 +1670,11 @@ impl Store {
                 .retain_in(prefix_range(&input.session), |_, _| false)?;
             tx.open_table(STAGED)?
                 .retain_in(prefix_range(&input.session), |_, _| false)?;
+        } else if session.kind == SessionKind::Seed {
+            // A seed holds several snapshots: its pins keep the chunks of
+            // those not committed yet; the importer ends it after the last.
+            tx.open_table(STAGED)?
+                .retain_in(prefix_range(&input.session), |_, _| false)?;
         } else {
             self.drop_session(&tx, &input.session)?;
         }

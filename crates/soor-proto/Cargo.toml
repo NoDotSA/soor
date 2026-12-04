@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hex = "=0.4.3"
 prost = "=0.14.6"
 soor-core = { version = "0.1.0", path = "../soor-core" }
 thiserror = "=2.0.21"
@@ -24,4 +25,3 @@ protox = "=0.10.0"
 tonic-prost-build = "=0.14.9"
 
 [dev-dependencies]
-hex = "=0.4.3"

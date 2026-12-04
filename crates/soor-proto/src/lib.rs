@@ -17,6 +17,7 @@ use v1::hello_reply::SkewVerdict;
 
 /// Protocol versions this build speaks. Each side supports the current and
 /// the previous version.
+pub mod disk;
 pub mod lane;
 
 pub const PROTOCOL_MIN: u32 = 1;

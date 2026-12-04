@@ -695,7 +695,7 @@ pub(crate) fn pb_hlc(h: soor_log::hlc::Hlc) -> PbHlc {
     }
 }
 
-fn snapshot_info(m: SnapshotMeta) -> SnapshotInfo {
+pub(crate) fn snapshot_info(m: SnapshotMeta) -> SnapshotInfo {
     SnapshotInfo {
         snapshot_id: m.snapshot_id.to_vec(),
         agent: Some(PbNodeId {

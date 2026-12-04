@@ -126,7 +126,21 @@ service Admin {
   rpc ClusterStatus(ClusterStatusReq) returns (ClusterStatusResp);
   // A one-time code (15 minutes) for setting up the first admin.
   rpc CreateSetupCode(CreateSetupCodeReq) returns (CreateSetupCodeResp);
+  // Imports an agent's first backup from a portable disk mounted on this
+  // DR (seeding): every chunk checked, snapshots committed when complete.
+  rpc ImportSeed(ImportSeedReq) returns (ImportSeedResp);
+  // Writes a snapshot's chunks to a portable disk (bulk restore).
+  rpc SnapshotToDisk(SnapshotToDiskReq) returns (SnapshotToDiskResp);
 }
+message ImportSeedReq { string path = 1; }
+message ImportSeedResp {
+  uint64 chunks_stored = 1;
+  repeated string damaged = 2;     // chunk files rejected (wrong bytes, refused)
+  repeated bytes committed = 3;    // snapshot IDs committed
+  repeated string not_committed = 4; // "<snapshot id hex>: why"
+}
+message SnapshotToDiskReq { bytes snapshot_id = 1; string path = 2; }
+message SnapshotToDiskResp { uint64 chunks = 1; uint64 bytes = 2; }
 message CreateSetupCodeReq {}
 message CreateSetupCodeResp { string code = 1; uint64 expires_ms = 2; }
 message CreateJoinTokenReq {}

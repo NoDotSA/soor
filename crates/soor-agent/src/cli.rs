@@ -140,6 +140,10 @@ enum Cmd {
         /// Owners by numeric user and group IDs, not by name.
         #[arg(long)]
         numeric_ids: bool,
+        /// Read from a portable disk a DR wrote (`soor-dr restore
+        /// --to-disk`) instead of from a DR.
+        #[arg(long, conflicts_with = "database")]
+        from_disk: Option<PathBuf>,
     },
     /// Run the agent: back up on schedule until stopped.
     Run {
@@ -158,6 +162,24 @@ enum Cmd {
     Key {
         #[command(subcommand)]
         cmd: KeyCmd,
+    },
+    /// Seeding: write the first backup to a portable disk to carry to a DR.
+    Seed {
+        #[command(subcommand)]
+        cmd: SeedCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SeedCmd {
+    /// Write every group's first backup to `--to` (encrypted). An admin
+    /// imports it on the DR with `soor-dr seed import`, within 30 days.
+    Export {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// The portable disk's directory.
+        #[arg(long)]
+        to: PathBuf,
     },
 }
 
@@ -279,6 +301,9 @@ where
         }
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
         Cmd::Key { cmd } => finish(key(cmd, out)),
+        Cmd::Seed {
+            cmd: SeedCmd::Export { config, to },
+        } => finish(seed_export(config.as_deref(), &to, out)),
         Cmd::Enroll {
             config,
             no_wait,
@@ -354,6 +379,7 @@ where
             dry_run,
             yes,
             numeric_ids,
+            from_disk,
             ..
         } => {
             let args = RestoreArgs {
@@ -368,6 +394,7 @@ where
                 dry_run,
                 yes,
                 numeric_ids,
+                from_disk,
             };
             match restore_cmd(config.as_deref(), &args, input, out) {
                 Ok(true) => 0,
@@ -446,6 +473,42 @@ fn enroll(
     let cfg = load_config(path)?;
     let state = StateDir::open(&cfg.state_dir.value)?;
     runtime()?.block_on(crate::enroll::enroll(&cfg, &state, wait, token, out))?;
+    Ok(())
+}
+
+fn seed_export(path: Option<&Path>, to: &Path, out: &mut dyn Write) -> Result<(), Error> {
+    let cfg = load_config(path)?;
+    let state = StateDir::open(&cfg.state_dir.value)?;
+    limit_process(&cfg);
+    let node = state.node_key()?.node_id();
+    let ring = state.key_ring()?;
+    let db = StateDb::open(state.path())?;
+    let run = backup::Run {
+        cfg: &cfg,
+        state: &state,
+        db: &db,
+        ring: &ring,
+        node,
+        only: Vec::new(),
+    };
+    let reports = runtime()?.block_on(run.seed(to))?;
+    for r in &reports {
+        let _ = writeln!(
+            out,
+            "{} priority: snapshot {}: {} files, {} bytes; {} chunks ({} bytes) written to the disk",
+            r.priority.name(),
+            hex::encode(r.snapshot_id),
+            r.stats.files,
+            r.stats.logical_bytes,
+            r.uploaded_chunks,
+            r.uploaded_bytes
+        );
+    }
+    let _ = writeln!(
+        out,
+        "seed written to {}; an admin imports it on the DR with `soor-dr seed import --from <disk>` within 30 days",
+        to.display()
+    );
     Ok(())
 }
 
@@ -585,6 +648,7 @@ struct RestoreArgs {
     dry_run: bool,
     yes: bool,
     numeric_ids: bool,
+    from_disk: Option<PathBuf>,
 }
 
 fn parse_priority(s: &str) -> Result<u32, Error> {
@@ -627,6 +691,16 @@ struct Restoring {
 }
 
 impl Restoring {
+    /// No DR: nothing is held.
+    fn local(fetch: restore::Fetcher, rt: &tokio::runtime::Runtime) -> Self {
+        Self {
+            fetch,
+            held: Vec::new(),
+            snapshot: Vec::new(),
+            renew: rt.spawn(async {}),
+        }
+    }
+
     /// Ends the holds.
     fn finish(self, rt: &tokio::runtime::Runtime) {
         self.renew.abort();
@@ -841,16 +915,32 @@ fn restore_cmd(
     let priority = a.priority.as_deref().map(parse_priority).transpose()?;
     let scope: Vec<PathBuf> = a.paths.iter().map(|p| p.components().collect()).collect();
     let rt = runtime()?;
-    let mut dr = rt.block_on(Dr::connect_first(&m.cfg.drs, &m.id))?;
-    let snap = pick(&rt.block_on(list(&mut dr))?, &a.snapshot, priority)?;
+    // From a portable disk, or from the DRs (restore mode on each).
+    let (snap, restoring) = match &a.from_disk {
+        Some(dir) => {
+            let list: Vec<SnapshotInfo> = soor_proto::disk::read_messages(dir, "snapshots")
+                .map_err(|e| Error::Io(dir.clone(), e))?;
+            let snap = pick(&list, &a.snapshot, priority)?;
+            let fetch = restore::Fetcher {
+                rt: rt.handle().clone(),
+                sources: vec![restore::Source::Disk(dir.clone())],
+            };
+            (snap, Restoring::local(fetch, &rt))
+        }
+        None => {
+            let mut dr = rt.block_on(Dr::connect_first(&m.cfg.drs, &m.id))?;
+            let snap = pick(&rt.block_on(list(&mut dr))?, &a.snapshot, priority)?;
+            // Every reachable DR that has the snapshot ready serves part of
+            // it, each holding it until the restore is done.
+            let restoring = restore_sources(&rt, &m, dr, &snap.snapshot_id, out)?;
+            (snap, restoring)
+        }
+    };
     let root = snap
         .root
         .as_ref()
         .and_then(|r| ChunkPtr::try_from(r).ok())
         .ok_or(Error::Protocol("snapshot without a root"))?;
-    // Every reachable DR that has the snapshot ready serves part of it,
-    // each holding it until the restore is done.
-    let restoring = restore_sources(&rt, &m, dr, &snap.snapshot_id, out)?;
     let fetch = &restoring.fetch;
     let stamp = jiff::Timestamp::now()
         .strftime("%Y%m%dT%H%M%SZ")

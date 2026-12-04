@@ -75,6 +75,8 @@ struct Uploader {
     backoff: crate::limits::Backoff,
     /// The data lane, while it works; gRPC otherwise.
     lane: Option<crate::lane::Lane>,
+    /// Seeding: chunks the DR lacks go to this portable disk instead.
+    disk: Option<std::path::PathBuf>,
 }
 
 impl Uploader {
@@ -104,6 +106,7 @@ impl Uploader {
             uploaded_bytes: 0,
             uploaded_catalogue: 0,
             lane: None,
+            disk: None,
         }
     }
 
@@ -170,6 +173,12 @@ impl Uploader {
     }
 
     fn put(&mut self, frames: Vec<Vec<u8>>) -> Result<(), Error> {
+        if let Some(dir) = &self.disk {
+            for f in &frames {
+                soor_proto::disk::write_chunk(dir, f).map_err(|e| Error::Io(dir.clone(), e))?;
+            }
+            return Ok(());
+        }
         if self.put_lane(&frames)? {
             return Ok(());
         }
@@ -996,6 +1005,136 @@ impl Run<'_> {
             uploaded_catalogue: 0,
             problems: scanned.problems,
             cached: true,
+        })
+    }
+
+    /// Seeding: the first backup of every group written to a portable disk
+    /// (`dir`) instead of uploaded. A seed session on the DR (30 days)
+    /// pins what the DR already has; the disk is imported on the DR by an
+    /// admin (`soor-dr seed import`).
+    pub async fn seed(&self, dir: &std::path::Path) -> Result<Vec<GroupReport>, Error> {
+        let id = client::Identity::load(self.cfg, self.state)?;
+        let mut dr = Dr::connect_first(&self.cfg.drs, &id).await?;
+        dr.handshake(client::now_ms()).await?;
+        let req = OpenSessionReq {
+            priority: Priority::Normal.wire(),
+            resume_session_id: vec![],
+            kind: 2,
+            database_id: vec![],
+        };
+        let session = match dr.rpc.open_session(req).await {
+            Ok(r) => r.into_inner().session_id,
+            Err(s) => return Err(dr.status(s)),
+        };
+        let sid: [u8; 16] = session
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Protocol("session ID is not 16 bytes"))?;
+        soor_proto::disk::write_seed(
+            dir,
+            &soor_proto::disk::Seed {
+                agent: self.node,
+                session: sid,
+            },
+        )
+        .map_err(|e| Error::Io(dir.to_path_buf(), e))?;
+        let mut reports = Vec::new();
+        for g in self.cfg.groups() {
+            reports.push(self.seed_group(&dr, &g, &session, dir)?);
+        }
+        Ok(reports)
+    }
+
+    fn seed_group(
+        &self,
+        dr: &Dr,
+        group: &Group<'_>,
+        session: &[u8],
+        dir: &std::path::Path,
+    ) -> Result<GroupReport, Error> {
+        let (priority, folders) = (group.priority, &group.folders);
+        let policy = group.retention.policy();
+        let lineage = self.state.lineage()?.unwrap_or(self.node);
+        let series = self.ring.series_id(&lineage, priority.byte(), &policy);
+        let started_ms = client::now_ms();
+        let folders_owned: Vec<Folder> = folders.iter().map(|f| (*f).clone()).collect();
+        let (scanned, totals) = tokio::task::block_in_place(|| {
+            let mut up = Uploader::limited(
+                Handle::current(),
+                dr.rpc.clone(),
+                dr.address.clone(),
+                session.to_vec(),
+                &self.cfg.limits,
+            );
+            up.disk = Some(dir.to_path_buf());
+            let refs: Vec<&Folder> = folders_owned.iter().collect();
+            let (mut frozen, read_from) = snapshot(&refs, &self.cfg.snapshot_socket.value)?;
+            let mut always_excluded = self.always_excluded();
+            always_excluded.extend(frozen.exclude.iter().cloned());
+            always_excluded.push(dir.components().collect());
+            let sc = Scanner {
+                ring: self.ring,
+                default_exclusions: self.cfg.default_exclusions.value,
+                always_excluded,
+                previous: &FileCache::new(),
+                read_tries: 3,
+                read_from,
+                previous_dirs: &DirCache::new(),
+                dirty: None,
+            };
+            let scanned = sc.scan(&refs, &mut up)?;
+            frozen.check()?;
+            up.finish()?;
+            Ok::<_, Error>((scanned, up.totals()))
+        })?;
+        let snapshot_id = random16()?;
+        let stats = scanned.stats;
+        let partial = is_partial(&stats);
+        let record = self.record(
+            snapshot_id,
+            group,
+            started_ms,
+            scanned.root,
+            totals.uploaded_bytes,
+            series,
+            policy,
+            partial,
+            &stats,
+        );
+        let sealed = self.ring.seal_snapshot_record(&record)?;
+        let record_ptr = sealed.ptr();
+        let io = |e| Error::Io(dir.to_path_buf(), e);
+        soor_proto::disk::write_chunk(dir, &sealed.framed).map_err(io)?;
+        let mut all = totals.all;
+        all.push(record_ptr);
+        soor_proto::disk::write_manifest(dir, &snapshot_id, &all).map_err(io)?;
+        let commit = CommitReq {
+            session_id: session.to_vec(),
+            snapshot_id: snapshot_id.to_vec(),
+            partial,
+            logical_bytes: stats.logical_bytes,
+            snapshot_record: Some(record_ptr.into()),
+            root: Some(scanned.root.into()),
+            all_chunks: vec![],
+            series_id: series.to_vec(),
+            retention: Some(policy.into()),
+        };
+        soor_proto::disk::write_message(dir, "commits", &snapshot_id, &commit).map_err(io)?;
+        // Later runs need not read unchanged files again (if the import has
+        // not happened yet, they find the chunks missing and read them).
+        self.db
+            .committed_with(&series, &scanned.cache, Some(&scanned.dirs), &[])?;
+        Ok(GroupReport {
+            priority,
+            series_id: series,
+            snapshot_id,
+            stats,
+            partial,
+            uploaded_chunks: totals.uploaded_chunks,
+            uploaded_bytes: totals.uploaded_bytes,
+            uploaded_catalogue: totals.uploaded_catalogue,
+            problems: scanned.problems,
+            cached: false,
         })
     }
 
