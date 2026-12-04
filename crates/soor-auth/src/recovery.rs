@@ -16,9 +16,9 @@ use crate::Error;
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CONTEXT: &[u8] = b"soor v1 recovery code";
 
-fn checksum(seed: &[u8; 32]) -> [u8; 3] {
+fn checksum(context: &[u8], seed: &[u8; 32]) -> [u8; 3] {
     let mut h = blake3::Hasher::new();
-    h.update(CONTEXT);
+    h.update(context);
     h.update(seed);
     let mut c = [0u8; 3];
     c.copy_from_slice(&h.finalize().as_bytes()[..3]);
@@ -27,10 +27,15 @@ fn checksum(seed: &[u8; 32]) -> [u8; 3] {
 
 /// The printable code of a recovery key.
 pub fn encode(key: &SigningKey) -> Zeroizing<String> {
-    let seed = Zeroizing::new(key.to_bytes());
+    encode_secret(&Zeroizing::new(key.to_bytes()), CONTEXT)
+}
+
+/// The printable code of any 32-byte secret; `context` keeps codes of
+/// different kinds from being mistaken for each other.
+pub(crate) fn encode_secret(seed: &[u8; 32], context: &[u8]) -> Zeroizing<String> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(35));
     bytes.extend_from_slice(seed.as_slice());
-    bytes.extend_from_slice(&checksum(&seed));
+    bytes.extend_from_slice(&checksum(context, seed));
     // 35 bytes = 280 bits = 56 five-bit symbols exactly.
     let mut out = Zeroizing::new(String::with_capacity(63));
     let (mut acc, mut bits) = (0u32, 0u32);
@@ -65,6 +70,11 @@ fn symbol(c: char) -> Option<u32> {
 
 /// Reads a printed code back into the recovery key.
 pub fn decode(code: &str) -> Result<SigningKey, Error> {
+    decode_secret(code, CONTEXT).map(|seed| SigningKey::from_bytes(&seed))
+}
+
+/// Reads a code made by [`encode_secret`] with the same context.
+pub(crate) fn decode_secret(code: &str, context: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(35));
     let (mut acc, mut bits, mut n) = (0u32, 0u32, 0usize);
     for c in code.chars().filter(|c| !c.is_whitespace() && *c != '-') {
@@ -85,8 +95,8 @@ pub fn decode(code: &str) -> Result<SigningKey, Error> {
         .and_then(|s| s.try_into().ok())
         .ok_or(Error::Malformed("recovery code"))?;
     let seed = Zeroizing::new(seed);
-    if bytes.get(32..) != Some(checksum(&seed).as_slice()) {
+    if bytes.get(32..) != Some(checksum(context, &seed).as_slice()) {
         return Err(Error::Malformed("recovery code checksum (typo?)"));
     }
-    Ok(SigningKey::from_bytes(&seed))
+    Ok(seed)
 }

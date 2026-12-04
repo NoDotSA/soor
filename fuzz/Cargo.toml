@@ -11,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "=0.4.13"
 soor-core = { path = "../crates/soor-core" }
+soor-auth = { path = "../crates/soor-auth" }
 
 # Separate workspace: fuzzing needs nightly, the main build does not.
 [workspace]
@@ -40,6 +41,13 @@ bench = false
 [[bin]]
 name = "seal_roundtrip"
 path = "fuzz_targets/seal_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_file"
+path = "fuzz_targets/key_file.rs"
 test = false
 doc = false
 bench = false

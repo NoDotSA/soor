@@ -8,6 +8,7 @@ pub mod keyfile;
 pub mod ktls;
 pub mod licence;
 pub mod recovery;
+pub mod ringfile;
 pub mod tls;
 pub mod token;
 pub mod webauthn;

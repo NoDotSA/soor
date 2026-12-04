@@ -26,6 +26,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 rustls-pki-types = "=1.16.0"
 serde_json = "=1.0.154"
 sha2 = "=0.11.1"
+soor-core = { version = "0.1.0", path = "../soor-core" }
 thiserror = "=2.0.21"
 time = { version = "=0.3.55", default-features = false }
 unicode-normalization = "=0.1.25"

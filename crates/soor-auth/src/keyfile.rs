@@ -64,7 +64,11 @@ impl Default for Cost {
     }
 }
 
-fn wrap_key(passphrase: &str, salt: &[u8; 16], cost: Cost) -> Result<Zeroizing<[u8; 32]>, Error> {
+pub(crate) fn wrap_key(
+    passphrase: &str,
+    salt: &[u8; 16],
+    cost: Cost,
+) -> Result<Zeroizing<[u8; 32]>, Error> {
     let chars = passphrase.chars().count();
     if !(MIN_PASSPHRASE..=MAX_PASSPHRASE).contains(&chars) {
         return Err(Error::Passphrase);
@@ -80,7 +84,7 @@ fn wrap_key(passphrase: &str, salt: &[u8; 16], cost: Cost) -> Result<Zeroizing<[
     Ok(out)
 }
 
-fn random<const N: usize>() -> Result<[u8; N], Error> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).map_err(|_| Error::Random)?;
     Ok(b)

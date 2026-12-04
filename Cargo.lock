@@ -2188,6 +2188,7 @@ dependencies = [
  "rustls-pki-types",
  "serde_json",
  "sha2",
+ "soor-core",
  "tempfile",
  "thiserror",
  "time",
