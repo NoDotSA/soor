@@ -21,7 +21,9 @@ use tonic::{Request, Response, Status};
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 28] = [
+const SUBMITTABLE: [&str; 30] = [
+    types::MANAGEMENT_APPROVED,
+    types::MANAGEMENT_REVOKED,
     types::KEY_RING_UPDATED,
     types::UPDATE_PUBLISHED,
     types::ENROLLMENT_TOKEN_CREATED,
@@ -228,6 +230,53 @@ impl Control for Dr {
                     intermediate: c.intermediates.get(&m.node).cloned().unwrap_or_default(),
                 })
                 .collect(),
+        }))
+    }
+
+    async fn view(
+        &self,
+        req: Request<soor_proto::v1::ViewReq>,
+    ) -> Result<Response<soor_proto::v1::ViewResp>, Status> {
+        let who = crate::peer::caller_id(&req)?;
+        let (c, list) = self
+            .with_store(|s, _| {
+                Ok((
+                    s.cluster().map_err(store_status)?,
+                    s.list_snapshots(None).map_err(store_status)?,
+                ))
+            })
+            .await?;
+        if !c.is_management(&who) && !c.is_member(&who) {
+            return Err(Status::permission_denied(
+                "not an approved management server",
+            ));
+        }
+        let status = self.status_resp().await?;
+        let id = |n: &[u8; 32]| soor_core::catalogue::pb::NodeId { id: n.to_vec() };
+        Ok(Response::new(soor_proto::v1::ViewResp {
+            status: Some(status),
+            agents: c
+                .agents
+                .values()
+                .map(|a| soor_proto::v1::AgentView {
+                    node: Some(id(&a.node)),
+                    hostname: a.hostname.clone(),
+                    approved_ms: a.approved.wall_ms,
+                    revoked: a.revoked.is_some(),
+                    retired: a.retired.is_some(),
+                    lineage: Some(id(&a.lineage)),
+                })
+                .collect(),
+            snapshots: list
+                .into_iter()
+                .map(crate::service::snapshot_info)
+                .collect(),
+            key_id: c.key_ring.as_ref().map_or(0, |k| k.current_key_id),
+            update_version: c
+                .settings
+                .get(types::settings::UPDATE_VERSION)
+                .cloned()
+                .unwrap_or_default(),
         }))
     }
 

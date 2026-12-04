@@ -272,8 +272,14 @@ impl Admin for AdminService {
         req: Request<ClusterStatusReq>,
     ) -> Result<Response<ClusterStatusResp>, Status> {
         self.check(&req)?;
+        Ok(Response::new(self.dr.status_resp().await?))
+    }
+}
+
+impl Dr {
+    /// The cluster as this DR sees it (admin status, management view).
+    pub(crate) async fn status_resp(&self) -> Result<ClusterStatusResp, Status> {
         let (cluster_id, members, versions, own, admins, licence, verified, limits) = self
-            .dr
             .with_store(|s, now| {
                 let c = s.cluster().map_err(store_status)?;
                 let mut members = Vec::new();
@@ -337,19 +343,18 @@ impl Admin for AdminService {
             })
             .await?;
         let pending = self
-            .dr
             .joins
             .lock()
             .map_err(|_| Status::internal("lock poisoned"))?
-            .pending_count(self.dr.now_ms());
-        Ok(Response::new(ClusterStatusResp {
+            .pending_count(self.now_ms());
+        Ok(ClusterStatusResp {
             cluster_id,
             members,
             pending_joins: u32::try_from(pending).unwrap_or(u32::MAX),
             software: own.software,
             versions,
-            log_lag: self.dr.lag.load(std::sync::atomic::Ordering::Relaxed),
-            refusing_agents: self.dr.refusing_agents(),
+            log_lag: self.lag.load(std::sync::atomic::Ordering::Relaxed),
+            refusing_agents: self.refusing_agents(),
             admins,
             licence_company: licence
                 .as_ref()
@@ -372,7 +377,7 @@ impl Admin for AdminService {
                 _ => "free",
             }
             .into(),
-        }))
+        })
     }
 }
 

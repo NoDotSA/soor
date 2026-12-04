@@ -113,6 +113,8 @@ pub struct Cluster {
     pub licence: Option<InstalledLicence>,
     /// The published key file (none until an admin publishes it).
     pub key_ring: Option<KeyRingState>,
+    /// Approved management servers.
+    pub managements: BTreeMap<[u8; 32], Management>,
     /// Published release binaries, by (component, platform, version).
     pub updates: BTreeMap<(String, String, String), Publication>,
     /// Quorum mode, when on.
@@ -205,6 +207,16 @@ pub struct KeyRingState {
     pub current_key_id: u32,
     /// Per added key: its reason and the copies sealed to each agent.
     pub added: BTreeMap<u32, (u32, SealedCopies)>,
+}
+
+/// A management server admins approved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Management {
+    pub node: [u8; 32],
+    pub public_key: [u8; 32],
+    pub name: String,
+    pub approved: Hlc,
+    pub revoked: Option<Hlc>,
 }
 
 /// A published release binary.
@@ -446,6 +458,13 @@ impl Cluster {
     /// Whether one more DR may join at `now_ms`.
     pub fn may_join_dr(&self, now_ms: u64) -> Result<(), Refused> {
         self.check_dr_limit(now_ms)
+    }
+
+    /// Whether `node` is an approved, not revoked, management server.
+    pub fn is_management(&self, node: &[u8; 32]) -> bool {
+        self.managements
+            .get(node)
+            .is_some_and(|m| m.revoked.is_none())
     }
 
     /// Whether `node` is a member now.
@@ -1292,6 +1311,42 @@ impl Cluster {
                     if k.key_id > 1 {
                         st.added.insert(k.key_id, (k.reason, sealed));
                     }
+                }
+                Ok(())
+            }
+            types::MANAGEMENT_APPROVED => {
+                let m = pb::ManagementApproved::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let node = node_of(m.node.as_ref())?;
+                let public_key = key32(&m.public_key)?;
+                if node_id_of(&public_key) != node {
+                    return Err(Refused::Malformed);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.managements.insert(
+                    node,
+                    Management {
+                        node,
+                        public_key,
+                        name: m.name,
+                        approved: e.hlc,
+                        revoked: None,
+                    },
+                );
+                Ok(())
+            }
+            types::MANAGEMENT_REVOKED => {
+                let r = pb::ManagementRevoked::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let node = node_of(r.node.as_ref())?;
+                if !self.managements.contains_key(&node) {
+                    return Err(Refused::Malformed);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                if let Some(m) = self.managements.get_mut(&node) {
+                    m.revoked.get_or_insert(e.hlc);
                 }
                 Ok(())
             }

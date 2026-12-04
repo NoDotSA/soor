@@ -71,6 +71,25 @@ service Control {
   // Stores a release binary for an update (checked against the release
   // key and the publication); then the publication is submitted.
   rpc PutUpdate(stream UpdatePart) returns (Ack);
+  // The cluster's state for an approved management server (or a member):
+  // no file names, no keys.
+  rpc View(ViewReq) returns (ViewResp);
+}
+message ViewReq {}
+message AgentView {
+  NodeId node = 1;
+  string hostname = 2;
+  uint64 approved_ms = 3;
+  bool revoked = 4;
+  bool retired = 5;
+  NodeId lineage = 6;
+}
+message ViewResp {
+  ClusterStatusResp status = 1;
+  repeated AgentView agents = 2;
+  repeated SnapshotInfo snapshots = 3;
+  uint32 key_id = 4;                 // the key ring's current key (0: none published)
+  string update_version = 5;         // the pushed release, if any
 }
 message KeyRingInfoReq {}
 message AgentKey {

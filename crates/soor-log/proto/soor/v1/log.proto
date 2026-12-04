@@ -292,3 +292,15 @@ message UpdatePublished {
   uint64 size = 5;
   string signature = 6;             // the .minisig text
 }
+
+// A management server admins approved: it may read the cluster's state
+// from DRs and forward admin-signed requests (it never signs actions).
+message ManagementApproved {
+  NodeId node = 1;
+  bytes public_key = 2;             // Ed25519; node = BLAKE3 of it
+  string name = 3;
+}
+message ManagementRevoked {
+  NodeId node = 1;
+  string reason = 2;
+}

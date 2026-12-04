@@ -2289,6 +2289,33 @@ dependencies = [
 [[package]]
 name = "soor-mgmt"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "bytes",
+ "clap",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "soor-core",
+ "soor-dr",
+ "soor-log",
+ "soor-proto",
+ "soor-store",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "soor-proto"

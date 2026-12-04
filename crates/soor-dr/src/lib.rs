@@ -630,6 +630,29 @@ enum AdminCmd {
         #[arg(long)]
         sig: Option<PathBuf>,
     },
+    /// Approve a management server (`soor-mgmt init` prints its public key):
+    /// it may then read the cluster's state and forward signed requests.
+    ManagementApprove {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// Its public key (64 hex characters).
+        #[arg(long)]
+        public_key: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Revoke a management server.
+    ManagementRevoke {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// Its node ID (64 hex characters).
+        #[arg(long)]
+        node: String,
+    },
     /// Install a licence file (replaces an older one).
     LicenceInstall {
         #[command(flatten)]
@@ -807,7 +830,14 @@ enum DiskCmd {
 
 /// Runs the `soor-dr` command line.
 pub fn run() -> i32 {
-    run_with(std::env::args_os())
+    // The command dispatcher's frame is large in unoptimised builds; give
+    // it room beyond the 1 MiB main thread stack some systems have.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    std::thread::Builder::new()
+        .name("soor-dr".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || run_with(args))
+        .map_or(1, |t| t.join().unwrap_or(101))
 }
 
 pub fn run_with<I, T>(args: I) -> i32
@@ -1722,6 +1752,25 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
                     key_file.display()
                 );
             }
+            Ok(())
+        }),
+        AdminCmd::ManagementApprove {
+            to,
+            key,
+            public_key,
+            name,
+        } => rt.block_on(async {
+            let pk = hex32(&public_key, "--public-key must be 64 hex characters")?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(&to, &k, types::MANAGEMENT_APPROVED, admin_cli::management_approved(&pk, &name), "", "").await?;
+            println!("management server {name} approved");
+            Ok(())
+        }),
+        AdminCmd::ManagementRevoke { to, key, node } => rt.block_on(async {
+            let id = hex32(&node, "--node must be 64 hex characters")?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(&to, &k, types::MANAGEMENT_REVOKED, admin_cli::management_revoked(&id, &to.reason), "", "").await?;
+            println!("management server revoked");
             Ok(())
         }),
         AdminCmd::UpdatePublish { to, key, file, sig } => rt.block_on(async {

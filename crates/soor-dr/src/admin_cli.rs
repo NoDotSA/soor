@@ -41,6 +41,28 @@ impl Conn {
         })
     }
 
+    /// Dials the DR as `key` (an approved management server's identity).
+    pub async fn connect_as(
+        key: &soor_core::NodeKey,
+        addr: SocketAddr,
+        dr_id: [u8; 32],
+    ) -> Result<Self, Error> {
+        let ch = crate::peer::channel(key, addr, dr_id).await?;
+        Ok(Self {
+            client: ControlClient::new(ch).max_decoding_message_size(soor_proto::MAX_GRPC_MESSAGE),
+        })
+    }
+
+    /// The cluster's state (for approved management servers).
+    pub async fn view(&mut self) -> Result<soor_proto::v1::ViewResp, Error> {
+        Ok(self
+            .client
+            .view(soor_proto::v1::ViewReq {})
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?
+            .into_inner())
+    }
+
     pub async fn submit(
         &mut self,
         kind: &str,
@@ -318,6 +340,24 @@ pub fn update_published(binary: &[u8], minisig: &str) -> Result<Vec<u8>, Error> 
         signature: minisig.to_owned(),
     }
     .encode_to_vec())
+}
+
+/// Approves a management server by its Ed25519 public key.
+pub fn management_approved(public_key: &[u8; 32], name: &str) -> Vec<u8> {
+    pb::ManagementApproved {
+        node: Some(node(blake3::hash(public_key).as_bytes())),
+        public_key: public_key.to_vec(),
+        name: name.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub fn management_revoked(id: &[u8; 32], reason: &str) -> Vec<u8> {
+    pb::ManagementRevoked {
+        node: Some(node(id)),
+        reason: reason.to_owned(),
+    }
+    .encode_to_vec()
 }
 
 pub fn licence_installed(file: Vec<u8>) -> Vec<u8> {
@@ -604,6 +644,14 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
         types::REQUEST_OBJECTED => pb::RequestObjected::decode(payload).map_or_else(
             |_| "malformed".into(),
             |r| format!("object to request {}: {}", hex::encode(&r.request_id), r.note),
+        ),
+        types::MANAGEMENT_APPROVED => pb::ManagementApproved::decode(payload).map_or_else(
+            |_| "approve a management server (unreadable)".into(),
+            |m| format!("approve management server {} ({})", m.name, hex::encode(m.node.map(|n| n.id).unwrap_or_default())),
+        ),
+        types::MANAGEMENT_REVOKED => pb::ManagementRevoked::decode(payload).map_or_else(
+            |_| "revoke a management server (unreadable)".into(),
+            |m| format!("REVOKE management server {}", hex::encode(m.node.map(|n| n.id).unwrap_or_default())),
         ),
         types::UPDATE_PUBLISHED => pb::UpdatePublished::decode(payload).map_or_else(
             |_| "publish an update (unreadable)".into(),

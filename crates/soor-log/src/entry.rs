@@ -49,6 +49,8 @@ pub mod types {
     pub const RESTORE_VERIFIED: &str = "RestoreVerified";
     pub const KEY_RING_UPDATED: &str = "KeyRingUpdated";
     pub const UPDATE_PUBLISHED: &str = "UpdatePublished";
+    pub const MANAGEMENT_APPROVED: &str = "ManagementApproved";
+    pub const MANAGEMENT_REVOKED: &str = "ManagementRevoked";
 
     /// Setting keys (unknown keys are kept and ignored).
     pub mod settings {
@@ -114,6 +116,8 @@ pub mod types {
                 | RESTORE_VERIFIED
                 | KEY_RING_UPDATED
                 | UPDATE_PUBLISHED
+                | MANAGEMENT_APPROVED
+                | MANAGEMENT_REVOKED
         )
     }
 }

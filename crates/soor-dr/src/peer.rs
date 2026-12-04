@@ -51,6 +51,11 @@ fn caller<T>(req: &Request<T>) -> Result<([u8; 32], [u8; 32]), Status> {
     Ok((*blake3::hash(&key).as_bytes(), key))
 }
 
+/// The calling node's ID, from its TLS certificate.
+pub(crate) fn caller_id<T>(req: &Request<T>) -> Result<[u8; 32], Status> {
+    caller(req).map(|(id, _)| id)
+}
+
 fn node(id: &[u8; 32]) -> PbNodeId {
     PbNodeId { id: id.to_vec() }
 }
