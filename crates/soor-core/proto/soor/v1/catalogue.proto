@@ -85,6 +85,7 @@ message SnapshotRecord {
   ChunkPtr root = 16;
   bytes series_id = 17;
   RetentionPolicy retention = 18;
+  uint32 os = 19;                 // 0 unknown, 1 Unix, 2 Windows: how entry names are encoded
 }
 
 // One piece of a database's continuous log (Postgres WAL), sealed as a

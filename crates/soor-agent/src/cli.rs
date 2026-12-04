@@ -137,6 +137,9 @@ enum Cmd {
         /// Do not ask before replacing files in the original location.
         #[arg(long)]
         yes: bool,
+        /// Owners by numeric user and group IDs, not by name.
+        #[arg(long)]
+        numeric_ids: bool,
     },
     /// Run the agent: back up on schedule until stopped.
     Run {
@@ -350,6 +353,7 @@ where
             existing,
             dry_run,
             yes,
+            numeric_ids,
             ..
         } => {
             let args = RestoreArgs {
@@ -363,6 +367,7 @@ where
                 existing,
                 dry_run,
                 yes,
+                numeric_ids,
             };
             match restore_cmd(config.as_deref(), &args, input, out) {
                 Ok(true) => 0,
@@ -579,6 +584,7 @@ struct RestoreArgs {
     existing: String,
     dry_run: bool,
     yes: bool,
+    numeric_ids: bool,
 }
 
 fn parse_priority(s: &str) -> Result<u32, Error> {
@@ -715,16 +721,37 @@ fn restore_cmd(
     let stamp = jiff::Timestamp::now()
         .strftime("%Y%m%dT%H%M%SZ")
         .to_string();
-    let items = restore::plan(&ring, &fetch, &root, &scope, &a.target)?;
+    // The system it was taken on decides how names and permissions read.
+    let record = snap
+        .snapshot_record
+        .as_ref()
+        .and_then(|r| ChunkPtr::try_from(r).ok())
+        .ok_or(Error::Protocol("snapshot without a record"))?;
+    let record = ring.open_snapshot_record(&fetch.one(&record)?)?;
+    let source_os = crate::meta::SourceOs::of_record(record.os, &record.folders);
+    let foreign = source_os != crate::meta::SourceOs::local();
+    if foreign && a.target == restore::Target::Original {
+        return Err(Error::Usage(
+            "this snapshot was taken on another kind of system; restore it with --target".into(),
+        ));
+    }
+    let items = restore::plan_from(&ring, &fetch, &root, &scope, &a.target, source_os)?;
     if items.is_empty() {
         return Err(Error::Usage("nothing in the snapshot matches".into()));
     }
+    let meta_dir = match &a.target {
+        restore::Target::Into(d) => Some(d.clone()),
+        restore::Target::Original => None,
+    };
     let restorer = |dry_run| restore::Restorer {
         ring: &ring,
         fetch: &fetch,
         existing,
         dry_run,
         stamp: stamp.clone(),
+        source_os,
+        numeric_ids: a.numeric_ids,
+        meta_dir: meta_dir.clone(),
     };
     let risky = a.target == restore::Target::Original
         && matches!(
@@ -740,6 +767,16 @@ fn restore_cmd(
             plan.replaced,
             plan.skipped.len()
         );
+        for o in &plan.owners {
+            let _ = writeln!(out, "  owner {o}");
+        }
+        if !plan.untranslated.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {} entries carry permissions this system cannot apply; their originals go to .soor-meta/",
+                plan.untranslated.len()
+            );
+        }
         if a.dry_run {
             return Ok(plan.failed.is_empty());
         }
@@ -777,6 +814,16 @@ fn restore_cmd(
             "  {} files had changed while they were backed up",
             r.inconsistent
         );
+    }
+    if !r.untranslated.is_empty() {
+        let _ = writeln!(
+            out,
+            "  warning: {} entries keep their original permissions in .soor-meta/ (not applicable on this system), e.g.:",
+            r.untranslated.len()
+        );
+        for p in r.untranslated.iter().take(10) {
+            let _ = writeln!(out, "    {}", p.display());
+        }
     }
     Ok(r.failed.is_empty())
 }

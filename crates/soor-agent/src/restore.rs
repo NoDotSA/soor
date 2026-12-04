@@ -66,6 +66,8 @@ pub struct Item {
     pub source: PathBuf,
     pub dest: PathBuf,
     pub entry: Entry,
+    /// Its path in the catalogue, as hard links name their first link.
+    pub cat_path: Vec<u8>,
 }
 
 /// What a restore would do (dry run) or did.
@@ -82,6 +84,12 @@ pub struct Report {
     /// Restored files that were flagged as changing during the backup.
     pub inconsistent: u64,
     pub dirs: u64,
+    /// Entries whose permissions could not be applied here (another
+    /// system's security descriptors, owners or attributes); their
+    /// originals are in `.soor-meta/`.
+    pub untranslated: Vec<PathBuf>,
+    /// Owners as mapped: "ali (1001) -> ali (1004)".
+    pub owners: std::collections::BTreeSet<String>,
 }
 
 /// Reads chunks from a DR on behalf of synchronous code.
@@ -186,6 +194,32 @@ fn dest_for(target: &Target, source: &Path) -> PathBuf {
     }
 }
 
+/// A folder path written on another system, as a path here: `C:\data`
+/// becomes `C/data` on Unix (restored under a target directory).
+fn foreign_root(name: &std::ffi::OsStr, os: meta::SourceOs) -> PathBuf {
+    if os == meta::SourceOs::local() {
+        return PathBuf::from(name);
+    }
+    let s = name.to_string_lossy();
+    let bs = char::from(92);
+    s.split(['/', bs])
+        .filter(|c| !c.is_empty())
+        .map(|c| meta::safe_component(std::ffi::OsStr::new(c.trim_end_matches(':')), os))
+        .collect()
+}
+
+/// The catalogue path of a child (names joined with `/` in the writing
+/// system's encoding).
+fn cat_join(parent: &[u8], name: &[u8], os: meta::SourceOs) -> Vec<u8> {
+    let mut v = parent.to_vec();
+    match os {
+        meta::SourceOs::Windows => v.extend_from_slice(&u16::from(b'/').to_le_bytes()),
+        meta::SourceOs::Unix => v.push(b'/'),
+    }
+    v.extend_from_slice(name);
+    v
+}
+
 /// Walks the catalogue and lists what falls under `scope` (all when empty).
 pub fn plan(
     ring: &KeyRing,
@@ -194,20 +228,37 @@ pub fn plan(
     scope: &[PathBuf],
     target: &Target,
 ) -> Result<Vec<Item>, Error> {
+    plan_from(ring, fetch, root, scope, target, meta::SourceOs::local())
+}
+
+/// `plan` for a catalogue written on `os`.
+pub fn plan_from(
+    ring: &KeyRing,
+    fetch: &Fetcher,
+    root: &ChunkPtr,
+    scope: &[PathBuf],
+    target: &Target,
+    os: meta::SourceOs,
+) -> Result<Vec<Item>, Error> {
     let wanted = |p: &Path| scope.is_empty() || scope.iter().any(|s| p.starts_with(s));
     let needed =
         |p: &Path| scope.is_empty() || scope.iter().any(|s| p.starts_with(s) || s.starts_with(p));
     let mut items = Vec::new();
-    let mut stack: Vec<(Option<PathBuf>, ChunkPtr)> = vec![(None, *root)];
+    // (parent path and catalogue path, tree)
+    type Pending = (Option<(PathBuf, Vec<u8>)>, ChunkPtr);
+    let mut stack: Vec<Pending> = vec![(None, *root)];
     while let Some((parent, tree)) = stack.pop() {
         let entries = ring.read_dir(&tree, |id| fetch.one(id))?;
         for e in entries {
-            let Some(name) = meta::name_from_bytes(&e.name) else {
+            let Some(name) = meta::name_from(&e.name, os) else {
                 continue;
             };
-            let source = match &parent {
-                None => PathBuf::from(name),
-                Some(p) => p.join(name),
+            let (source, cat_path) = match &parent {
+                None => (foreign_root(&name, os), e.name.clone()),
+                Some((p, cp)) => (
+                    p.join(meta::safe_component(&name, os)),
+                    cat_join(cp, &e.name, os),
+                ),
             };
             if !needed(&source) {
                 continue;
@@ -215,13 +266,14 @@ pub fn plan(
             if e.r#type == Type::Dir as i32
                 && let Some(sub) = e.subtree.as_ref().and_then(|s| ChunkPtr::try_from(s).ok())
             {
-                stack.push((Some(source.clone()), sub));
+                stack.push((Some((source.clone(), cat_path.clone())), sub));
             }
             if wanted(&source) {
                 items.push(Item {
                     dest: dest_for(target, &source),
                     source,
                     entry: e,
+                    cat_path,
                 });
             }
         }
@@ -272,6 +324,25 @@ pub struct Restorer<'a> {
     pub dry_run: bool,
     /// Timestamp used in keep-both names.
     pub stamp: String,
+    /// The system the snapshot was taken on.
+    pub source_os: meta::SourceOs,
+    /// Owners by their numeric IDs, not by name.
+    pub numeric_ids: bool,
+    /// Where permissions that cannot be applied are kept
+    /// (`<dir>/.soor-meta/<path>.json`).
+    pub meta_dir: Option<PathBuf>,
+}
+
+/// What to do with one entry's ownership and permissions here.
+struct Applied {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    owner: Option<(u32, u32)>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    mode: Option<u32>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    readonly: bool,
+    /// Something could not be applied: keep the originals aside.
+    untranslated: bool,
 }
 
 impl Restorer<'_> {
@@ -299,10 +370,147 @@ impl Restorer<'_> {
             // directory would refuse new children.
             for (p, e) in dirs.iter().rev() {
                 let _ = set_mtime(p, e.mtime_ns);
-                apply_meta(p, e, false);
+                let a = self.translate(e, false, &mut r);
+                apply_meta(p, &a, false);
+            }
+        }
+        // What could not be applied, kept next to the restore.
+        for it in items {
+            let ty = Type::try_from(it.entry.r#type).unwrap_or(Type::Socket);
+            let a = self.translate(&it.entry, ty == Type::File, &mut Report::default());
+            if a.untranslated {
+                r.untranslated.push(it.dest.clone());
+                if !self.dry_run {
+                    self.sidecar(it);
+                }
             }
         }
         r
+    }
+
+    /// How an entry's owner and permissions apply on this system.
+    fn translate(&self, e: &Entry, is_file: bool, r: &mut Report) -> Applied {
+        const READONLY: u32 = 0x1;
+        const PLAIN_ATTRS: u32 = 0x1 | 0x20 | 0x80 | 0x10; // read-only, archive, normal, directory
+        let local = meta::SourceOs::local();
+        let has_extra = !e.xattrs.is_empty() || !e.windows_sd.is_empty() || !e.ads.is_empty();
+        match (self.source_os, local) {
+            (meta::SourceOs::Unix, meta::SourceOs::Unix) => {
+                let (uid, gid) = self.map_owner(e, r);
+                let mut mode = e.mode & 0o7777;
+                if uid != e.uid || gid != e.gid {
+                    // Never hand setuid/setgid to someone else.
+                    mode &= !0o6000;
+                }
+                Applied {
+                    owner: Some((uid, gid)),
+                    mode: Some(mode),
+                    readonly: false,
+                    untranslated: !e.xattrs.is_empty(),
+                }
+            }
+            (meta::SourceOs::Windows, meta::SourceOs::Windows) => Applied {
+                owner: None,
+                mode: None,
+                readonly: is_file && e.windows_attrs & READONLY != 0,
+                untranslated: !e.windows_sd.is_empty() || !e.ads.is_empty(),
+            },
+            (meta::SourceOs::Windows, meta::SourceOs::Unix) => {
+                let ro = e.windows_attrs & READONLY != 0;
+                Applied {
+                    owner: None,
+                    mode: Some(match (is_file, ro) {
+                        (true, true) => 0o444,
+                        (true, false) => 0o644,
+                        (false, _) => 0o755,
+                    }),
+                    readonly: false,
+                    untranslated: has_extra || e.windows_attrs & !PLAIN_ATTRS != 0,
+                }
+            }
+            (meta::SourceOs::Unix, meta::SourceOs::Windows) => Applied {
+                owner: None,
+                mode: None,
+                readonly: is_file && e.mode & 0o222 == 0,
+                // Owner and mode bits have no place here.
+                untranslated: true,
+            },
+        }
+    }
+
+    /// The owner here: by user and group name, else the numeric IDs (always
+    /// with `numeric_ids`). Records the mapping for the report.
+    fn map_owner(&self, e: &Entry, r: &mut Report) -> (u32, u32) {
+        #[cfg(unix)]
+        {
+            use nix::unistd::{Gid, Group, Uid, User};
+            let uid = if self.numeric_ids || e.user.is_empty() {
+                e.uid
+            } else {
+                User::from_name(&e.user)
+                    .ok()
+                    .flatten()
+                    .map_or(e.uid, |u| u.uid.as_raw())
+            };
+            let gid = if self.numeric_ids || e.group.is_empty() {
+                e.gid
+            } else {
+                Group::from_name(&e.group)
+                    .ok()
+                    .flatten()
+                    .map_or(e.gid, |g| g.gid.as_raw())
+            };
+            if !e.user.is_empty() {
+                let here = User::from_uid(Uid::from_raw(uid))
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| "?".to_owned(), |u| u.name);
+                r.owners
+                    .insert(format!("{} ({}) -> {here} ({uid})", e.user, e.uid));
+            }
+            if !e.group.is_empty() {
+                let here = Group::from_gid(Gid::from_raw(gid))
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| "?".to_owned(), |g| g.name);
+                r.owners
+                    .insert(format!("group {} ({}) -> {here} ({gid})", e.group, e.gid));
+            }
+            (uid, gid)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = r;
+            (e.uid, e.gid)
+        }
+    }
+
+    /// Writes an entry's original ownership and permissions to
+    /// `.soor-meta/<path>.json` under the restore's target directory.
+    fn sidecar(&self, it: &Item) {
+        let Some(dir) = &self.meta_dir else { return };
+        let mut p = dir.join(".soor-meta").join(relative(&it.source));
+        let mut name = p.file_name().unwrap_or_default().to_os_string();
+        name.push(".json");
+        p.set_file_name(name);
+        let e = &it.entry;
+        let v = serde_json::json!({
+            "path": it.source.to_string_lossy(),
+            "system": match self.source_os { meta::SourceOs::Unix => "unix", meta::SourceOs::Windows => "windows" },
+            "mode": e.mode,
+            "uid": e.uid,
+            "gid": e.gid,
+            "user": e.user,
+            "group": e.group,
+            "windows_attrs": e.windows_attrs,
+            "windows_sd": hex::encode(&e.windows_sd),
+            "xattrs": e.xattrs.iter().map(|x| serde_json::json!({"name": hex::encode(&x.name), "value": hex::encode(&x.value)})).collect::<Vec<_>>(),
+            "streams": e.ads.iter().map(|a| hex::encode(&a.name)).collect::<Vec<_>>(),
+        });
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&p, serde_json::to_vec_pretty(&v).unwrap_or_default());
     }
 
     fn dir<'i>(
@@ -334,8 +542,9 @@ impl Restorer<'_> {
         if replaces {
             r.replaced += 1;
         }
-        let key = meta::name_bytes(it.source.as_os_str());
+        let key = it.cat_path.clone();
         if self.dry_run {
+            let _ = self.translate(&it.entry, true, r);
             r.restored += 1;
             restored_at.insert(key, dest);
             return Ok(());
@@ -360,7 +569,8 @@ impl Restorer<'_> {
             let _ = fs::remove_file(&tmp);
             return Err(Error::Io(tmp, e));
         }
-        apply_meta(&tmp, &it.entry, true);
+        let a = self.translate(&it.entry, true, r);
+        apply_meta(&tmp, &a, true);
         if replaces && cfg!(windows) {
             // rename does not replace a read-only file on Windows.
             if let Ok(m) = fs::metadata(&dest) {
@@ -439,7 +649,7 @@ impl Restorer<'_> {
         if self.dry_run {
             return Ok(());
         }
-        let target = meta::name_from_bytes(&it.entry.link_target)
+        let target = meta::name_from(&it.entry.link_target, self.source_os)
             .ok_or_else(|| Error::Restore("bad link target".into()))?;
         make_symlink(Path::new(&target), &it.dest).map_err(|e| Error::Io(it.dest.clone(), e))
     }
@@ -487,21 +697,24 @@ fn set_mtime(path: &Path, ns: i64) -> std::io::Result<()> {
 }
 
 /// Permissions (and ownership when running as root). Best effort.
-fn apply_meta(path: &Path, e: &Entry, is_file: bool) {
+fn apply_meta(path: &Path, a: &Applied, is_file: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if nix::unistd::geteuid().is_root() {
-            let _ = std::os::unix::fs::chown(path, Some(e.uid), Some(e.gid));
+        if let Some((uid, gid)) = a.owner
+            && nix::unistd::geteuid().is_root()
+        {
+            let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
         }
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(e.mode & 0o7777));
+        if let Some(mode) = a.mode {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
         let _ = is_file;
     }
     #[cfg(windows)]
     {
-        const READONLY: u32 = 0x1;
         if is_file
-            && e.windows_attrs & READONLY != 0
+            && a.readonly
             && let Ok(m) = fs::metadata(path)
         {
             let mut p = m.permissions();
@@ -511,7 +724,7 @@ fn apply_meta(path: &Path, e: &Entry, is_file: bool) {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (path, e, is_file);
+        let _ = (path, a, is_file);
     }
 }
 

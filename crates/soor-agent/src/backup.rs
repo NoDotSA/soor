@@ -1037,6 +1037,7 @@ impl Run<'_> {
             key_id: self.ring.current_key_id(),
             series_id: series.to_vec(),
             retention: Some(policy.into()),
+            os: crate::meta::SourceOs::local().wire(),
         }
     }
 

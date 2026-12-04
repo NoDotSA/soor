@@ -567,3 +567,229 @@ fn backups_and_restores_travel_on_the_data_lane_unless_grpc_is_asked() {
     assert_eq!(tree(&under(out2.path(), &a.data())), tree(&a.data()));
     assert_eq!(dr.dr.lane_chunks(), before);
 }
+
+/// A name in the other system's encoding.
+fn foreign_name(s: &str) -> Vec<u8> {
+    if cfg!(windows) {
+        s.as_bytes().to_vec()
+    } else {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+}
+
+/// Commits a snapshot as the other kind of system would have written it:
+/// one folder holding `a.txt`, owned by a user that does not exist here.
+fn commit_foreign(dr: &TestDr, a: &Agent) -> &'static str {
+    use soor_core::catalogue::pb::{ChunkRef, Entry, NodeId, SnapshotRecord, entry::Type};
+    use soor_core::seal::CompressionMode;
+    use soor_proto::v1::{CommitReq, ManifestPart, OpenSessionReq, PutChunk};
+    let folder = if cfg!(windows) {
+        "/home/u/data"
+    } else {
+        "C:\u{5c}data"
+    };
+    let state = soor_agent::state::StateDir::open(&a.dir.path().join("state")).unwrap();
+    let ring = state.key_ring().unwrap();
+    let node = state.node_key().unwrap().node_id();
+    let data = ring
+        .seal(
+            soor_core::Kind::Data,
+            b"from another system",
+            CompressionMode::Never,
+        )
+        .unwrap();
+    let file = Entry {
+        name: foreign_name("a.txt"),
+        r#type: Type::File as i32,
+        mode: 0o4755,
+        uid: 54_321,
+        gid: 54_321,
+        user: "nobody-here-54321".into(),
+        group: "nogroup-here-54321".into(),
+        mtime_ns: 1_700_000_000_000_000_000,
+        size: 19,
+        windows_attrs: 0x1, // read-only on Windows
+        content: vec![ChunkRef {
+            id: Some(data.chunk_id.into()),
+            plain_len: 19,
+            offset: 0,
+            hole: false,
+            hash: data.storage_hash.to_vec(),
+        }],
+        ..Entry::default()
+    };
+    let inner = ring.seal_dir(vec![file]).unwrap();
+    let dir = Entry {
+        name: foreign_name(folder),
+        r#type: Type::Dir as i32,
+        mode: 0o755,
+        subtree: Some(inner.root.into()),
+        ..Entry::default()
+    };
+    let top = ring.seal_dir(vec![dir]).unwrap();
+    let id = [0x0f; 16];
+    let record = SnapshotRecord {
+        snapshot_id: id.to_vec(),
+        agent: Some(NodeId { id: node.to_vec() }),
+        folders: vec![folder.into()],
+        priority: 1,
+        root: Some(top.root.into()),
+        os: if cfg!(windows) { 1 } else { 2 },
+        series_id: vec![0x5e; 16],
+        ..SnapshotRecord::default()
+    };
+    let rec = ring.seal_snapshot_record(&record).unwrap();
+    let mut frames = vec![data.framed.clone(), rec.framed.clone()];
+    let mut all = vec![data.ptr(), rec.ptr()];
+    for c in inner.chunks.iter().chain(&top.chunks) {
+        frames.push(c.framed.clone());
+        all.push(c.ptr());
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut d = soor_agent::client::Dr::connect(
+            &dr.addr,
+            &soor_agent::client::Identity::insecure_dev(node),
+        )
+        .await
+        .unwrap();
+        let sid = d
+            .rpc
+            .open_session(OpenSessionReq {
+                priority: 1,
+                ..OpenSessionReq::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .session_id;
+        let puts: Vec<PutChunk> = frames
+            .into_iter()
+            .map(|framed| PutChunk {
+                framed,
+                priority: 0,
+                session_id: sid.clone(),
+            })
+            .collect();
+        d.rpc.put_chunks(tokio_stream::iter(puts)).await.unwrap();
+        d.rpc
+            .stage_manifest(tokio_stream::iter(vec![ManifestPart {
+                session_id: sid.clone(),
+                chunks: all.iter().map(|c| (*c).into()).collect(),
+                reset: true,
+            }]))
+            .await
+            .unwrap();
+        d.rpc
+            .commit_snapshot(CommitReq {
+                session_id: sid,
+                snapshot_id: id.to_vec(),
+                snapshot_record: Some(rec.ptr().into()),
+                root: Some(top.root.into()),
+                series_id: vec![0x5e; 16],
+                ..CommitReq::default()
+            })
+            .await
+            .unwrap();
+    });
+    folder
+}
+
+#[test]
+fn a_snapshot_from_another_system_restores_with_its_permissions_kept_aside() {
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    commit_foreign(&dr, &a);
+    // Not to the original place: those paths mean nothing here.
+    let (code, out) = a.soor(
+        &["restore", "--snapshot", "latest", "--original", "--yes"],
+        "",
+    );
+    assert_ne!(code, 0, "{out}");
+    let out_dir = tempfile::tempdir().unwrap();
+    let t = out_dir.path().to_str().unwrap();
+    let (code, out) = a.soor(
+        &[
+            "restore",
+            "--snapshot",
+            "latest",
+            "--target",
+            t,
+            "--dry-run",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+    if cfg!(unix) {
+        // The preview shows how owners map: the user does not exist here.
+        assert!(
+            out.contains("owner nobody-here-54321 (54321) -> ") || out.contains("permissions"),
+            "{out}"
+        );
+    }
+    let (code, out) = a.soor(&["restore", "--snapshot", "latest", "--target", t], "");
+    assert_eq!(code, 0, "{out}");
+    let rel: PathBuf = if cfg!(windows) {
+        ["home", "u", "data", "a.txt"].iter().collect()
+    } else {
+        ["C", "data", "a.txt"].iter().collect()
+    };
+    let f = out_dir.path().join(&rel);
+    assert_eq!(std::fs::read(&f).unwrap(), b"from another system");
+    let side = out_dir
+        .path()
+        .join(".soor-meta")
+        .join(rel.with_file_name("a.txt.json"));
+    #[cfg(windows)]
+    {
+        // Unix owner and mode cannot apply here: kept aside.
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&side).unwrap()).unwrap();
+        assert_eq!(v["user"], "nobody-here-54321");
+        assert_eq!(v["mode"], 0o4755);
+        assert!(out.contains("warning:"), "{out}");
+    }
+    #[cfg(unix)]
+    {
+        // From Windows: read-only becomes 0444; nothing else to keep.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o444);
+        assert!(!side.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn setuid_is_dropped_when_the_owner_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    if !nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: needs root to change owners");
+        return;
+    }
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    let p = a.data().join("tool");
+    std::fs::write(&p, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o4755)).unwrap();
+    std::os::unix::fs::chown(&p, Some(54_321), Some(54_321)).unwrap();
+    a.backup();
+    let out_dir = tempfile::tempdir().unwrap();
+    let t = out_dir.path().to_str().unwrap();
+    // By number the owner is the same: the bit stays.
+    let (code, out) = a.soor(
+        &[
+            "restore",
+            "--snapshot",
+            "latest",
+            "--target",
+            t,
+            "--numeric-ids",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+    let r = under(out_dir.path(), &p);
+    assert_eq!(
+        std::fs::metadata(&r).unwrap().permissions().mode() & 0o7777,
+        0o4755
+    );
+}

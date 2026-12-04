@@ -54,6 +54,98 @@ pub fn name_from_bytes(b: &[u8]) -> Option<std::ffi::OsString> {
     }
 }
 
+/// The system a catalogue was written on, which decides how its entry
+/// names are encoded: raw bytes (Unix) or UTF-16LE (Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceOs {
+    Unix,
+    Windows,
+}
+
+impl SourceOs {
+    pub fn local() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Unix
+        }
+    }
+
+    /// `SnapshotRecord.os`.
+    pub fn wire(self) -> u32 {
+        match self {
+            Self::Unix => 1,
+            Self::Windows => 2,
+        }
+    }
+
+    /// From a snapshot record; for records that do not say, guessed from
+    /// its folders (a drive letter means Windows).
+    pub fn of_record(os: u32, folders: &[String]) -> Self {
+        match os {
+            1 => Self::Unix,
+            2 => Self::Windows,
+            _ => {
+                let drive = |f: &String| {
+                    let b = f.as_bytes();
+                    b.len() >= 2
+                        && b.first().is_some_and(u8::is_ascii_alphabetic)
+                        && b.get(1) == Some(&b':')
+                };
+                if folders.iter().any(drive) {
+                    Self::Windows
+                } else {
+                    Self::Unix
+                }
+            }
+        }
+    }
+}
+
+/// A catalogue name written on `os`, for this system. Names from the other
+/// system are converted (lossily where they cannot be represented); on
+/// Windows, characters it forbids in names become `_`.
+pub fn name_from(b: &[u8], os: SourceOs) -> Option<std::ffi::OsString> {
+    if os == SourceOs::local() {
+        return name_from_bytes(b);
+    }
+    let s = match os {
+        SourceOs::Windows => {
+            if !b.len().is_multiple_of(2) {
+                return None;
+            }
+            let wide: Vec<u16> = b
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            String::from_utf16_lossy(&wide)
+        }
+        SourceOs::Unix => String::from_utf8_lossy(b).into_owned(),
+    };
+    Some(s.into())
+}
+
+/// A name from another system made safe as one path component here.
+pub fn safe_component(name: &std::ffi::OsStr, os: SourceOs) -> std::ffi::OsString {
+    if os == SourceOs::local() {
+        return name.to_os_string();
+    }
+    let forbidden = |c: char| {
+        if cfg!(windows) {
+            matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || u32::from(c) < 32
+        } else {
+            c == '/' || c == '\0'
+        }
+    };
+    name.to_string_lossy()
+        .chars()
+        .map(|c| if forbidden(c) { '_' } else { c })
+        .collect::<String>()
+        .into()
+}
+
 /// What a cached file is compared on to decide it is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
