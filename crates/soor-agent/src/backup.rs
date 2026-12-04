@@ -280,12 +280,40 @@ pub type JournalPosition = (String, u64, i64);
 pub struct Frozen {
     #[cfg(windows)]
     _shadows: Option<crate::vss::Shadows>,
+    #[cfg(target_os = "linux")]
+    helper: Option<crate::helper::Snapshots>,
+    /// Paths of the live filesystems to leave out (where the snapshots
+    /// themselves appear).
+    pub exclude: Vec<std::path::PathBuf>,
+}
+
+impl Frozen {
+    fn none() -> Self {
+        Self {
+            #[cfg(windows)]
+            _shadows: None,
+            #[cfg(target_os = "linux")]
+            helper: None,
+            exclude: Vec::new(),
+        }
+    }
+
+    /// Fails when a snapshot broke while it was read (an LVM snapshot that
+    /// ran out of space): the backup would not be consistent.
+    pub fn check(&mut self) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        if let Some(h) = &mut self.helper {
+            h.check().map_err(Error::Snapshot)?;
+        }
+        Ok(())
+    }
 }
 
 /// Takes the filesystem snapshots a group's folders ask for. Returns the
 /// view to keep alive and, per folder, where to read it from.
 pub fn snapshot(
     folders: &[&Folder],
+    helper_socket: &std::path::Path,
 ) -> Result<(Frozen, Vec<(std::path::PathBuf, std::path::PathBuf)>), Error> {
     use crate::config::SnapshotMode;
     let wanted: Vec<&Folder> = folders
@@ -298,8 +326,9 @@ pub fn snapshot(
         .any(|f| f.snapshot.value == SnapshotMode::Required);
     #[cfg(windows)]
     {
+        let _ = helper_socket;
         if wanted.is_empty() {
-            return Ok((Frozen { _shadows: None }, Vec::new()));
+            return Ok((Frozen::none(), Vec::new()));
         }
         let paths: Vec<&std::path::Path> = wanted.iter().map(|f| f.path.as_path()).collect();
         let volumes = crate::vss::volumes(&paths);
@@ -322,24 +351,50 @@ pub fn snapshot(
                     map.push((f.path.clone(), dev.join(rest)));
                 }
                 tracing::info!(volumes = volumes.len(), "reading from VSS snapshots");
-                Ok((Frozen { _shadows: Some(s) }, map))
+                let mut f = Frozen::none();
+                f._shadows = Some(s);
+                Ok((f, map))
             }
             Err(e) if required => Err(Error::Snapshot(e)),
             Err(e) => {
                 tracing::error!(error = %e, "alert: no VSS snapshot; reading live files (snapshot = auto)");
-                Ok((Frozen { _shadows: None }, Vec::new()))
+                Ok((Frozen::none(), Vec::new()))
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
+        if wanted.is_empty() {
+            return Ok((Frozen::none(), Vec::new()));
+        }
+        let paths: Vec<&std::path::Path> = wanted.iter().map(|f| f.path.as_path()).collect();
+        match crate::helper::Snapshots::take(helper_socket, &paths) {
+            Ok((h, map, exclude)) => {
+                tracing::info!(folders = map.len(), "reading from filesystem snapshots");
+                let mut f = Frozen::none();
+                f.helper = Some(h);
+                f.exclude = exclude;
+                Ok((f, map))
+            }
+            Err(e) if required => Err(Error::Snapshot(e)),
+            Err(e) => {
+                // Snapshots are taken where available; plain filesystems
+                // have none.
+                tracing::warn!(reason = %e, "no filesystem snapshot; reading live files (snapshot = auto)");
+                Ok((Frozen::none(), Vec::new()))
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = helper_socket;
         if required {
             return Err(Error::Snapshot(
                 "filesystem snapshots are not available on this platform yet".into(),
             ));
         }
         let _ = wanted;
-        Ok((Frozen {}, Vec::new()))
+        Ok((Frozen::none(), Vec::new()))
     }
 }
 
@@ -480,7 +535,42 @@ impl Run<'_> {
             let dirty = complete.then(|| crate::scan::Dirty::new(changed));
             Ok((dirty, positions))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            // One journal (the helper's) for every watched filesystem.
+            const VOLUME: &str = "fanotify";
+            let socket = &self.cfg.journal_socket.value;
+            let paths: Vec<&std::path::Path> = folders.iter().map(|f| f.path.as_path()).collect();
+            let (instance, seq) = match crate::helper::position(socket, &paths) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::info!(reason = %e, "no change journal; listing every directory");
+                    return Ok((None, Vec::new()));
+                }
+            };
+            let Ok(seq_i) = i64::try_from(seq) else {
+                return Ok((None, Vec::new()));
+            };
+            let positions = vec![(VOLUME.to_owned(), instance, seq_i)];
+            let since = self
+                .db
+                .journals(series)?
+                .into_iter()
+                .find(|(v, id, _)| v == VOLUME && *id == instance)
+                .and_then(|(_, _, s)| u64::try_from(s).ok());
+            let dirty = match since.map(|s| crate::helper::changed(socket, instance, s)) {
+                Some(Ok(Some(dirs))) => Some(crate::scan::Dirty::new(dirs)),
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "change journal unreadable; listing every directory");
+                    None
+                }
+                // First run since the helper started (it keeps no history),
+                // or events were lost.
+                _ => None,
+            };
+            Ok((dirty, positions))
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (series, folders);
             Ok((None, Vec::new()))
@@ -750,11 +840,13 @@ impl Run<'_> {
         let (scanned, mut sink) = tokio::task::block_in_place(|| {
             let mut sink = crate::cache::CacheSink::new(&cache)?;
             let refs: Vec<&Folder> = folders_owned.iter().collect();
-            let (_frozen, read_from) = snapshot(&refs)?;
+            let (mut frozen, read_from) = snapshot(&refs, &self.cfg.snapshot_socket.value)?;
+            let mut always_excluded = self.always_excluded();
+            always_excluded.extend(frozen.exclude.iter().cloned());
             let sc = Scanner {
                 ring: self.ring,
                 default_exclusions: self.cfg.default_exclusions.value,
-                always_excluded: self.always_excluded(),
+                always_excluded,
                 previous: &previous,
                 read_tries: 3,
                 read_from,
@@ -762,6 +854,7 @@ impl Run<'_> {
                 dirty: None,
             };
             let scanned = sc.scan(&refs, &mut sink)?;
+            frozen.check()?;
             Ok::<_, Error>((scanned, sink))
         })?;
         let snapshot_id = random16()?;
@@ -882,6 +975,7 @@ impl Run<'_> {
             let folders: Vec<Folder> = folders.iter().map(|f| (*f).clone()).collect();
             let default_exclusions = self.cfg.default_exclusions.value;
             let limits = self.cfg.limits.clone();
+            let snapshot_socket = self.cfg.snapshot_socket.value.clone();
             // The scan reads files and blocks on uploads; it runs on a
             // blocking thread and drives the async client through `rt`.
             let rt = Handle::current();
@@ -889,7 +983,9 @@ impl Run<'_> {
                 let mut up = Uploader::limited(rt, rpc, addr, session, &limits);
                 let refs: Vec<&Folder> = folders.iter().collect();
                 // The frozen view lives until the scan is done.
-                let (_frozen, read_from) = snapshot(&refs)?;
+                let (mut frozen, read_from) = snapshot(&refs, &snapshot_socket)?;
+                let mut excluded = excluded;
+                excluded.extend(frozen.exclude.iter().cloned());
                 let sc = Scanner {
                     ring,
                     default_exclusions,
@@ -901,6 +997,7 @@ impl Run<'_> {
                     dirty: dirty_now.as_ref(),
                 };
                 let scanned = sc.scan(&refs, &mut up)?;
+                frozen.check()?;
                 up.finish()?;
                 Ok::<(Scanned, UploadTotals), Error>((scanned, up.totals()))
             })?;

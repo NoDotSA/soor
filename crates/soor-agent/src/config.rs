@@ -215,6 +215,10 @@ pub fn parse_rate(s: &str) -> Option<Option<u64>> {
     (bytes > 0).then_some(Some(bytes))
 }
 
+/// Default sockets of the Linux helpers.
+pub const DEFAULT_JOURNAL_SOCKET: &str = "/run/soor/journal.sock";
+pub const DEFAULT_SNAPSHOT_SOCKET: &str = "/run/soor/snapshot.sock";
+
 /// Default size cap of the offline cache.
 pub const DEFAULT_CACHE_MAX_GB: u64 = 50;
 
@@ -402,6 +406,10 @@ pub struct Config {
     /// Where `cache` mode keeps encrypted chunks (excluded from backups).
     pub cache_dir: Setting<PathBuf>,
     pub cache_max_bytes: u64,
+    /// Socket of the change-journal helper (Linux).
+    pub journal_socket: Setting<PathBuf>,
+    /// Socket of the snapshot helper (Linux).
+    pub snapshot_socket: Setting<PathBuf>,
     pub limits: Limits,
     pub default_exclusions: Setting<bool>,
     pub folders: Vec<Folder>,
@@ -542,6 +550,7 @@ struct RawConfig {
     dr: Vec<Spanned<RawDr>>,
     limits: Option<Spanned<RawLimits>>,
     offline: Option<Spanned<RawOffline>>,
+    helpers: Option<Spanned<RawHelpers>>,
     #[serde(default)]
     folder: Vec<Spanned<RawFolder>>,
 }
@@ -565,6 +574,12 @@ struct RawOffline {
     mode: Option<Spanned<String>>,
     cache_dir: Option<Spanned<String>>,
     cache_max_gb: Option<Spanned<i64>>,
+}
+
+#[derive(Deserialize)]
+struct RawHelpers {
+    journal_socket: Option<Spanned<String>>,
+    snapshot_socket: Option<Spanned<String>>,
 }
 
 #[derive(Deserialize)]
@@ -644,6 +659,13 @@ const TOP: &[(&str, Schema)] = &[
             ("mode", Schema::Leaf),
             ("cache_dir", Schema::Leaf),
             ("cache_max_gb", Schema::Leaf),
+        ]),
+    ),
+    (
+        "helpers",
+        Schema::Table(&[
+            ("journal_socket", Schema::Leaf),
+            ("snapshot_socket", Schema::Leaf),
         ]),
     ),
     ("folder", Schema::TableArray(FOLDER)),
@@ -930,6 +952,19 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
         cache_dir.as_ref().map(|(p, _)| p.clone()),
         default_cache_dir(),
     );
+    let helpers = raw.helpers.as_ref().map(Spanned::get_ref);
+    let journal_socket = Setting::new(
+        helpers
+            .and_then(|h| h.journal_socket.as_ref())
+            .and_then(|s| absolute(s, "journal_socket", &mut d)),
+        PathBuf::from(DEFAULT_JOURNAL_SOCKET),
+    );
+    let snapshot_socket = Setting::new(
+        helpers
+            .and_then(|h| h.snapshot_socket.as_ref())
+            .and_then(|s| absolute(s, "snapshot_socket", &mut d)),
+        PathBuf::from(DEFAULT_SNAPSHOT_SOCKET),
+    );
 
     let default_exclusions = Setting::new(raw.default_exclusions.map(|s| s.into_inner()), true);
     let snapshot_default = Setting::new(
@@ -1050,6 +1085,8 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             offline,
             cache_dir: cache_dir_setting,
             cache_max_bytes,
+            journal_socket,
+            snapshot_socket,
             limits,
             default_exclusions,
             folders: folders.into_iter().map(|(f, _)| f).collect(),

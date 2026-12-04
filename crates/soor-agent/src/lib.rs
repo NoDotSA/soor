@@ -9,6 +9,8 @@ pub mod daemon;
 pub mod db;
 pub mod enroll;
 mod error;
+#[cfg(target_os = "linux")]
+pub mod helper;
 pub mod hooks;
 pub mod limits;
 pub mod meta;

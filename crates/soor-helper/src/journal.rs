@@ -25,8 +25,10 @@ const CAP: usize = 1_000_000;
 
 pub struct Journal {
     group: File,
-    /// A descriptor on each watched filesystem, by fsid.
-    mounts: HashMap<[u8; 8], File>,
+    /// A descriptor on each watched folder, by filesystem ID: a directory
+    /// is resolved through each (folders may be different mounts of one
+    /// filesystem).
+    mounts: HashMap<[u8; 8], Vec<File>>,
     watched: Vec<PathBuf>,
     changes: Changes,
     scope: Scope,
@@ -62,6 +64,22 @@ impl Journal {
             scope,
         };
         for f in j.scope.folders.clone() {
+            // Paths are reported as the kernel resolves them; a folder
+            // reached through a symbolic link would never match.
+            match std::fs::canonicalize(&f.path) {
+                Ok(real) if real == f.path => {}
+                Ok(_) => {
+                    eprintln!(
+                        "not watching {}: its path goes through a symbolic link",
+                        f.path.display()
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("not watching {}: {e}", f.path.display());
+                    continue;
+                }
+            }
             let fsid = match sys::fsid(&f.path) {
                 Ok(id) => id,
                 Err(e) => {
@@ -69,19 +87,17 @@ impl Journal {
                     continue;
                 }
             };
-            if !j.mounts.contains_key(&fsid) {
-                if let Err(e) = sys::fanotify_mark_filesystem(&j.group, &f.path) {
+            if !j.mounts.contains_key(&fsid)
+                && let Err(e) = sys::fanotify_mark_filesystem(&j.group, &f.path)
+            {
+                eprintln!("not watching {}: {e}", f.path.display());
+                continue;
+            }
+            match File::open(&f.path) {
+                Ok(d) => j.mounts.entry(fsid).or_default().push(d),
+                Err(e) => {
                     eprintln!("not watching {}: {e}", f.path.display());
                     continue;
-                }
-                match File::open(&f.path) {
-                    Ok(d) => {
-                        j.mounts.insert(fsid, d);
-                    }
-                    Err(e) => {
-                        eprintln!("not watching {}: {e}", f.path.display());
-                        continue;
-                    }
                 }
             }
             j.watched.push(f.path.clone());
@@ -155,15 +171,22 @@ impl Journal {
                     let (Some(fsid), Some(rest)) = (events::fsid(key), key.get(8..)) else {
                         continue;
                     };
-                    let Some(mount) = self.mounts.get(&fsid) else {
+                    let Some(fds) = self.mounts.get(&fsid) else {
                         continue;
                     };
-                    // Gone since (deleted): its parent changed too.
-                    let Ok(p) = sys::path_of_handle(mount, rest) else {
-                        continue;
-                    };
-                    if self.watched.iter().any(|w| p.starts_with(w)) && self.scope.covers(&p) {
-                        out.push(format!("dir {}", proto::path_hex(&p)));
+                    let mut seen = Vec::new();
+                    for fd in fds {
+                        // Gone since (deleted): its parent changed too.
+                        let Ok(p) = sys::path_of_handle(fd, rest) else {
+                            continue;
+                        };
+                        if self.watched.iter().any(|w| p.starts_with(w))
+                            && self.scope.covers(&p)
+                            && !seen.contains(&p)
+                        {
+                            out.push(format!("dir {}", proto::path_hex(&p)));
+                            seen.push(p);
+                        }
                     }
                 }
                 out.push("end".into());
