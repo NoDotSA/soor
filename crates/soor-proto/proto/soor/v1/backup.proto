@@ -169,7 +169,10 @@ message SnapshotInfo {
 }
 message ListSnapshotsResp { repeated SnapshotInfo snapshots = 1; }
 
-message RestorePrepareReq { bytes snapshot_id = 1; }
+// Places (or renews) a 24-hour restore hold on the snapshot at this DR, so
+// retention keeps it while it is restored; `release` ends the hold. The
+// stream reports how much of it is here until it is ready.
+message RestorePrepareReq { bytes snapshot_id = 1; bool release = 2; }
 message RestoreStatus {
   uint32 percent_ready = 1;
   uint64 eta_s = 2;

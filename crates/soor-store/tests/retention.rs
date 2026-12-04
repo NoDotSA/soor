@@ -349,3 +349,23 @@ fn log_just_before_a_base_backup_is_kept_for_clock_differences() {
     let have = ids(&s);
     assert!(!have.contains(&50) && have.contains(&51), "{have:?}");
 }
+
+#[test]
+fn a_snapshot_being_restored_is_kept_until_its_hold_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path(), true);
+    let keep1 = only(|p| p.keep_last = 1);
+    commit(&mut s, 1, MIDNIGHT + DAY, keep1);
+    // A restore of snapshot 1 starts and holds it for a day.
+    s.hold(&[1; 16], MIDNIGHT + DAY + 24 * HOUR).unwrap();
+    commit(&mut s, 2, MIDNIGHT + DAY + HOUR, keep1);
+    assert_eq!(ids(&s), HashSet::from([1, 2]), "held: not pruned");
+    // Done: released, and the next commit prunes it.
+    s.release(&[1; 16]).unwrap();
+    commit(&mut s, 3, MIDNIGHT + DAY + 2 * HOUR, keep1);
+    assert_eq!(ids(&s), HashSet::from([3]));
+    // A hold that ran out keeps nothing.
+    s.hold(&[3; 16], MIDNIGHT + DAY + 3 * HOUR).unwrap();
+    commit(&mut s, 4, MIDNIGHT + DAY + 4 * HOUR, keep1);
+    assert_eq!(ids(&s), HashSet::from([4]));
+}

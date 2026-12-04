@@ -51,6 +51,7 @@ impl Node {
         let (dr, _) = soor_dr::open(data.path(), cfg, soor_dr::system_now()).unwrap();
         let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_lane = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (agent_addr, admin_addr) = (backup.local_addr().unwrap(), admin.local_addr().unwrap());
         let (tx, rx) = oneshot::channel::<()>();
         let path = data.path().to_path_buf();
@@ -61,7 +62,7 @@ impl Node {
                 Listeners {
                     backup,
                     agent_tls: false,
-                    data: None,
+                    data: Some(data_lane),
                     peers: Some(peers),
                     admin: Some((admin, path)),
                 },
@@ -240,6 +241,30 @@ impl Agent {
         a
     }
 
+    /// A configuration naming every DR in `drs` (same state directory).
+    fn cfg_all(&self, drs: &[SocketAddr]) -> String {
+        let sub = self.dir.path().join("cfg-all");
+        std::fs::create_dir_all(&sub).unwrap();
+        let addrs: Vec<String> = drs.iter().map(ToString::to_string).collect();
+        let refs: Vec<&str> = addrs.iter().map(String::as_str).collect();
+        let cfg = write_config(
+            &sub,
+            &refs,
+            &format!(
+                "[[folder]]
+path = {}
+",
+                common::lit(&self.data())
+            ),
+        );
+        let text = std::fs::read_to_string(&cfg).unwrap().replace(
+            &common::lit(&sub.join("state")),
+            &common::lit(&self.dir.path().join("state")),
+        );
+        std::fs::write(&cfg, text).unwrap();
+        cfg.to_str().unwrap().to_owned()
+    }
+
     fn cfg(&self, dr: usize) -> String {
         self.dir
             .path()
@@ -388,4 +413,85 @@ async fn three_drs_converge_exclude_a_removed_one_and_repair_from_each_other() {
 
     dr2.stop().await;
     dr1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_reads_from_every_dr_in_parallel_and_releases_its_holds() {
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let (data2, peers2) = join(&dr1).await;
+    let dr2 = Node::start(data2, peers2, cfg(30 * 24 * 3_600_000)).await;
+    let agent = Agent::new(&[dr1.agent_addr, dr2.agent_addr]);
+    // Big enough that one request for its chunks is split between DRs.
+    agent.write("big.bin", &noise(40_000_000, 7));
+    agent.write("small.txt", b"small");
+    agent.backup(0);
+    eventually("DR2 to get the snapshot", async || {
+        dr2.snapshots().await == 1
+    })
+    .await;
+
+    let all = agent.cfg_all(&[dr1.agent_addr, dr2.agent_addr]);
+    let before = (dr1.dr.lane_chunks().1, dr2.dr.lane_chunks().1);
+    let out = tempfile::tempdir().unwrap();
+    let t = out.path().to_str().unwrap().to_owned();
+    let (code, msg) = tokio::task::spawn_blocking(move || {
+        soor(
+            &[
+                "restore",
+                "--snapshot",
+                "latest",
+                "--target",
+                &t,
+                "--config",
+                &all,
+            ],
+            "",
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "{msg}");
+    assert_eq!(tree(&under(out.path(), &agent.data())), tree(&agent.data()));
+    assert!(dr1.dr.lane_chunks().1 > before.0, "DR1 served part of it");
+    assert!(dr2.dr.lane_chunks().1 > before.1, "DR2 served part of it");
+    // The holds are gone once the restore is done.
+    for dr in [&dr1, &dr2] {
+        let held = dr
+            .dr
+            .with_store(|s, now| Ok(s.held(now).unwrap().len()))
+            .await
+            .unwrap();
+        assert_eq!(held, 0);
+    }
+
+    // With DR1 gone, DR2 alone serves the restore.
+    let all = agent.cfg_all(&[dr1.agent_addr, dr2.agent_addr]);
+    let _ = dr1.stop().await;
+    let out = tempfile::tempdir().unwrap();
+    let t = out.path().to_str().unwrap().to_owned();
+    let (code, msg) = tokio::task::spawn_blocking(move || {
+        soor(
+            &[
+                "restore",
+                "--snapshot",
+                "latest",
+                "--target",
+                &t,
+                "--config",
+                &all,
+            ],
+            "",
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "{msg}");
+    assert_eq!(tree(&under(out.path(), &agent.data())), tree(&agent.data()));
 }

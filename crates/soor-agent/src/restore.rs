@@ -92,40 +92,64 @@ pub struct Report {
     pub owners: std::collections::BTreeSet<String>,
 }
 
-/// Reads chunks from a DR on behalf of synchronous code.
-pub struct Fetcher {
-    pub rt: Handle,
+/// One DR chunks are read from: gRPC, and its data lane while it works.
+#[derive(Clone)]
+pub struct Source {
+    pub address: String,
     pub rpc: Backup,
-    /// The data lane, while it works (gRPC otherwise).
-    pub lane: std::sync::Mutex<Option<crate::lane::Lane>>,
+    pub lane: std::sync::Arc<tokio::sync::Mutex<Option<crate::lane::Lane>>>,
 }
 
-impl Fetcher {
-    /// Fetches exactly these copies, in request order; `None` for copies the
-    /// DR lacks. A chunk whose bytes are not the copy asked for is an error.
-    pub fn get(&self, ids: &[ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, Error> {
-        let mut out = self.get_lane(ids).unwrap_or_default();
-        for part in ids.get(out.len()..).unwrap_or(&[]).chunks(MAX_HAVE_IDS) {
-            let mut rpc = self.rpc.clone();
-            let req = GetChunksReq {
-                chunks: part.iter().map(|c| (*c).into()).collect(),
-            };
-            self.rt.block_on(async {
-                let mut s = rpc
-                    .get_chunks(req)
-                    .await
-                    .map_err(|s| Error::Restore(s.message().to_owned()))?
-                    .into_inner();
-                while let Some(g) = s
-                    .message()
-                    .await
-                    .map_err(|s| Error::Restore(s.message().to_owned()))?
-                {
-                    out.push((!g.missing).then_some(g.framed));
-                }
-                Ok::<(), Error>(())
-            })?;
+impl Source {
+    pub fn new(address: String, rpc: Backup, lane: Option<crate::lane::Lane>) -> Self {
+        Self {
+            address,
+            rpc,
+            lane: std::sync::Arc::new(tokio::sync::Mutex::new(lane)),
         }
+    }
+
+    /// These copies, in order; `None` for copies this DR lacks. A copy
+    /// whose bytes are not the one asked for is an error.
+    async fn fetch(&self, ids: &[ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+        let mut out = None;
+        {
+            let mut guard = self.lane.lock().await;
+            if let Some(lane) = guard.as_mut() {
+                match lane.get(ids).await {
+                    Ok(v) => out = Some(v),
+                    Err(e) => {
+                        tracing::warn!(dr = %self.address, error = %e, "data lane failed; continuing over gRPC");
+                        *guard = None;
+                    }
+                }
+            }
+        }
+        let out = match out {
+            Some(v) => v,
+            None => {
+                let mut v = Vec::with_capacity(ids.len());
+                for part in ids.chunks(MAX_HAVE_IDS) {
+                    let mut rpc = self.rpc.clone();
+                    let req = GetChunksReq {
+                        chunks: part.iter().map(|c| (*c).into()).collect(),
+                    };
+                    let mut s = rpc
+                        .get_chunks(req)
+                        .await
+                        .map_err(|s| Error::Restore(s.message().to_owned()))?
+                        .into_inner();
+                    while let Some(g) = s
+                        .message()
+                        .await
+                        .map_err(|s| Error::Restore(s.message().to_owned()))?
+                    {
+                        v.push((!g.missing).then_some(g.framed));
+                    }
+                }
+                v
+            }
+        };
         if out.len() != ids.len() {
             return Err(Error::Protocol(
                 "GetChunks returned the wrong number of chunks",
@@ -142,20 +166,101 @@ impl Fetcher {
         }
         Ok(out)
     }
+}
 
-    /// Over the data lane; `None` when there is none or it failed (then it
-    /// is dropped and gRPC is used from here on).
-    fn get_lane(&self, ids: &[ChunkPtr]) -> Option<Vec<Option<Vec<u8>>>> {
-        let mut guard = self.lane.lock().ok()?;
-        let lane = guard.as_mut()?;
-        match self.rt.block_on(lane.get(ids)) {
-            Ok(v) => Some(v),
+/// Reads chunks on behalf of synchronous code, from one DR or several in
+/// parallel: a request is split across them, and what one DR fails or
+/// lacks is asked of the others.
+pub struct Fetcher {
+    pub rt: Handle,
+    pub sources: Vec<Source>,
+}
+
+/// Below this many chunks a request is not split.
+const SPLIT_AT: usize = 16;
+
+/// Asks `sources` in turn, starting at `start`, until every copy is found
+/// or all were asked.
+async fn fetch_from(
+    sources: std::sync::Arc<Vec<Source>>,
+    start: usize,
+    ids: Vec<ChunkPtr>,
+) -> Result<Vec<Option<Vec<u8>>>, Error> {
+    let n = sources.len();
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
+    let mut last_err = None;
+    for k in 0..n {
+        let Some(src) = sources.get((start + k) % n) else {
+            continue;
+        };
+        let want: Vec<usize> = (0..ids.len())
+            .filter(|i| out.get(*i).is_some_and(Option::is_none))
+            .collect();
+        if want.is_empty() {
+            break;
+        }
+        let asked: Vec<ChunkPtr> = want.iter().filter_map(|i| ids.get(*i).copied()).collect();
+        match src.fetch(&asked).await {
+            Ok(got) => {
+                for (i, g) in want.into_iter().zip(got) {
+                    if let Some(slot) = out.get_mut(i) {
+                        *slot = g;
+                    }
+                }
+            }
             Err(e) => {
-                tracing::warn!(error = %e, "data lane failed; continuing over gRPC");
-                *guard = None;
-                None
+                tracing::warn!(dr = %src.address, error = %e, "reading from this DR failed; trying another");
+                last_err = Some(e);
             }
         }
+    }
+    if out.iter().all(Option::is_none)
+        && !ids.is_empty()
+        && let Some(e) = last_err
+    {
+        return Err(e);
+    }
+    Ok(out)
+}
+
+impl Fetcher {
+    /// One DR.
+    pub fn single(
+        rt: Handle,
+        address: String,
+        rpc: Backup,
+        lane: Option<crate::lane::Lane>,
+    ) -> Self {
+        Self {
+            rt,
+            sources: vec![Source::new(address, rpc, lane)],
+        }
+    }
+
+    /// Fetches exactly these copies, in request order; `None` for copies no
+    /// DR has.
+    pub fn get(&self, ids: &[ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+        let n = self.sources.len().max(1);
+        let sources = std::sync::Arc::new(self.sources.clone());
+        if n == 1 || ids.len() < SPLIT_AT {
+            return self.rt.block_on(fetch_from(sources, 0, ids.to_vec()));
+        }
+        let per = ids.len().div_ceil(n);
+        self.rt.block_on(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            for (k, part) in ids.chunks(per).enumerate() {
+                let (sources, part) = (std::sync::Arc::clone(&sources), part.to_vec());
+                tasks.spawn(async move { (k, fetch_from(sources, k, part).await) });
+            }
+            let mut parts: Vec<Option<Vec<Option<Vec<u8>>>>> = vec![None; ids.chunks(per).count()];
+            while let Some(j) = tasks.join_next().await {
+                let (k, r) = j.map_err(|e| Error::Restore(e.to_string()))?;
+                if let Some(p) = parts.get_mut(k) {
+                    *p = Some(r?);
+                }
+            }
+            Ok(parts.into_iter().flatten().flatten().collect())
+        })
     }
 
     pub fn one(&self, id: &ChunkPtr) -> Result<Vec<u8>, soor_core::Error> {

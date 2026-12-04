@@ -102,6 +102,13 @@ pub struct Dr {
     pub(crate) lane_out: Arc<AtomicU64>,
 }
 
+/// How long a restore hold lasts; agents renew it while they restore.
+pub const RESTORE_HOLD_MS: u64 = 24 * 60 * 60 * 1000;
+/// How often restore mode reports, and how long it waits for a snapshot to
+/// become complete here before saying it is unavailable.
+const RESTORE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Agents are refused while a DR lags this many entries behind its peers.
 pub const MAX_LAG: u64 = 1_000;
 /// ... or has not caught up this long after reconnecting.
@@ -162,6 +169,102 @@ impl Dr {
             self.lane_in.load(Ordering::Relaxed),
             self.lane_out.load(Ordering::Relaxed),
         )
+    }
+
+    /// Restore mode: holds the snapshot, then reports how much of it is
+    /// here until all of it is (pulling from peers meanwhile), or gives up
+    /// after `RESTORE_WAIT`.
+    async fn prepare_restore(
+        &self,
+        agent: Agent,
+        id: [u8; 16],
+        tx: &mpsc::Sender<Result<RestoreStatus, Status>>,
+    ) -> Result<(), Status> {
+        let started = std::time::Instant::now();
+        let mut last: Option<(std::time::Instant, u32)> = None;
+        loop {
+            // Here yet, and whose is it?
+            let found = self
+                .with_store(move |s, now| {
+                    let Some(meta) = s
+                        .list_snapshots(None)
+                        .map_err(store_status)?
+                        .into_iter()
+                        .find(|m| m.snapshot_id == id)
+                    else {
+                        return Ok(None);
+                    };
+                    let c = s.cluster().map_err(store_status)?;
+                    if !c
+                        .lineage_members(&c.lineage_of(&agent))
+                        .contains(&meta.agent)
+                    {
+                        return Err(Status::permission_denied(
+                            "restoring another machine's data is an admin action",
+                        ));
+                    }
+                    s.hold(&id, now + RESTORE_HOLD_MS).map_err(store_status)?;
+                    let chunks = s.manifest(&id).map_err(store_status)?.unwrap_or_default();
+                    let have = s.has(&chunks).map_err(store_status)?;
+                    let here = have.iter().filter(|h| **h).count();
+                    Ok(Some((here, chunks.len())))
+                })
+                .await?;
+            let (percent, ready) = match found {
+                Some((here, total)) => {
+                    let p = (here * 100)
+                        .checked_div(total)
+                        .map_or(100, |p| u32::try_from(p).unwrap_or(100));
+                    (p, here == total)
+                }
+                None => (0, false),
+            };
+            if ready {
+                let _ = tx
+                    .send(Ok(RestoreStatus {
+                        percent_ready: 100,
+                        eta_s: 0,
+                        ready: true,
+                        unavailable: false,
+                    }))
+                    .await;
+                return Ok(());
+            }
+            if started.elapsed() > RESTORE_WAIT {
+                let _ = tx
+                    .send(Ok(RestoreStatus {
+                        percent_ready: percent,
+                        eta_s: 0,
+                        ready: false,
+                        unavailable: true,
+                    }))
+                    .await;
+                return Ok(());
+            }
+            // Missing here: pull from peers now.
+            self.pull_now.notify_one();
+            let now = std::time::Instant::now();
+            let eta_s = match last {
+                Some((t, p)) if percent > p => {
+                    let per_pct = now.duration_since(t).as_secs_f64() / f64::from(percent - p);
+                    (per_pct * f64::from(100 - percent)) as u64
+                }
+                _ => 0,
+            };
+            if last.is_none_or(|(_, p)| percent != p) {
+                last = Some((now, percent));
+            }
+            let msg = RestoreStatus {
+                percent_ready: percent,
+                eta_s,
+                ready: false,
+                unavailable: false,
+            };
+            if tx.send(Ok(msg)).await.is_err() {
+                return Ok(());
+            }
+            tokio::time::sleep(RESTORE_POLL).await;
+        }
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -1081,8 +1184,24 @@ impl Backup for Dr {
 
     async fn restore_prepare(
         &self,
-        _req: Request<RestorePrepareReq>,
+        req: Request<RestorePrepareReq>,
     ) -> Result<Response<Self::RestorePrepareStream>, Status> {
-        Err(Status::unimplemented("restore preparation"))
+        let agent = self.enrolled(Caller::of(&req)).await?;
+        let r = req.into_inner();
+        let id = id16(&r.snapshot_id, "snapshot_id")?;
+        let (tx, rx) = mpsc::channel(4);
+        if r.release {
+            self.with_store(move |s, _| s.release(&id).map_err(store_status))
+                .await?;
+            return Ok(Response::new(ReceiverStream::new(rx)));
+        }
+        let dr = self.clone();
+        tokio::spawn(async move {
+            let r = dr.prepare_restore(agent, id, &tx).await;
+            if let Err(st) = r {
+                let _ = tx.send(Err(st)).await;
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 }

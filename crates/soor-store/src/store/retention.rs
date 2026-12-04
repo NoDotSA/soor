@@ -236,6 +236,9 @@ impl Store {
                     .map(|s| s.snapshot_id),
             );
         }
+        // Snapshots being restored stay until their hold ends.
+        let held = self.held(now_ms)?;
+        drop.retain(|id| !held.contains(id));
         if drop.is_empty() {
             return Ok(drop);
         }

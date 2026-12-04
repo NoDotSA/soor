@@ -618,6 +618,139 @@ fn pick(list: &[SnapshotInfo], which: &str, priority: Option<u32>) -> Result<Sna
 }
 
 /// Returns `Ok(false)` when some files failed or the user declined.
+/// The DRs a restore reads from, holding the snapshot.
+struct Restoring {
+    fetch: restore::Fetcher,
+    held: Vec<crate::client::Backup>,
+    snapshot: Vec<u8>,
+    renew: tokio::task::JoinHandle<()>,
+}
+
+impl Restoring {
+    /// Ends the holds.
+    fn finish(self, rt: &tokio::runtime::Runtime) {
+        self.renew.abort();
+        for mut rpc in self.held {
+            let req = soor_proto::v1::RestorePrepareReq {
+                snapshot_id: self.snapshot.clone(),
+                release: true,
+            };
+            let _ = rt.block_on(rpc.restore_prepare(req));
+        }
+    }
+}
+
+/// Puts a DR in restore mode for a snapshot and waits until it is ready.
+async fn prepare_on(
+    rpc: &mut crate::client::Backup,
+    address: &str,
+    snapshot: &[u8],
+    out: &std::sync::Mutex<&mut dyn Write>,
+) -> bool {
+    let req = soor_proto::v1::RestorePrepareReq {
+        snapshot_id: snapshot.to_vec(),
+        release: false,
+    };
+    let mut s = match rpc.restore_prepare(req).await {
+        Ok(s) => s.into_inner(),
+        Err(e) => {
+            tracing::warn!(dr = %address, error = %e.message(), "restore mode refused");
+            return false;
+        }
+    };
+    let mut said = None;
+    loop {
+        match s.message().await {
+            Ok(Some(st)) if st.ready => return true,
+            Ok(Some(st)) if st.unavailable => {
+                if let Ok(mut o) = out.lock() {
+                    let _ = writeln!(
+                        o,
+                        "  {address}: not all of the snapshot is there ({}%); not used",
+                        st.percent_ready
+                    );
+                }
+                return false;
+            }
+            Ok(Some(st)) => {
+                if said != Some(st.percent_ready)
+                    && let Ok(mut o) = out.lock()
+                {
+                    let eta = if st.eta_s > 0 {
+                        format!(", about {} s", st.eta_s)
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(o, "  {address}: {}% ready{eta}", st.percent_ready);
+                    said = Some(st.percent_ready);
+                }
+            }
+            Ok(None) | Err(_) => return false,
+        }
+    }
+}
+
+/// Connects to every reachable DR (`first` is connected already), puts each
+/// in restore mode for the snapshot, and reads from those that have it.
+fn restore_sources(
+    rt: &tokio::runtime::Runtime,
+    m: &Machine,
+    first: Dr,
+    snapshot: &[u8],
+    out: &mut dyn Write,
+) -> Result<Restoring, Error> {
+    let out = std::sync::Mutex::new(out);
+    let mut drs = vec![first];
+    for a in &m.cfg.drs {
+        if drs.iter().any(|d| &d.address == a) {
+            continue;
+        }
+        if let Ok(d) = rt.block_on(Dr::connect(a, &m.id)) {
+            drs.push(d);
+        }
+    }
+    let mut sources = Vec::new();
+    let mut held = Vec::new();
+    for mut d in drs {
+        let address = d.address.clone();
+        if !rt.block_on(prepare_on(&mut d.rpc, &address, snapshot, &out)) {
+            continue;
+        }
+        held.push(d.rpc.clone());
+        let lane = restore_lane(rt, &mut d, &m.cfg);
+        sources.push(restore::Source::new(address, d.rpc.clone(), lane));
+    }
+    if sources.is_empty() {
+        return Err(Error::Restore("no DR has this snapshot ready".into()));
+    }
+    // Renew the holds while the restore runs.
+    let renew_rpcs = held.clone();
+    let snap = snapshot.to_vec();
+    let renew = rt.spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            for mut rpc in renew_rpcs.clone() {
+                let req = soor_proto::v1::RestorePrepareReq {
+                    snapshot_id: snap.clone(),
+                    release: false,
+                };
+                if let Ok(s) = rpc.restore_prepare(req).await {
+                    let _ = s.into_inner().message().await;
+                }
+            }
+        }
+    });
+    Ok(Restoring {
+        fetch: restore::Fetcher {
+            rt: rt.handle().clone(),
+            sources,
+        },
+        held,
+        snapshot: snapshot.to_vec(),
+        renew,
+    })
+}
+
 /// The data lane for a restore, when the DR offers one and the
 /// configuration allows it (a handshake tells its port).
 fn restore_lane(
@@ -668,11 +801,13 @@ fn restore_database(
     let rt = runtime()?;
     let mut dr = rt.block_on(Dr::connect_first(&m.cfg.drs, &m.id))?;
     let list = rt.block_on(list_all(&mut dr))?;
-    let fetch = restore::Fetcher {
-        rt: rt.handle().clone(),
-        rpc: dr.rpc.clone(),
-        lane: std::sync::Mutex::new(restore_lane(&rt, &mut dr, &m.cfg)),
-    };
+    let lane = restore_lane(&rt, &mut dr, &m.cfg);
+    let fetch = restore::Fetcher::single(
+        rt.handle().clone(),
+        dr.address.clone(),
+        dr.rpc.clone(),
+        lane,
+    );
     let s =
         crate::pg::restore::restore(&ring, &fetch, &list, &database_id, stop, target, &wal_dir)?;
     let _ = writeln!(
@@ -713,11 +848,10 @@ fn restore_cmd(
         .as_ref()
         .and_then(|r| ChunkPtr::try_from(r).ok())
         .ok_or(Error::Protocol("snapshot without a root"))?;
-    let fetch = restore::Fetcher {
-        rt: rt.handle().clone(),
-        rpc: dr.rpc.clone(),
-        lane: std::sync::Mutex::new(restore_lane(&rt, &mut dr, &m.cfg)),
-    };
+    // Every reachable DR that has the snapshot ready serves part of it,
+    // each holding it until the restore is done.
+    let restoring = restore_sources(&rt, &m, dr, &snap.snapshot_id, out)?;
+    let fetch = &restoring.fetch;
     let stamp = jiff::Timestamp::now()
         .strftime("%Y%m%dT%H%M%SZ")
         .to_string();
@@ -735,7 +869,7 @@ fn restore_cmd(
             "this snapshot was taken on another kind of system; restore it with --target".into(),
         ));
     }
-    let items = restore::plan_from(&ring, &fetch, &root, &scope, &a.target, source_os)?;
+    let items = restore::plan_from(&ring, fetch, &root, &scope, &a.target, source_os)?;
     if items.is_empty() {
         return Err(Error::Usage("nothing in the snapshot matches".into()));
     }
@@ -745,7 +879,7 @@ fn restore_cmd(
     };
     let restorer = |dry_run| restore::Restorer {
         ring: &ring,
-        fetch: &fetch,
+        fetch,
         existing,
         dry_run,
         stamp: stamp.clone(),
@@ -792,6 +926,7 @@ fn restore_cmd(
         }
     }
     let r = restorer(false).run(&items);
+    restoring.finish(&rt);
     let _ = writeln!(
         out,
         "restored {} files ({} verified) and {} directories; {} replaced; {} skipped; {} failed",

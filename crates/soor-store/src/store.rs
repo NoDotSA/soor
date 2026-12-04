@@ -55,6 +55,8 @@ const MANIFESTS: TableDefinition<[u8; REF_KEY], ()> = TableDefinition::new("mani
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// agent (32) || series (16) -> the retention policy applied to the series.
 const SERIES: TableDefinition<[u8; 48], &[u8]> = TableDefinition::new("series_policies");
+/// snapshot -> until when a restore holds it (ms).
+const HOLDS: TableDefinition<[u8; 16], u64> = TableDefinition::new("restore_holds");
 const META_CLOCK: &str = "clock";
 const META_SCRUB: &str = "scrub";
 
@@ -1676,6 +1678,40 @@ impl Store {
         self.log_commit(&meta, now_ms)?;
         self.apply_retention(agent, meta.series_id, now_ms)?;
         Ok(meta)
+    }
+
+    /// Holds a snapshot for a restore until `until_ms`: retention keeps it.
+    pub fn hold(&mut self, snapshot: &[u8; 16], until_ms: u64) -> Result<(), Error> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(HOLDS)?.insert(snapshot, until_ms)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ends a restore hold.
+    pub fn release(&mut self, snapshot: &[u8; 16]) -> Result<(), Error> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(HOLDS)?.remove(snapshot)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Snapshots held for a restore at `now_ms`.
+    pub fn held(&self, now_ms: u64) -> Result<HashSet<[u8; 16]>, Error> {
+        let tx = self.db.begin_read()?;
+        let t = match tx.open_table(HOLDS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(HashSet::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = HashSet::new();
+        for row in t.iter()? {
+            let (k, v) = row?;
+            if v.value() > now_ms {
+                out.insert(k.value());
+            }
+        }
+        Ok(out)
     }
 
     /// Every chunk a committed snapshot references, in ID order.
