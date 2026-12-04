@@ -193,9 +193,16 @@ impl Conn {
         self.io.flush().await.map_err(io_err)
     }
 
-    /// The next message from the server.
+    /// The next message from the server. A CopyBothResponse (`W`, which
+    /// the protocol crate does not know) is returned as a CopyOutResponse:
+    /// their bodies are the same, and only replication streams send it.
     pub async fn recv(&mut self) -> Result<backend::Message, String> {
         loop {
+            if self.buf.first() == Some(&b'W') {
+                if let Some(t) = self.buf.first_mut() {
+                    *t = b'H';
+                }
+            }
             if let Some(m) = backend::Message::parse(&mut self.buf).map_err(io_err)? {
                 return Ok(m);
             }
