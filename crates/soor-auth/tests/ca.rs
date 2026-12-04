@@ -129,3 +129,18 @@ fn root_key_files_are_not_admin_key_files() {
     a[..8].copy_from_slice(b"SOORCA01");
     assert!(keyfile::unlock_root(&a, pass).is_err());
 }
+
+#[test]
+fn chacha_comes_first_without_aes_instructions() {
+    use soor_auth::tls::ordered;
+    let first =
+        |aes| ordered(rustls::crypto::ring::default_provider(), aes).cipher_suites[0].suite();
+    assert_eq!(
+        first(false),
+        rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+    );
+    assert_ne!(
+        first(true),
+        rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+    );
+}

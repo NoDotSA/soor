@@ -49,7 +49,38 @@ pub enum TlsError {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(ordered(
+        rustls::crypto::ring::default_provider(),
+        cpu_has_aes(),
+    ))
+}
+
+/// Whether this CPU encrypts AES in hardware.
+pub fn cpu_has_aes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// Cipher suites in the order this machine runs them fastest: AES-GCM
+/// where the CPU has AES instructions, ChaCha20-Poly1305 first where it
+/// does not.
+pub fn ordered(mut p: CryptoProvider, aes: bool) -> CryptoProvider {
+    if !aes {
+        p.cipher_suites
+            .sort_by_key(|s| s.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+    }
+    p
 }
 
 fn algorithms() -> WebPkiSupportedAlgorithms {
@@ -365,6 +396,8 @@ pub fn lane_server_config(slot: Arc<CertSlot>) -> Result<rustls::ServerConfig, T
     cfg.alpn_protocols = vec![LANE_ALPN.to_vec()];
     cfg.send_tls13_tickets = 0;
     cfg.enable_secret_extraction = true;
+    // The DR's order: its CPU decrypts most of what the lane carries.
+    cfg.ignore_client_order = true;
     Ok(cfg)
 }
 
