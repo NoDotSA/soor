@@ -198,10 +198,10 @@ impl Conn {
     /// their bodies are the same, and only replication streams send it.
     pub async fn recv(&mut self) -> Result<backend::Message, String> {
         loop {
-            if self.buf.first() == Some(&b'W') {
-                if let Some(t) = self.buf.first_mut() {
-                    *t = b'H';
-                }
+            if let Some(t) = self.buf.first_mut()
+                && *t == b'W'
+            {
+                *t = b'H';
             }
             if let Some(m) = backend::Message::parse(&mut self.buf).map_err(io_err)? {
                 return Ok(m);

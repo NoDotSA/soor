@@ -154,7 +154,7 @@ impl Reader {
             }
             let mut path = text(field(&h, 0, 100));
             let prefix = text(field(&h, 345, 155));
-            if &h.get(257..262).unwrap_or(&[])[..] == b"ustar" && !prefix.is_empty() {
+            if h.get(257..262).unwrap_or(&[]) == b"ustar" && !prefix.is_empty() {
                 path = format!("{prefix}/{path}");
             }
             if let Some(l) = self.long_name.take() {
