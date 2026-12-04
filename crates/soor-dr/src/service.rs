@@ -1180,6 +1180,38 @@ impl Backup for Dr {
         }))
     }
 
+    async fn key_ring(
+        &self,
+        req: Request<soor_proto::v1::KeyRingReq>,
+    ) -> Result<Response<soor_proto::v1::KeyRingResp>, Status> {
+        let agent = self.enrolled(Caller::of(&req)).await?;
+        let have = req.into_inner().have_key_id;
+        let c = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?;
+        let Some(k) = c.key_ring else {
+            return Ok(Response::new(soor_proto::v1::KeyRingResp::default()));
+        };
+        let keys = k
+            .added
+            .iter()
+            .filter(|(id, _)| **id > have)
+            .filter_map(|(id, (reason, sealed))| {
+                sealed.get(&agent).map(|s| soor_proto::v1::DeliveredKey {
+                    key_id: *id,
+                    reason: *reason,
+                    sealed: s.clone(),
+                })
+            })
+            .collect();
+        Ok(Response::new(soor_proto::v1::KeyRingResp {
+            repository: k.repository.to_vec(),
+            current_key_id: k.current_key_id,
+            key_file: k.key_file,
+            keys,
+        }))
+    }
+
     async fn report_verified(
         &self,
         req: Request<soor_proto::v1::VerifiedReport>,

@@ -3,6 +3,7 @@
 
 pub mod action;
 pub mod ca;
+pub mod delivery;
 pub mod keyfile;
 #[cfg(target_os = "linux")]
 pub mod ktls;

@@ -111,6 +111,8 @@ pub struct Cluster {
     legal_times: Vec<u64>,
     /// The licence in force, if one was installed.
     pub licence: Option<InstalledLicence>,
+    /// The published key file (none until an admin publishes it).
+    pub key_ring: Option<KeyRingState>,
     /// Quorum mode, when on.
     pub quorum: Option<Quorum>,
     /// Requests, by ID.
@@ -191,6 +193,20 @@ pub struct Quorum {
     /// Never below the default formula.
     pub required_approvals: u32,
 }
+
+/// The repository's published key file and the keys added since.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyRingState {
+    /// master_key_id of the key file.
+    pub repository: [u8; 32],
+    pub key_file: Vec<u8>,
+    pub current_key_id: u32,
+    /// Per added key: its reason and the copies sealed to each agent.
+    pub added: BTreeMap<u32, (u32, SealedCopies)>,
+}
+
+/// A key's copies sealed to each agent, by node ID.
+pub type SealedCopies = BTreeMap<[u8; 32], Vec<u8>>;
 
 /// Free tier: agents and DRs a cluster may have without a licence.
 pub const FREE_AGENTS: u32 = 7;
@@ -283,6 +299,10 @@ pub enum Refused {
     NotApproved,
     #[error("the enrollment token is unknown, revoked, expired, used up or its signature is wrong")]
     BadToken,
+    #[error(
+        "the key ring update does not follow the published key ring (another repository, or not the next key ID)"
+    )]
+    KeyRing,
     #[error("malformed control entry")]
     Malformed,
 }
@@ -1221,6 +1241,45 @@ impl Cluster {
                 }
                 Ok(())
             }
+            types::KEY_RING_UPDATED => {
+                let k = pb::KeyRingUpdated::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let repository = key32(&k.repository)?;
+                if soor_auth::ringfile::master_key_id_of(&k.key_file).ok() != Some(repository) {
+                    return Err(Refused::Malformed);
+                }
+                let fits = match &self.key_ring {
+                    None => k.key_id == 1 && k.reason == 0 && k.keys.is_empty(),
+                    Some(cur) if cur.repository != repository => false,
+                    // A new key file for the same keys.
+                    Some(cur) if k.key_id == cur.current_key_id => k.keys.is_empty(),
+                    Some(cur) => {
+                        k.key_id == cur.current_key_id.saturating_add(1)
+                            && (k.reason == 1 || k.reason == 2)
+                    }
+                };
+                if !fits {
+                    return Err(Refused::KeyRing);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                let mut sealed = BTreeMap::new();
+                for s in k.keys {
+                    sealed.insert(node_of(s.node.as_ref())?, s.sealed);
+                }
+                let st = self.key_ring.get_or_insert_with(|| KeyRingState {
+                    repository,
+                    ..KeyRingState::default()
+                });
+                st.key_file = k.key_file;
+                if k.key_id > st.current_key_id {
+                    st.current_key_id = k.key_id;
+                    if k.key_id > 1 {
+                        st.added.insert(k.key_id, (k.reason, sealed));
+                    }
+                }
+                Ok(())
+            }
             types::RESTORE_VERIFIED => {
                 if !self.is_member(&e.dr_id) {
                     return Err(Refused::NotAMember);
@@ -1278,7 +1337,8 @@ impl Cluster {
             | types::RECOVERY_KEY_ROTATED
             | types::QUORUM_MODE_CHANGED
             | types::LEGAL_DELETION
-            | types::LICENCE_RELEASED => true,
+            | types::LICENCE_RELEASED
+            | types::KEY_RING_UPDATED => true,
             // Replacing the root re-keys the whole cluster; setting the
             // first one is not.
             types::ROOT_CA_SET => !self.root_ca.is_empty(),

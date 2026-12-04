@@ -89,6 +89,9 @@ service Backup {
   rpc RestorePrepare(RestorePrepareReq) returns (stream RestoreStatus);
   // A restore test's result, logged by the DR (RestoreVerified).
   rpc ReportVerified(VerifiedReport) returns (Ack);
+  // The published key file and the keys sent to the caller after
+  // `have_key_id`.
+  rpc KeyRing(KeyRingReq) returns (KeyRingResp);
 }
 
 // Upload sessions. kind: 0 = backup, 1 = stream (database logs), 2 = seed.
@@ -195,4 +198,17 @@ message VerifiedReport {
   string test_machine = 5;
   bool ok = 6;
   string problem = 7;              // "backup", "test machine" or empty
+}
+
+message KeyRingReq { uint32 have_key_id = 1; }
+message DeliveredKey {
+  uint32 key_id = 1;
+  uint32 reason = 2;                // 1 routine, 2 compromise
+  bytes sealed = 3;                 // to the caller's node key
+}
+message KeyRingResp {
+  bytes repository = 1;             // empty: none published
+  uint32 current_key_id = 2;
+  bytes key_file = 3;
+  repeated DeliveredKey keys = 4;
 }

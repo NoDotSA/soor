@@ -63,6 +63,21 @@ service Control {
   // The cluster ID, its root certificate and current DRs, as the log has
   // them (for issuing certificates).
   rpc Members(MembersReq) returns (MembersResp);
+  // The published key file and the agents a new key is sent to (approved,
+  // not revoked), for a key rotation.
+  rpc KeyRingInfo(KeyRingInfoReq) returns (KeyRingInfoResp);
+}
+message KeyRingInfoReq {}
+message AgentKey {
+  NodeId node = 1;
+  bytes public_key = 2;
+  string hostname = 3;
+}
+message KeyRingInfoResp {
+  bytes repository = 1;            // empty: no key file published yet
+  uint32 current_key_id = 2;
+  bytes key_file = 3;
+  repeated AgentKey agents = 4;
 }
 message MembersReq {}
 message MemberInfo {

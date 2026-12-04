@@ -94,6 +94,16 @@ impl Conn {
 }
 
 impl Conn {
+    /// The published key file and the agents keys are sent to.
+    pub async fn key_ring_info(&mut self) -> Result<soor_proto::v1::KeyRingInfoResp, Error> {
+        Ok(self
+            .client
+            .key_ring_info(soor_proto::v1::KeyRingInfoReq {})
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?
+            .into_inner())
+    }
+
     /// The cluster's root and current DRs.
     pub async fn members(&mut self) -> Result<soor_proto::v1::MembersResp, Error> {
         Ok(self
@@ -193,6 +203,66 @@ pub fn legal_deletion(ids: &[[u8; 16]], reference: &str, reason: &str) -> Vec<u8
         reason: reason.to_owned(),
     }
     .encode_to_vec()
+}
+
+/// Publishes `key_file` (no new key): the first publication, or a key file
+/// with a new passphrase.
+pub fn key_file_published(repository: &[u8; 32], key_id: u32, key_file: Vec<u8>) -> Vec<u8> {
+    pb::KeyRingUpdated {
+        repository: repository.to_vec(),
+        key_id,
+        reason: 0,
+        key_file,
+        keys: Vec::new(),
+    }
+    .encode_to_vec()
+}
+
+/// Adds a key to an opened key file: the new key file and the
+/// `KeyRingUpdated` payload sending the key to each of `agents`.
+pub fn rotation(
+    opened: &mut soor_auth::ringfile::Opened,
+    key_file: &[u8],
+    reason: soor_auth::ringfile::Reason,
+    agents: &[soor_proto::v1::AgentKey],
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let bad = |e: soor_auth::Error| Error::Admin(e.to_string());
+    let id = opened.ring.rotate(reason).map_err(bad)?;
+    let new_file = opened.rewrite(key_file).map_err(bad)?;
+    let (_, key) = opened
+        .ring
+        .key(id)
+        .ok_or(Error::Cluster("the new key is missing"))?;
+    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(37));
+    plain.extend_from_slice(&id.to_le_bytes());
+    plain.push(reason.wire());
+    plain.extend_from_slice(key.as_slice());
+    let mut keys = Vec::with_capacity(agents.len());
+    for a in agents {
+        let node: [u8; 32] = a
+            .node
+            .as_ref()
+            .and_then(|n| n.id.as_slice().try_into().ok())
+            .ok_or(Error::Cluster("malformed agent ID"))?;
+        let pk: [u8; 32] = a
+            .public_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Cluster("malformed agent public key"))?;
+        keys.push(pb::SealedKey {
+            node: Some(self::node(&node)),
+            sealed: soor_auth::delivery::seal_for(&pk, &node, &plain).map_err(bad)?,
+        });
+    }
+    let payload = pb::KeyRingUpdated {
+        repository: opened.ring.master_key_id().to_vec(),
+        key_id: id,
+        reason: u32::from(reason.wire()),
+        key_file: new_file.clone(),
+        keys,
+    }
+    .encode_to_vec();
+    Ok((new_file, payload))
 }
 
 pub fn licence_installed(file: Vec<u8>) -> Vec<u8> {
@@ -479,6 +549,23 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
         types::REQUEST_OBJECTED => pb::RequestObjected::decode(payload).map_or_else(
             |_| "malformed".into(),
             |r| format!("object to request {}: {}", hex::encode(&r.request_id), r.note),
+        ),
+        types::KEY_RING_UPDATED => pb::KeyRingUpdated::decode(payload).map_or_else(
+            |_| "update the key ring (unreadable)".into(),
+            |k| match k.reason {
+                0 => format!(
+                    "PUBLISH the key file of repository {} (key {})",
+                    hex::encode(&k.repository),
+                    k.key_id
+                ),
+                r => format!(
+                    "ADD key {} ({}) to repository {}, sent to {} agent(s)",
+                    k.key_id,
+                    if r == 2 { "compromise" } else { "routine" },
+                    hex::encode(&k.repository),
+                    k.keys.len()
+                ),
+            },
         ),
         types::QUORUM_MODE_CHANGED => pb::QuorumModeChanged::decode(payload).map_or_else(
             |_| "malformed".into(),

@@ -25,6 +25,9 @@ pub const SEALED_CRED: &str = "ring.cred";
 pub const SEALED_FILE: &str = "ring.key";
 /// Credential name in the service's credentials directory.
 pub const CREDENTIAL: &str = "soor-ring";
+/// Keys added by rotations since the ring was sealed, each still sealed to
+/// this machine's node key as the DR delivered it: `len u32 LE | sealed`*.
+pub const UPDATES: &str = "ring.updates";
 /// The key file before key rings (raw 32 bytes); read only to migrate it.
 pub const LEGACY: &str = "master.key";
 const MAGIC: &[u8; 8] = b"SOORRNG1";
@@ -109,8 +112,9 @@ pub fn store(state: &Path, key_file: &[u8], ring: &Ring) -> Result<Sealing, Erro
         (SEALED_CRED, Sealing::SystemdCredential),
         (SEALED_FILE, Sealing::File),
         (LEGACY, Sealing::File),
+        (UPDATES, Sealing::File),
     ] {
-        if s != sealing || name == LEGACY {
+        if s != sealing || name == LEGACY || name == UPDATES {
             let _ = std::fs::remove_file(state.join(name));
         }
     }
@@ -190,8 +194,89 @@ fn systemd_creds_version() -> Option<u32> {
         .and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok())
 }
 
-/// Loads the key ring sealed on this machine.
+/// Loads the key ring sealed on this machine, with the keys rotations
+/// delivered since.
 pub fn load(state: &Path) -> Result<Ring, Error> {
+    let mut ring = load_sealed(state)?;
+    let p = state.join(UPDATES);
+    if p.exists() {
+        let blobs = std::fs::read(&p).map_err(io(&p))?;
+        let node =
+            soor_core::NodeKey::load_file(&state.join(crate::state::NODE_KEY)).map_err(io(&p))?;
+        for b in split(&blobs)? {
+            apply(&mut ring, &node, b)?;
+        }
+    }
+    Ok(ring)
+}
+
+fn split(b: &[u8]) -> Result<Vec<&[u8]>, Error> {
+    let bad = || Error::Key("the key ring updates file is damaged".into());
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < b.len() {
+        let len = b
+            .get(at..at + 4)
+            .and_then(|l| l.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(bad)?;
+        let len = usize::try_from(len).map_err(|_| bad())?;
+        out.push(b.get(at + 4..at + 4 + len).ok_or_else(bad)?);
+        at += 4 + len;
+    }
+    Ok(out)
+}
+
+/// Opens one delivered key (sealed to `node`) and adds it to `ring`;
+/// returns its key ID.
+pub fn apply(ring: &mut Ring, node: &soor_core::NodeKey, sealed: &[u8]) -> Result<u32, Error> {
+    let plain = soor_auth::delivery::open_with(&node.seed(), &node.node_id(), sealed)
+        .map_err(|e| Error::Key(e.to_string()))?;
+    let bad = || Error::Key("a delivered key is malformed".into());
+    if plain.len() != 37 {
+        return Err(bad());
+    }
+    let id = u32::from_le_bytes(
+        plain
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(bad)?,
+    );
+    let reason = plain
+        .get(4)
+        .copied()
+        .and_then(soor_auth::ringfile::Reason::from_wire)
+        .ok_or_else(bad)?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(plain.get(5..).ok_or_else(bad)?);
+    ring.add(id, reason, key)
+        .map_err(|e| Error::Key(e.to_string()))?;
+    Ok(id)
+}
+
+/// Keeps delivered keys (still sealed to the node key) for later loads.
+pub fn keep_updates(state: &Path, sealed: &[Vec<u8>]) -> Result<(), Error> {
+    let p = state.join(UPDATES);
+    let mut all = if p.exists() {
+        std::fs::read(&p).map_err(io(&p))?
+    } else {
+        Vec::new()
+    };
+    for s in sealed {
+        let len =
+            u32::try_from(s.len()).map_err(|_| Error::Key("delivered key too large".into()))?;
+        all.extend_from_slice(&len.to_le_bytes());
+        all.extend_from_slice(s);
+    }
+    write_private(&p, &all)
+}
+
+/// Replaces the local copy of the key file (locked; not secret).
+pub fn save_key_file(state: &Path, key_file: &[u8]) -> Result<(), Error> {
+    write_private(&state.join(KEY_FILE), key_file)
+}
+
+fn load_sealed(state: &Path) -> Result<Ring, Error> {
     // Started by systemd with the credential: already decrypted, in memory.
     if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
         let p = PathBuf::from(dir).join(CREDENTIAL);

@@ -47,6 +47,7 @@ pub mod types {
     pub const REQUEST_OBJECTED: &str = "RequestObjected";
     pub const REQUEST_EXECUTED: &str = "RequestExecuted";
     pub const RESTORE_VERIFIED: &str = "RestoreVerified";
+    pub const KEY_RING_UPDATED: &str = "KeyRingUpdated";
 
     /// Setting keys (unknown keys are kept and ignored).
     pub mod settings {
@@ -105,6 +106,7 @@ pub mod types {
                 | REQUEST_OBJECTED
                 | REQUEST_EXECUTED
                 | RESTORE_VERIFIED
+                | KEY_RING_UPDATED
         )
     }
 }

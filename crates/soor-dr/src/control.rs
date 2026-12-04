@@ -21,7 +21,8 @@ use tonic::{Request, Response, Status};
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 26] = [
+const SUBMITTABLE: [&str; 27] = [
+    types::KEY_RING_UPDATED,
     types::ENROLLMENT_TOKEN_CREATED,
     types::ENROLLMENT_TOKEN_REVOKED,
     types::AGENT_RETIRED,
@@ -224,6 +225,37 @@ impl Control for Dr {
                     public_key: m.public_key.to_vec(),
                     address: m.address.clone(),
                     intermediate: c.intermediates.get(&m.node).cloned().unwrap_or_default(),
+                })
+                .collect(),
+        }))
+    }
+
+    async fn key_ring_info(
+        &self,
+        _req: Request<soor_proto::v1::KeyRingInfoReq>,
+    ) -> Result<Response<soor_proto::v1::KeyRingInfoResp>, Status> {
+        let c = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?;
+        let k = c.key_ring.clone().unwrap_or_default();
+        Ok(Response::new(soor_proto::v1::KeyRingInfoResp {
+            repository: if c.key_ring.is_some() {
+                k.repository.to_vec()
+            } else {
+                Vec::new()
+            },
+            current_key_id: k.current_key_id,
+            key_file: k.key_file,
+            agents: c
+                .agents
+                .values()
+                .filter(|a| a.revoked.is_none())
+                .map(|a| soor_proto::v1::AgentKey {
+                    node: Some(soor_core::catalogue::pb::NodeId {
+                        id: a.node.to_vec(),
+                    }),
+                    public_key: a.public_key.to_vec(),
+                    hostname: a.hostname.clone(),
                 })
                 .collect(),
         }))

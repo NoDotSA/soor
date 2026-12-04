@@ -38,7 +38,8 @@ struct Shared {
     cfg: Config,
     state: StateDir,
     db: StateDb,
-    ring: KeyRing,
+    /// Replaced when a rotation adds a key.
+    ring: std::sync::RwLock<Arc<KeyRing>>,
     node: [u8; 32],
     opts: Options,
 }
@@ -67,7 +68,7 @@ pub async fn run(
         cfg,
         state,
         db,
-        ring,
+        ring: std::sync::RwLock::new(Arc::new(ring)),
         node,
         opts,
     });
@@ -119,11 +120,13 @@ async fn group_loop(
         let start = client::now_ms();
         let mut failures = 0u32;
         loop {
+            sh.refresh_keys().await;
+            let ring = sh.ring();
             let run = Run {
                 cfg: &sh.cfg,
                 state: &sh.state,
                 db: &sh.db,
-                ring: &sh.ring,
+                ring: &ring,
                 node: sh.node,
                 only: vec![priority],
             };
@@ -215,12 +218,34 @@ async fn group_loop(
 }
 
 impl Shared {
-    fn run(&self) -> Run<'_> {
+    fn ring(&self) -> Arc<KeyRing> {
+        self.ring
+            .read()
+            .map_or_else(|p| Arc::clone(&p.into_inner()), |r| Arc::clone(&r))
+    }
+
+    /// Picks up keys a rotation added; new runs use them.
+    async fn refresh_keys(&self) {
+        crate::cli::refresh_keys(&self.cfg, &self.state).await;
+        match crate::keystore::load(self.state.path()) {
+            Ok(r) => {
+                let new = r.key_ring();
+                if new.current_key_id() != self.ring().current_key_id()
+                    && let Ok(mut w) = self.ring.write()
+                {
+                    *w = Arc::new(new);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not reload the key ring"),
+        }
+    }
+
+    fn run<'a>(&'a self, ring: &'a KeyRing) -> Run<'a> {
         Run {
             cfg: &self.cfg,
             state: &self.state,
             db: &self.db,
-            ring: &self.ring,
+            ring,
             node: self.node,
             only: Vec::new(),
         }
@@ -248,7 +273,8 @@ async fn stream_loop(
     loop {
         let r = async {
             let mut dr = sh.dr().await?;
-            sh.run()
+            let ring = sh.ring();
+            sh.run(&ring)
                 .stream_database(&mut dr, db, || {
                     tracing::error!(database = %db.slot, "alert: the replication slot was (re)created; log before it is missing until the next base backup, taken now");
                     base_due.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -279,7 +305,8 @@ async fn base_loop(
     loop {
         let r = async {
             let mut dr = sh.dr().await?;
-            let run = sh.run();
+            let ring = sh.ring();
+            let run = sh.run(&ring);
             let id = run.database_id(db)?;
             let newest = crate::cli::list_all(&mut dr)
                 .await?

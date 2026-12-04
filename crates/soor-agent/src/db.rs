@@ -269,6 +269,24 @@ impl StateDb {
         tx.commit().map_err(db_err)
     }
 
+    /// Drops every group's file cache and directory records.
+    pub fn clear_all_caches(&self) -> Result<(), Error> {
+        let tx = self.db.begin_write().map_err(db_err)?;
+        tx.open_table(FILES)
+            .map_err(db_err)?
+            .retain(|_, _| false)
+            .map_err(db_err)?;
+        tx.open_table(DIRS)
+            .map_err(db_err)?
+            .retain(|_, _| false)
+            .map_err(db_err)?;
+        tx.open_table(JOURNALS)
+            .map_err(db_err)?
+            .retain(|_, _| false)
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
     /// When the group's last run started, and how many runs in a row were
     /// skipped because it was still busy.
     pub fn last_run(&self, group: Priority) -> Result<(Option<u64>, u32), Error> {

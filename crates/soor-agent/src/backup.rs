@@ -509,6 +509,7 @@ pub struct Run<'a> {
 impl Run<'_> {
     /// Backs up every group, high priority first.
     pub async fn run(&self) -> Result<Vec<GroupReport>, Error> {
+        crate::keys::check_cache(self.state, self.db)?;
         let id = client::Identity::load(self.cfg, self.state)?;
         let mut dr = match Dr::connect_first(&self.cfg.drs, &id).await {
             Ok(d) => d,

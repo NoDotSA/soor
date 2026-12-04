@@ -231,6 +231,15 @@ enum KeyCmd {
         #[arg(long)]
         recovery: bool,
     },
+    /// Download the key file published in the cluster and unlock it (a new
+    /// machine after enrolling, or one that missed a rotation).
+    Fetch {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Unlock with the recovery code (`SOOR_KEY_RECOVERY` or asked).
+        #[arg(long)]
+        recovery: bool,
+    },
     /// Show the key ring: repository ID, key IDs, how it is stored here.
     Show {
         #[arg(long)]
@@ -569,6 +578,20 @@ fn enroll(
     Ok(())
 }
 
+/// Picks up keys added by a rotation, if a DR is reachable (a failure is
+/// only logged: the run goes on with the keys it has).
+pub(crate) async fn refresh_keys(cfg: &Config, state: &StateDir) {
+    let r = async {
+        let id = crate::client::Identity::load(cfg, state)?;
+        let mut dr = Dr::connect_first(&cfg.drs, &id).await?;
+        crate::keys::refresh(&mut dr, state).await
+    }
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "could not check the cluster for new keys");
+    }
+}
+
 fn seed_export(path: Option<&Path>, to: &Path, out: &mut dyn Write) -> Result<(), Error> {
     let cfg = load_config(path)?;
     let state = StateDir::open(&cfg.state_dir.value)?;
@@ -619,6 +642,8 @@ fn backup(path: Option<&Path>, only: &[String], out: &mut dyn Write) -> Result<(
     let state = StateDir::open(&cfg.state_dir.value)?;
     limit_process(&cfg);
     let node = state.node_key()?.node_id();
+    let rt = runtime()?;
+    rt.block_on(refresh_keys(&cfg, &state));
     let ring = state.key_ring()?;
     let db = StateDb::open(state.path())?;
     let run = backup::Run {
@@ -629,7 +654,7 @@ fn backup(path: Option<&Path>, only: &[String], out: &mut dyn Write) -> Result<(
         node,
         only: groups,
     };
-    let reports = runtime()?.block_on(run.run())?;
+    let reports = rt.block_on(run.run())?;
     for r in &reports {
         let _ = writeln!(
             out,
@@ -1189,8 +1214,7 @@ pub fn systemd_units(
     let cred = cfg.state_dir.value.join(keystore::SEALED_CRED);
     let credential = if cred.exists() {
         format!(
-            "LoadCredentialEncrypted={}:{}
-",
+            "LoadCredentialEncrypted={}:{}\n",
             keystore::CREDENTIAL,
             cred.display()
         )
@@ -1551,6 +1575,38 @@ fn key(cmd: KeyCmd, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<(), 
                 "imported the key ring {} (keys {})",
                 hex::encode(ring.master_key_id()),
                 ring.keys()
+                    .iter()
+                    .map(|k| k.0.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            print_stored(&state, sealing, out);
+        }
+        KeyCmd::Fetch { config, recovery } => {
+            let cfg = load_config(config.as_deref())?;
+            let state = StateDir::open(&cfg.state_dir.value)?;
+            let id = crate::client::Identity::load(&cfg, &state)?;
+            let file = runtime()?.block_on(async {
+                let mut dr = Dr::connect_first(&cfg.drs, &id).await?;
+                crate::keys::fetch(&mut dr).await
+            })?;
+            if state.has_key_ring() {
+                let have = keystore::load(state.path())?;
+                if ringfile::master_key_id_of(&file).ok() != Some(have.master_key_id()) {
+                    return Err(Error::Key(
+                        "the cluster's key file belongs to another repository than this machine's key ring".into(),
+                    ));
+                }
+            }
+            let opened = unlock(&file, recovery, input)?;
+            let sealing = keystore::store(state.path(), &file, &opened.ring)?;
+            let _ = writeln!(
+                out,
+                "fetched the key ring {} (keys {})",
+                hex::encode(opened.ring.master_key_id()),
+                opened
+                    .ring
+                    .keys()
                     .iter()
                     .map(|k| k.0.to_string())
                     .collect::<Vec<_>>()

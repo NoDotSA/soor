@@ -297,6 +297,13 @@ struct Agent {
 
 impl Agent {
     fn new(drs: &[SocketAddr]) -> Self {
+        let a = Self::new_without_key(drs);
+        assert_eq!(soor(&["key", "init", "--config", &a.cfg(0)], "").0, 0);
+        a
+    }
+
+    /// An agent set up but without a key ring yet.
+    fn new_without_key(drs: &[SocketAddr]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -317,7 +324,6 @@ impl Agent {
             std::fs::write(&cfg, text).unwrap();
         }
         assert_eq!(soor(&["init", "--config", &a.cfg(0), "--silent"], "").0, 0);
-        assert_eq!(soor(&["key", "init", "--config", &a.cfg(0)], "").0, 0);
         a
     }
 
@@ -699,4 +705,142 @@ async fn a_seed_disk_is_imported_and_a_snapshot_comes_back_on_a_disk() {
         tree(&under(target.path(), &agent.data())),
         tree(&agent.data())
     );
+}
+
+/// Approves `agent` (by its node key) with admin `k`.
+async fn approve_agent(n: &Node, k: &ed25519_dalek::SigningKey, agent: &Agent) {
+    use soor_log::entry::types;
+    let nk = soor_core::NodeKey::load_file(&agent.dir.path().join("state/node.key")).unwrap();
+    let p = prost::Message::encode_to_vec(&soor_log::pb::AgentApproved {
+        node: Some(soor_core::catalogue::pb::NodeId {
+            id: nk.node_id().to_vec(),
+        }),
+        public_key: nk.public_key().to_vec(),
+        hostname: "test".into(),
+        ..Default::default()
+    });
+    let sig = soor_dr::admin_cli::sign(k, types::AGENT_APPROVED, vec![], &p).unwrap();
+    control(n)
+        .await
+        .submit(types::AGENT_APPROVED, p, vec![sig], "", "")
+        .await
+        .unwrap();
+}
+
+fn key_show(cfg: &str) -> serde_json::Value {
+    let (code, out) = soor(&["key", "show", "--config", cfg, "--json"], "");
+    assert_eq!(code, 0, "{out}");
+    serde_json::from_str(out.trim()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_rotation_reaches_agents_and_new_machines_fetch_the_key_file() {
+    use soor_auth::ringfile::{self, Reason, Unlock};
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let k = admin_with_licence(&dr1).await;
+
+    let a = Agent::new(&[dr1.agent_addr]);
+    approve_agent(&dr1, &k, &a).await;
+    a.write("one.txt", b"before the rotation");
+    a.backup(0);
+
+    // Publish the key file the agent made.
+    let key_file = a.dir.path().join("state/keyfile.soor");
+    let file = std::fs::read(&key_file).unwrap();
+    let mut opened = ringfile::open(&file, Unlock::Passphrase("test key passphrase")).unwrap();
+    let repo = opened.ring.master_key_id();
+    let p = cli::key_file_published(&repo, 1, file.clone());
+    let sig = cli::sign(&k, types::KEY_RING_UPDATED, vec![], &p).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::KEY_RING_UPDATED, p.clone(), vec![sig], "", "")
+        .await
+        .unwrap();
+    // Another repository's key file, or a skipped key ID, is refused.
+    let (other, _) = ringfile::create(
+        &ringfile::Ring::generate().unwrap(),
+        "another passphrase",
+        soor_auth::keyfile::Cost {
+            m_cost_kib: 8,
+            t_cost: 1,
+            p: 1,
+        },
+    )
+    .unwrap();
+    let other_repo = ringfile::master_key_id_of(&other).unwrap();
+    let bad = cli::key_file_published(&other_repo, 1, other);
+    let sig = cli::sign(&k, types::KEY_RING_UPDATED, vec![], &bad).unwrap();
+    assert!(
+        control(&dr1)
+            .await
+            .submit(types::KEY_RING_UPDATED, bad, vec![sig], "", "")
+            .await
+            .is_err()
+    );
+
+    // A routine rotation: the new key goes to the approved agent.
+    let info = control(&dr1).await.key_ring_info().await.unwrap();
+    assert_eq!(info.repository, repo.to_vec());
+    assert_eq!(info.agents.len(), 1);
+    let (new_file, payload) =
+        cli::rotation(&mut opened, &file, Reason::Routine, &info.agents).unwrap();
+    let sig = cli::sign(&k, types::KEY_RING_UPDATED, vec![], &payload).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::KEY_RING_UPDATED, payload, vec![sig], "", "")
+        .await
+        .unwrap();
+    assert_eq!(key_show(&a.cfg(0))["current_key_id"], 1);
+    a.write("two.txt", b"after the rotation");
+    a.backup(0);
+    let v = key_show(&a.cfg(0));
+    assert_eq!(v["current_key_id"], 2, "{v}");
+    assert_eq!(v["keys"][1]["reason"], "routine");
+    // The DR's copy of the key file replaced the local one.
+    assert_eq!(std::fs::read(&key_file).unwrap(), new_file);
+    // A routine rotation keeps the file cache (copies under key 1 still count).
+    assert_eq!(
+        std::fs::read_to_string(a.dir.path().join("state/cache-key")).unwrap(),
+        "1"
+    );
+    a.restores_from(0);
+
+    // A new machine fetches the published key file and opens it.
+    let b = Agent::new_without_key(&[dr1.agent_addr]);
+    approve_agent(&dr1, &k, &b).await;
+    let (code, out) = soor(&["key", "fetch", "--config", &b.cfg(0)], "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(key_show(&b.cfg(0))["current_key_id"], 2);
+
+    // A compromise rotation: the agent drops its file cache.
+    let info = control(&dr1).await.key_ring_info().await.unwrap();
+    assert_eq!(info.agents.len(), 2);
+    let (_, payload) =
+        cli::rotation(&mut opened, &new_file, Reason::Compromise, &info.agents).unwrap();
+    let sig = cli::sign(&k, types::KEY_RING_UPDATED, vec![], &payload).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::KEY_RING_UPDATED, payload, vec![sig], "", "")
+        .await
+        .unwrap();
+    a.backup(0);
+    assert_eq!(key_show(&a.cfg(0))["current_key_id"], 3);
+    assert_eq!(
+        std::fs::read_to_string(a.dir.path().join("state/cache-key")).unwrap(),
+        "3"
+    );
+    a.restores_from(0);
+    // The sealed copies survive a restart: loaded again from disk.
+    let ring = soor_agent::keystore::load(&a.dir.path().join("state")).unwrap();
+    assert_eq!(ring.current_key_id(), 3);
+    dr1.stop().await;
 }

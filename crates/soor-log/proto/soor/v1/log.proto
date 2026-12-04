@@ -262,3 +262,20 @@ message RestoreVerified {
   bool ok = 7;
   string problem = 8;             // "backup", "test machine" or empty
 }
+
+// The repository's key file published for new installs, or a new key
+// added to it (admin-signed; a quorum action in Quorum mode). key_id 1
+// with reason 0 is the first publication; a later key_id is the next one,
+// sent to each approved agent encrypted to its node key; the same key_id
+// with no keys replaces the key file (a new passphrase).
+message KeyRingUpdated {
+  bytes repository = 1;             // the key file's master_key_id (32)
+  uint32 key_id = 2;
+  uint32 reason = 3;                // 0 initial, 1 routine, 2 compromise
+  bytes key_file = 4;               // locked; useless without passphrase or recovery code
+  repeated SealedKey keys = 5;
+}
+message SealedKey {
+  NodeId node = 1;
+  bytes sealed = 2;                 // {key_id u32 LE, reason u8, key 32}, sealed to the node
+}

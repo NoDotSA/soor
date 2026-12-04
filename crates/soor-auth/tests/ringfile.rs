@@ -134,3 +134,29 @@ fn rings_encode_and_check_their_ids() {
     // Without key 1.
     assert!(Ring::decode(&plain[37..]).is_err());
 }
+
+#[test]
+fn a_delivered_key_opens_only_for_its_node() {
+    use soor_auth::delivery;
+    let node_key = |n: u8| ed25519_dalek::SigningKey::from_bytes(&[n; 32]);
+    let (a, b) = (node_key(1), node_key(2));
+    let id =
+        |k: &ed25519_dalek::SigningKey| *blake3::hash(&k.verifying_key().to_bytes()).as_bytes();
+    let sealed =
+        delivery::seal_for(&a.verifying_key().to_bytes(), &id(&a), b"the new key").unwrap();
+    assert_eq!(
+        delivery::open_with(&a.to_bytes(), &id(&a), &sealed)
+            .unwrap()
+            .as_slice(),
+        b"the new key"
+    );
+    // Another node, or the right node under another ID, cannot open it.
+    assert!(delivery::open_with(&b.to_bytes(), &id(&b), &sealed).is_err());
+    assert!(delivery::open_with(&a.to_bytes(), &id(&b), &sealed).is_err());
+    let mut bad = sealed.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(delivery::open_with(&a.to_bytes(), &id(&a), &bad).is_err());
+    // Each sealing is fresh.
+    let again = delivery::seal_for(&a.verifying_key().to_bytes(), &id(&a), b"the new key").unwrap();
+    assert_ne!(sealed, again);
+}

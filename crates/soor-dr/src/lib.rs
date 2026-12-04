@@ -572,6 +572,33 @@ enum AdminCmd {
         #[arg(long)]
         reference: String,
     },
+    /// Publish the repository's key file (made by `soor key init`) so new
+    /// agents can fetch it; again after a passphrase change. Asks for the
+    /// key file passphrase (`SOOR_KEY_PASSPHRASE`) to check it.
+    KeyPublish {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The key file.
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Add a new key to the key ring: new data is encrypted with it; each
+    /// approved agent receives it encrypted to its own node key. The key
+    /// file is rewritten in place. After a suspected leak, revoke the
+    /// leaking agent first and pass --compromise.
+    KeyRotate {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Old keys no longer count for dedup matching.
+        #[arg(long)]
+        compromise: bool,
+    },
     /// Install a licence file (replaces an older one).
     LicenceInstall {
         #[command(flatten)]
@@ -1199,6 +1226,33 @@ pub(crate) fn passphrase(prompt: &str) -> Result<String, Error> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+/// Opens a key file with `SOOR_KEY_PASSPHRASE` or a passphrase from stdin.
+fn open_key_file(file: &[u8]) -> Result<soor_auth::ringfile::Opened, Error> {
+    let p = match std::env::var("SOOR_KEY_PASSPHRASE") {
+        Ok(p) => p,
+        Err(_) => {
+            eprint!("key file passphrase: ");
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| Error::Io(PathBuf::from("stdin"), e))?;
+            line.trim_end_matches(['\r', '\n']).to_owned()
+        }
+    };
+    soor_auth::ringfile::open(file, soor_auth::ringfile::Unlock::Passphrase(&p))
+        .map_err(|e| Error::Admin(format!("key file: {e}")))
+}
+
+/// A control connection to the DR named by `to`.
+async fn conn(to: &Target) -> Result<admin_cli::Conn, Error> {
+    let addr = tokio::net::lookup_host(to.dr.as_str())
+        .await
+        .map_err(|e| Error::Peer(to.dr.clone(), e.to_string()))?
+        .next()
+        .ok_or_else(|| Error::Peer(to.dr.clone(), "no address".into()))?;
+    admin_cli::Conn::connect(addr, hex32(&to.dr_id, "--dr-id must be 64 hex characters")?).await
+}
+
 /// The key file cost: the real one, or (debug builds, tests only) a cheap
 /// one when `SOOR_TEST_CHEAP_KDF` is set.
 pub(crate) fn kdf_cost() -> soor_auth::keyfile::Cost {
@@ -1493,6 +1547,99 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             let p = admin_cli::legal_deletion(&ids, &reference, &to.reason);
             send(&to, &k, types::LEGAL_DELETION, p, "", "").await?;
             println!("legal deletion recorded; every DR carries it out in 24 hours");
+            Ok(())
+        }),
+        AdminCmd::KeyPublish { to, key, key_file } => rt.block_on(async {
+            let file = std::fs::read(&key_file).map_err(|e| Error::Io(key_file.clone(), e))?;
+            let opened = open_key_file(&file)?;
+            let repo = opened.ring.master_key_id();
+            let info = conn(&to).await?.key_ring_info().await?;
+            let key_id = if info.repository.is_empty() {
+                if opened.ring.current_key_id() != 1 {
+                    return Err(Error::Admin(
+                        "this key file already has rotated keys; publish needs the first key file".into(),
+                    ));
+                }
+                1
+            } else if info.repository == repo {
+                if opened.ring.current_key_id() != info.current_key_id {
+                    return Err(Error::Admin(format!(
+                        "the cluster's key ring is at key {}, this key file at key {}: use the current key file",
+                        info.current_key_id,
+                        opened.ring.current_key_id()
+                    )));
+                }
+                info.current_key_id
+            } else {
+                return Err(Error::Admin(
+                    "the cluster already has another repository's key file".into(),
+                ));
+            };
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(
+                &to,
+                &k,
+                types::KEY_RING_UPDATED,
+                admin_cli::key_file_published(&repo, key_id, file),
+                "",
+                "",
+            )
+            .await?;
+            println!(
+                "key file of repository {} published (key {key_id})",
+                hex::encode(repo)
+            );
+            Ok(())
+        }),
+        AdminCmd::KeyRotate {
+            to,
+            key,
+            key_file,
+            compromise,
+        } => rt.block_on(async {
+            let file = std::fs::read(&key_file).map_err(|e| Error::Io(key_file.clone(), e))?;
+            let mut opened = open_key_file(&file)?;
+            let info = conn(&to).await?.key_ring_info().await?;
+            if info.repository != opened.ring.master_key_id() {
+                return Err(Error::Admin(
+                    "publish this key file first (`soor-dr admin key-publish`)".into(),
+                ));
+            }
+            if info.current_key_id != opened.ring.current_key_id() {
+                return Err(Error::Admin(format!(
+                    "the cluster's key ring is at key {}, this key file at key {}: use the current key file",
+                    info.current_key_id,
+                    opened.ring.current_key_id()
+                )));
+            }
+            let reason = if compromise {
+                soor_auth::ringfile::Reason::Compromise
+            } else {
+                soor_auth::ringfile::Reason::Routine
+            };
+            let (new_file, payload) =
+                admin_cli::rotation(&mut opened, &file, reason, &info.agents)?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            // Written next to the old file first; it replaces it once the
+            // cluster accepted the new key.
+            let tmp = key_file.with_extension("new");
+            std::fs::write(&tmp, &new_file).map_err(|e| Error::Io(tmp.clone(), e))?;
+            send(&to, &k, types::KEY_RING_UPDATED, payload, "", "").await?;
+            if to.request {
+                println!(
+                    "the new key file is {} until the request executes; then replace {} with it",
+                    tmp.display(),
+                    key_file.display()
+                );
+            } else {
+                std::fs::rename(&tmp, &key_file).map_err(|e| Error::Io(key_file.clone(), e))?;
+                println!(
+                    "key {} added and sent to {} agent(s); {} updated (copies elsewhere are now out of date)",
+                    opened.ring.current_key_id(),
+                    info.agents.len(),
+                    key_file.display()
+                );
+            }
             Ok(())
         }),
         AdminCmd::LicenceInstall { to, key, file } => rt.block_on(async {
