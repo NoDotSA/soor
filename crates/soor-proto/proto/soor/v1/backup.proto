@@ -163,6 +163,7 @@ message SnapshotInfo {
   RetentionPolicy retention = 10;
   uint32 kind = 11;                // 0 snapshot, 1 database log segment (no root)
   bytes database_id = 12;          // log segments only
+  ChunkPtr snapshot_record = 13;   // the record (SnapshotRecord or WalSegment)
 }
 message ListSnapshotsResp { repeated SnapshotInfo snapshots = 1; }
 

@@ -149,6 +149,22 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn start(&mut self, h: &Header) -> Result<(), Error> {
+        // The archive's top directory takes the owner of its first member
+        // (Postgres must own its data directory).
+        let prefix = self.prefix.clone();
+        if !prefix.is_empty() {
+            let node = self.node(&prefix);
+            if node.entry.is_none()
+                && let Some(n) = prefix.last()
+            {
+                let mut e = dir_entry(n.clone());
+                e.uid = h.uid;
+                e.gid = h.gid;
+                e.user = h.user.clone();
+                e.group = h.group.clone();
+                node.entry = Some(e);
+            }
+        }
         let mut path = self.prefix.clone();
         for c in h.path.split('/').filter(|c| !c.is_empty() && *c != ".") {
             if c == ".." {

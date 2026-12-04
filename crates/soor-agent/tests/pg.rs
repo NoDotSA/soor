@@ -272,8 +272,15 @@ async fn e2e(ci: &conninfo::ConnInfo, dr: &common::TestDr, a: &DbAgent, slot: &s
     assert!(base.stats.files > 100);
     let session = run.open_stream(&mut d, db).await.unwrap();
     make_wal(&ci, "e2e").await;
+    // Until the stream has passed what the server had written by now.
+    let mut c = Conn::connect(&ci, false).await.unwrap();
+    let now = c.query("SELECT pg_current_wal_lsn()").await.unwrap()[0].rows[0][0]
+        .clone()
+        .unwrap();
+    c.close().await;
+    let now = soor_agent::pg::wire::parse_lsn(&now).unwrap();
     let mut segs = 0;
-    while segs < 2 {
+    while s.confirmed() < now {
         let seg = s.next(Duration::from_secs(1), 16 << 20).await.unwrap();
         run.store_segment(&mut d, &session, db, s.system, &seg)
             .await
@@ -289,9 +296,74 @@ async fn e2e(ci: &conninfo::ConnInfo, dr: &common::TestDr, a: &DbAgent, slot: &s
     let logs: Vec<_> = list.iter().filter(|x| x.kind == 1).collect();
     assert_eq!(bases.len(), 1);
     assert_eq!(bases[0].series_id, id);
-    assert_eq!(logs.len(), 2);
+    assert_eq!(logs.len(), segs);
     assert!(
         logs.iter()
             .all(|l| l.database_id == id && l.series_id == id && l.root.is_none())
     );
+    restore_and_check(&a.ring, &d, list, id).await;
+}
+
+async fn restore_and_check(
+    ring: &soor_core::KeyRing,
+    d: &soor_agent::client::Dr,
+    list: Vec<soor_proto::v1::SnapshotInfo>,
+    id: [u8; 16],
+) {
+    // Restore: the base backup and the log to replay.
+    let out = tempfile::tempdir().unwrap();
+    let data = out.path().join("pgdata");
+    let wal = out.path().join("pgdata.wal");
+    let fetch = soor_agent::restore::Fetcher {
+        rt: tokio::runtime::Handle::current(),
+        rpc: d.rpc.clone(),
+    };
+    let summary = tokio::task::block_in_place(|| {
+        soor_agent::pg::restore::restore(
+            ring,
+            &fetch,
+            &list,
+            &id,
+            &soor_agent::pg::restore::Stop::Latest,
+            &data,
+            &wal,
+        )
+    })
+    .unwrap();
+    eprintln!("{summary:?}");
+    assert!(summary.files > 100);
+    for f in [
+        "PG_VERSION",
+        "backup_label",
+        "recovery.signal",
+        "global/pg_control",
+    ] {
+        assert!(data.join(f).exists(), "{f}");
+    }
+    let conf = std::fs::read_to_string(data.join("postgresql.auto.conf")).unwrap();
+    assert!(conf.contains("restore_command = '"), "{conf}");
+    // Every WAL page written carries its own address and timeline.
+    let seg = 16u64 << 20;
+    let mut checked = 0;
+    for e in std::fs::read_dir(&wal).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().into_string().unwrap();
+        let Some((tli, start)) = soor_agent::pg::wire::parse_wal_file_name(&name, seg) else {
+            continue;
+        };
+        let bytes = std::fs::read(e.path()).unwrap();
+        assert_eq!(bytes.len() as u64, seg, "{name} is full size");
+        for (i, page) in bytes.chunks(8192).enumerate() {
+            if page.iter().all(|b| *b == 0) {
+                continue;
+            }
+            let ptli = u32::from_le_bytes(page[4..8].try_into().unwrap());
+            let addr = u64::from_le_bytes(page[8..16].try_into().unwrap());
+            assert_eq!(addr, start + i as u64 * 8192, "{name} page {i}");
+            assert_eq!(ptli, tli, "{name} page {i}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "WAL pages were written");
+    assert!(summary.wal_files > 0);
 }

@@ -588,6 +588,7 @@ fn snapshot_info(m: SnapshotMeta) -> SnapshotInfo {
         retention: Some(m.retention.into()),
         kind: m.kind.to_wire(),
         database_id: m.database_id,
+        snapshot_record: Some(m.snapshot_record.into()),
     }
 }
 

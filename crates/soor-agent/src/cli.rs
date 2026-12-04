@@ -27,6 +27,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// Parsed once per command line; its size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Inspect the configuration.
@@ -86,8 +88,30 @@ enum Cmd {
         #[arg(long)]
         config: Option<PathBuf>,
         /// Snapshot ID (or a unique prefix), or `latest`.
-        #[arg(long)]
-        snapshot: String,
+        #[arg(long, required_unless_present = "database")]
+        snapshot: Option<String>,
+        /// Restore a database (by its replication slot name) to a point in
+        /// time: its newest base backup before the target into `--target`,
+        /// and the log to replay up to the target.
+        #[arg(long, conflicts_with_all = ["snapshot", "path", "original"])]
+        database: Option<String>,
+        /// Database: replay up to this time (RFC 3339, e.g.
+        /// 2026-12-04T10:00:00Z). Without a target everything is replayed.
+        #[arg(long, requires = "database", conflicts_with_all = ["lsn", "xid", "restore_point"])]
+        time: Option<String>,
+        /// Database: replay up to this log position (e.g. 0/5000028).
+        #[arg(long, requires = "database", conflicts_with_all = ["xid", "restore_point"])]
+        lsn: Option<String>,
+        /// Database: replay up to this transaction ID.
+        #[arg(long, requires = "database", conflicts_with = "restore_point")]
+        xid: Option<u64>,
+        /// Database: replay up to this named restore point.
+        #[arg(long, requires = "database")]
+        restore_point: Option<String>,
+        /// Database: where the log to replay is written (default
+        /// `<target>.wal`); delete it once Postgres has recovered.
+        #[arg(long, requires = "database")]
+        wal_dir: Option<PathBuf>,
         /// With `latest`: the newest snapshot of this priority group.
         #[arg(long)]
         priority: Option<String>,
@@ -274,6 +298,51 @@ where
         Cmd::Restore {
             config,
             snapshot,
+            database: Some(database),
+            time,
+            lsn,
+            xid,
+            restore_point,
+            wal_dir,
+            target,
+            ..
+        } => {
+            let stop = match (time, lsn, xid, restore_point) {
+                (Some(t), _, _, _) => match t.parse::<jiff::Timestamp>() {
+                    Ok(t) => crate::pg::restore::Stop::Time(t.as_millisecond()),
+                    Err(e) => {
+                        eprintln!("soor: --time `{t}`: {e}");
+                        return 2;
+                    }
+                },
+                (_, Some(l), _, _) => match crate::pg::wire::parse_lsn(&l) {
+                    Some(l) => crate::pg::restore::Stop::Lsn(l),
+                    None => {
+                        eprintln!("soor: --lsn `{l}` is not a log position like 0/5000028");
+                        return 2;
+                    }
+                },
+                (_, _, Some(x), _) => crate::pg::restore::Stop::Xid(x),
+                (_, _, _, Some(n)) => crate::pg::restore::Stop::Name(n),
+                _ => crate::pg::restore::Stop::Latest,
+            };
+            let _ = snapshot;
+            let Some(target) = target else {
+                eprintln!("soor: a database restore needs --target (the new data directory)");
+                return 2;
+            };
+            finish(restore_database(
+                config.as_deref(),
+                &database,
+                &stop,
+                &target,
+                wal_dir,
+                out,
+            ))
+        }
+        Cmd::Restore {
+            config,
+            snapshot,
             priority,
             path,
             target,
@@ -281,9 +350,10 @@ where
             existing,
             dry_run,
             yes,
+            ..
         } => {
             let args = RestoreArgs {
-                snapshot,
+                snapshot: snapshot.unwrap_or_default(),
                 priority,
                 paths: path,
                 target: match target {
@@ -542,6 +612,65 @@ fn pick(list: &[SnapshotInfo], which: &str, priority: Option<u32>) -> Result<Sna
 }
 
 /// Returns `Ok(false)` when some files failed or the user declined.
+/// `soor restore --database`: a base backup plus the log to replay.
+fn restore_database(
+    path: Option<&Path>,
+    slot: &str,
+    stop: &crate::pg::restore::Stop,
+    target: &Path,
+    wal_dir: Option<PathBuf>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let m = machine(path)?;
+    let db = m
+        .cfg
+        .databases
+        .iter()
+        .find(|d| d.slot == slot)
+        .ok_or_else(|| {
+            Error::Usage(format!(
+                "no [[database]] with slot `{slot}` in the configuration"
+            ))
+        })?;
+    let ring = m.state.key_ring()?;
+    let lineage = m
+        .state
+        .lineage()?
+        .unwrap_or_else(|| m.state.node_key().map(|k| k.node_id()).unwrap_or([0; 32]));
+    let database_id = ring.database_id(&lineage, &db.slot);
+    let wal_dir = wal_dir.unwrap_or_else(|| {
+        let mut p = target.as_os_str().to_owned();
+        p.push(".wal");
+        PathBuf::from(p)
+    });
+    let rt = runtime()?;
+    let mut dr = rt.block_on(Dr::connect_first(&m.cfg.drs, &m.id))?;
+    let list = rt.block_on(list_all(&mut dr))?;
+    let fetch = restore::Fetcher {
+        rt: rt.handle().clone(),
+        rpc: dr.rpc.clone(),
+    };
+    let s =
+        crate::pg::restore::restore(&ring, &fetch, &list, &database_id, stop, target, &wal_dir)?;
+    let _ = writeln!(
+        out,
+        "restored base backup {} ({} files) into {}; {} WAL files from {} into {}",
+        s.base_snapshot,
+        s.files,
+        target.display(),
+        s.wal_files,
+        crate::pg::wire::format_lsn(s.start_lsn),
+        wal_dir.display()
+    );
+    let _ = writeln!(
+        out,
+        "start Postgres on {}: it replays the log and stops at the target; then delete {}",
+        target.display(),
+        wal_dir.display()
+    );
+    Ok(())
+}
+
 fn restore_cmd(
     path: Option<&Path>,
     a: &RestoreArgs,

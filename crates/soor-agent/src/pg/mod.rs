@@ -5,6 +5,7 @@
 pub mod base;
 pub mod conn;
 pub mod conninfo;
+pub mod restore;
 pub mod stream;
 pub mod tar;
 pub mod tree;

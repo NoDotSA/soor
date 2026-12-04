@@ -271,3 +271,89 @@ fn a_base_backup_becomes_a_tree_of_files() {
         open_dir(&ChunkPtr::try_from(find(&top, "tablespaces").subtree.as_ref().unwrap()).unwrap());
     assert_eq!(find(&ts_t, "16384").r#type, Type::Dir as i32);
 }
+
+#[test]
+fn restore_picks_the_log_it_needs() {
+    use soor_agent::pg::restore::{Stop, backup_label, needed, recovery_settings};
+    use soor_core::catalogue::pb::WalSegment;
+    let label = "START WAL LOCATION: 0/5000028 (file 000000010000000000000005)\nCHECKPOINT LOCATION: 0/5000060\nSTART TIMELINE: 1\n";
+    assert_eq!(backup_label(label), Some((0x500_0028, 1)));
+    assert_eq!(backup_label("nothing"), None);
+    let seg = |tli, start, end, first_ms| WalSegment {
+        timeline: tli,
+        start_lsn: start,
+        end_lsn: end,
+        first_ms,
+        ..WalSegment::default()
+    };
+    let segs = vec![
+        seg(1, 0, 100, 1_000),   // before the base backup
+        seg(1, 100, 200, 2_000), // holds the start
+        seg(1, 200, 300, 3_000),
+        seg(1, 300, 400, 4_000),
+        seg(2, 350, 500, 5_000), // after a timeline switch
+    ];
+    let mut all = needed(&segs, 150, &Stop::Latest);
+    all.sort_unstable();
+    assert_eq!(all, [1, 2, 3, 4]);
+    // Up to a time: and one more per timeline.
+    let mut t = needed(&segs, 150, &Stop::Time(2_500));
+    t.sort_unstable();
+    assert_eq!(t, [1, 2, 4]);
+    let mut l = needed(&segs, 150, &Stop::Lsn(250));
+    l.sort_unstable();
+    assert_eq!(l, [1, 2, 3, 4]);
+
+    let s = recovery_settings(
+        std::path::Path::new("/srv/pg.wal"),
+        &Stop::Time(1_700_000_000_000),
+    );
+    assert!(
+        s.contains("recovery_target_time = '2023-11-14 22:13:20.000+00'"),
+        "{s}"
+    );
+    assert!(s.contains("recovery_target_action = 'promote'"));
+    assert!(s.contains("restore_command = '"));
+    let s = recovery_settings(std::path::Path::new("/x"), &Stop::Name("it's".into()));
+    assert!(s.contains("recovery_target_name = 'it''s'"), "{s}");
+    assert!(
+        !recovery_settings(std::path::Path::new("/x"), &Stop::Latest).contains("recovery_target")
+    );
+}
+
+#[test]
+fn databases_in_the_configuration() {
+    use soor_agent::config::{self, Options};
+    let parse = |extra: &str| {
+        config::parse(
+            std::path::Path::new("agent.toml"),
+            &format!("config_version = 1\n[[dr]]\naddress = \"a:7443\"\n{extra}"),
+            Options {
+                allow_unknown: false,
+                skip_fs_checks: true,
+            },
+        )
+    };
+    let r = parse(
+        "[[database]]\nengine = \"postgres\"\nconnection = \"host=/var/run/postgresql user=soor_backup password=secret\"\nslot = \"soor_agent\"\nbase_backup_every = \"2d\"\nwal_flush_seconds = 3\nslot_lag_alert = \"5GB\"\nretention = { keep_last = 3 }\n",
+    );
+    let c = r.config.expect("valid");
+    let d = &c.databases[0];
+    assert_eq!(d.slot, "soor_agent");
+    assert_eq!(d.base_backup_every_ms, 2 * 86_400_000);
+    assert_eq!(d.wal_flush_ms, 3000);
+    assert_eq!(d.slot_lag_alert_bytes, 5_000_000_000);
+    assert_eq!(d.slot_lag_drop_bytes, None);
+    assert_eq!(d.retention.keep_last, 3);
+    assert!(!format!("{d:?}").contains("secret"));
+    assert!(!serde_json::to_string(&c).unwrap().contains("secret"));
+    for bad in [
+        "[[database]]\nengine = \"mysql\"\nconnection = \"user=x\"\nslot = \"s\"\n",
+        "[[database]]\nengine = \"postgres\"\nconnection = \"user=x\"\nslot = \"Bad-Slot\"\n",
+        "[[database]]\nengine = \"postgres\"\nslot = \"s\"\n",
+        "[[database]]\nengine = \"postgres\"\nconnection = \"user=x\"\nslot = \"s\"\nwal_flush_seconds = 0\n",
+        "[[database]]\nengine = \"postgres\"\nconnection = \"user=x\"\nslot = \"s\"\n[[database]]\nengine = \"postgres\"\nconnection = \"user=y\"\nslot = \"s\"\n",
+    ] {
+        assert_eq!(parse(bad).exit_code(), 2, "{bad}");
+    }
+}

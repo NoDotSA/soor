@@ -274,6 +274,20 @@ impl Run<'_> {
         if lag > db.slot_lag_alert_bytes {
             tracing::error!(database = %db.slot, lag_bytes = lag, "alert: the server keeps a lot of WAL for this agent's slot");
         }
+        if db.slot_lag_drop_bytes.is_some_and(|max| lag > max) {
+            // The administrator chose to protect the server's disk over
+            // the log not yet stored: start over from a fresh slot.
+            tracing::error!(database = %db.slot, lag_bytes = lag, "alert: dropping the replication slot (slot_lag_drop); a new base backup follows");
+            drop(s);
+            let mut c = crate::pg::conn::Conn::connect(&ci, true)
+                .await
+                .map_err(db_err)?;
+            c.query(&format!("DROP_REPLICATION_SLOT {} WAIT", db.slot))
+                .await
+                .map_err(db_err)?;
+            c.close().await;
+            s = Streamer::start(&ci, &db.slot).await.map_err(db_err)?;
+        }
         if s.created_slot {
             on_new_slot();
         }

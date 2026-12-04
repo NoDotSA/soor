@@ -75,6 +75,11 @@ pub async fn run(
     for (priority, schedules) in groups {
         tasks.spawn(group_loop(Arc::clone(&shared), priority, schedules));
     }
+    for i in 0..shared.cfg.databases.len() {
+        let base_due = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tasks.spawn(stream_loop(Arc::clone(&shared), i, Arc::clone(&base_due)));
+        tasks.spawn(base_loop(Arc::clone(&shared), i, base_due));
+    }
     tracing::info!(node = %hex::encode(node), groups = tasks.len(), "agent running");
     tokio::select! {
         () = shutdown => {}
@@ -203,5 +208,101 @@ async fn group_loop(
             skips = 0;
         }
         sh.db.set_last_run(priority, start, skips)?;
+    }
+}
+
+impl Shared {
+    fn run(&self) -> Run<'_> {
+        Run {
+            cfg: &self.cfg,
+            state: &self.state,
+            db: &self.db,
+            ring: &self.ring,
+            node: self.node,
+            only: Vec::new(),
+        }
+    }
+
+    async fn dr(&self) -> Result<client::Dr, Error> {
+        let id = client::Identity::load(&self.cfg, &self.state)?;
+        let mut dr = client::Dr::connect_first(&self.cfg.drs, &id).await?;
+        dr.handshake(client::now_ms()).await?;
+        Ok(dr)
+    }
+}
+
+/// Streams one database's log for as long as the agent runs, reconnecting
+/// with backoff.
+async fn stream_loop(
+    sh: Arc<Shared>,
+    i: usize,
+    base_due: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), Error> {
+    let Some(db) = sh.cfg.databases.get(i) else {
+        return Ok(());
+    };
+    let mut failures = 0u32;
+    loop {
+        let r = async {
+            let mut dr = sh.dr().await?;
+            sh.run()
+                .stream_database(&mut dr, db, || {
+                    tracing::error!(database = %db.slot, "alert: the replication slot was (re)created; log before it is missing until the next base backup, taken now");
+                    base_due.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+                .await
+        }
+        .await;
+        if let Err(e) = r {
+            failures += 1;
+            let wait = schedule::backoff_ms(sh.opts.retry_base_ms, failures);
+            tracing::warn!(database = %db.slot, error = %e, retry_in_s = wait / 1000, "log streaming stopped; retrying");
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+    }
+}
+
+/// Takes a database's base backups: when none is newer than its interval,
+/// or at once when the log has a gap.
+async fn base_loop(
+    sh: Arc<Shared>,
+    i: usize,
+    base_due: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), Error> {
+    let Some(db) = sh.cfg.databases.get(i) else {
+        return Ok(());
+    };
+    let mut failures = 0u32;
+    loop {
+        let r = async {
+            let mut dr = sh.dr().await?;
+            let run = sh.run();
+            let id = run.database_id(db)?;
+            let newest = crate::cli::list_all(&mut dr)
+                .await?
+                .iter()
+                .filter(|s| s.kind == 0 && s.series_id == id)
+                .filter_map(|s| s.committed_at.as_ref().map(|h| h.wall_ms))
+                .max();
+            let due = base_due.swap(false, std::sync::atomic::Ordering::SeqCst)
+                || newest.is_none_or(|t| client::now_ms() >= t + db.base_backup_every_ms);
+            if due {
+                run.base_backup(&mut dr, db).await?;
+            }
+            Ok::<(), Error>(())
+        }
+        .await;
+        match r {
+            Ok(()) => {
+                failures = 0;
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
+            Err(e) => {
+                failures += 1;
+                let wait = schedule::backoff_ms(sh.opts.retry_base_ms, failures);
+                tracing::error!(database = %db.slot, error = %e, retry_in_s = wait / 1000, "alert: base backup failed");
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+        }
     }
 }
