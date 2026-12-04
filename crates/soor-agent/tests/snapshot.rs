@@ -9,6 +9,7 @@ use std::path::Path;
 use common::{TestDr, soor};
 use soor_agent::config::{self, Options, SnapshotMode};
 
+#[cfg(windows)]
 fn privileged() -> bool {
     let on = std::env::var_os("SOOR_TEST_PRIVILEGED").is_some_and(|v| v == "1");
     if !on {
