@@ -97,6 +97,8 @@ pub struct Dr {
     pub(crate) lane: Arc<std::sync::OnceLock<(u16, u32)>>,
     /// Chunks received and sent over the data lane.
     pub(crate) lane_in: Arc<AtomicU64>,
+    /// Batches from data lane streams, stored together (group commit).
+    pub(crate) ingest: Arc<std::sync::OnceLock<mpsc::Sender<crate::lane::Job>>>,
     pub(crate) lane_out: Arc<AtomicU64>,
 }
 
@@ -149,6 +151,7 @@ impl Dr {
             agent_cert: Arc::new(std::sync::OnceLock::new()),
             lane: Arc::new(std::sync::OnceLock::new()),
             lane_in: Arc::new(AtomicU64::new(0)),
+            ingest: Arc::new(std::sync::OnceLock::new()),
             lane_out: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -617,26 +620,21 @@ fn store_batch(
     frames: &[Vec<u8>],
     now: u64,
 ) -> Result<(u64, Vec<ChunkId>), Status> {
-    let info = s.touch_session(agent, session, now).map_err(store_status)?;
-    let mut rejected = Vec::new();
-    let mut refs: Vec<&[u8]> = Vec::with_capacity(frames.len());
-    for f in frames {
-        // Index snapshots and log chunks are written by DRs only.
-        match format::parse_framed(f) {
-            Ok(h) if !matches!(h.kind, Kind::Data | Kind::Catalogue) => {
-                rejected.push(h.chunk_id);
-            }
-            _ => refs.push(f),
-        }
+    use soor_proto::lane::{FULL, STORED};
+    let jobs = [(agent, *session, frames.to_vec())];
+    let statuses = store_group(s, &jobs, now)
+        .pop()
+        .unwrap_or_else(|| Err(Status::internal("no result")))?;
+    if statuses.contains(&FULL) {
+        return Err(store_status(soor_store::Error::Full));
     }
-    let results = s
-        .put_batch(&refs, info.priority, now)
-        .map_err(store_status)?;
-    let mut keep = Vec::new();
-    for (r, f) in results.into_iter().zip(refs) {
-        match r {
-            PutResult::Stored(id) | PutResult::Duplicate(id) => keep.push(id),
-            PutResult::Rejected(_) => match claimed_id(f) {
+    let mut accepted = 0u64;
+    let mut rejected = Vec::new();
+    for (st, f) in statuses.iter().zip(frames) {
+        if *st == STORED {
+            accepted += 1;
+        } else {
+            match claimed_id(f) {
                 Some(id) => rejected.push(id),
                 None => {
                     return Err(coded(
@@ -645,65 +643,110 @@ fn store_batch(
                         "frame shorter than a chunk header",
                     ));
                 }
-            },
+            }
         }
     }
-    s.pin(agent, session, &keep, now).map_err(store_status)?;
-    Ok((keep.len() as u64, rejected))
+    Ok((accepted, rejected))
 }
 
-/// Stores chunks for a session, one status per frame (data lane `ACK`):
-/// stored (or already there), rejected, or the DR is full.
-pub(crate) fn store_statuses(
+/// One upload to store: agent, session and framed chunks.
+pub(crate) type Upload = ([u8; 32], [u8; 16], Vec<Vec<u8>>);
+
+/// Stores the chunks of several uploads together, one status per frame of
+/// each (data lane `ACK`): one write and sync for all chunks of a priority,
+/// one transaction for all pins. An upload whose session is not the
+/// agent's, or has expired, gets an error and nothing of it is stored.
+pub(crate) fn store_group(
     s: &mut Store,
-    agent: Agent,
-    session: &[u8; 16],
-    frames: &[Vec<u8>],
+    jobs: &[Upload],
     now: u64,
-) -> Result<Vec<u8>, Status> {
+) -> Vec<Result<Vec<u8>, Status>> {
     use soor_proto::lane::{FULL, REJECTED, STORED};
-    let info = s.touch_session(agent, session, now).map_err(store_status)?;
-    let mut out = vec![REJECTED; frames.len()];
-    let mut idx = Vec::new();
-    let mut refs: Vec<&[u8]> = Vec::with_capacity(frames.len());
-    for (i, f) in frames.iter().enumerate() {
-        if f.len() > MAX_FRAMED_ON_WIRE {
-            continue;
-        }
-        match format::parse_framed(f) {
-            Ok(h) if !matches!(h.kind, Kind::Data | Kind::Catalogue) => {}
-            _ => {
-                idx.push(i);
-                refs.push(f);
+    let mut out: Vec<Result<Vec<u8>, Status>> = jobs
+        .iter()
+        .map(|(_, _, f)| Ok(vec![REJECTED; f.len()]))
+        .collect();
+    // (job, frame) of each frame to store, by priority.
+    let mut by_priority: std::collections::BTreeMap<u8, Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (j, (agent, session, frames)) in jobs.iter().enumerate() {
+        let info = match s.check_session(*agent, session, now) {
+            Ok(i) => i,
+            Err(e) => {
+                if let Some(o) = out.get_mut(j) {
+                    *o = Err(store_status(e));
+                }
+                continue;
+            }
+        };
+        for (i, f) in frames.iter().enumerate() {
+            if f.len() > MAX_FRAMED_ON_WIRE {
+                continue;
+            }
+            match format::parse_framed(f) {
+                Ok(h) if !matches!(h.kind, Kind::Data | Kind::Catalogue) => {}
+                _ => by_priority.entry(info.priority).or_default().push((j, i)),
             }
         }
     }
-    let results = match s.put_batch(&refs, info.priority, now) {
-        Ok(r) => r,
-        Err(e) => {
-            let st = store_status(e);
-            if st
-                .metadata()
-                .get(errors::METADATA_KEY)
-                .and_then(|v| v.to_str().ok())
-                == Some(errors::QUOTA_FULL)
-            {
-                return Ok(vec![FULL; frames.len()]);
+    let mut pins: Vec<Vec<ChunkPtr>> = vec![Vec::new(); jobs.len()];
+    for (priority, list) in by_priority {
+        let refs: Vec<&[u8]> = list
+            .iter()
+            .filter_map(|(j, i)| jobs.get(*j).and_then(|x| x.2.get(*i)).map(Vec::as_slice))
+            .collect();
+        match s.put_batch(&refs, priority, now) {
+            Ok(results) => {
+                for (r, (j, i)) in results.into_iter().zip(list) {
+                    if let PutResult::Stored(id) | PutResult::Duplicate(id) = r {
+                        if let Some(Ok(st)) = out.get_mut(j)
+                            && let Some(x) = st.get_mut(i)
+                        {
+                            *x = STORED;
+                        }
+                        if let Some(p) = pins.get_mut(j) {
+                            p.push(id);
+                        }
+                    }
+                }
             }
-            return Err(st);
-        }
-    };
-    let mut keep = Vec::new();
-    for (r, i) in results.into_iter().zip(idx) {
-        if let PutResult::Stored(id) | PutResult::Duplicate(id) = r {
-            keep.push(id);
-            if let Some(o) = out.get_mut(i) {
-                *o = STORED;
+            Err(e) => {
+                let st = store_status(e);
+                let full = st
+                    .metadata()
+                    .get(errors::METADATA_KEY)
+                    .and_then(|v| v.to_str().ok())
+                    == Some(errors::QUOTA_FULL);
+                for (j, i) in list {
+                    match out.get_mut(j) {
+                        Some(Ok(v)) if full => {
+                            if let Some(x) = v.get_mut(i) {
+                                *x = FULL;
+                            }
+                        }
+                        Some(o) if !full => *o = Err(st.clone()),
+                        _ => {}
+                    }
+                }
             }
         }
     }
-    s.pin(agent, session, &keep, now).map_err(store_status)?;
-    Ok(out)
+    let items: Vec<([u8; 32], [u8; 16], Vec<ChunkPtr>)> = jobs
+        .iter()
+        .zip(pins)
+        .zip(&out)
+        .filter(|(_, o)| o.is_ok())
+        .map(|(((a, sid, _), p), _)| (*a, *sid, p))
+        .collect();
+    if let Err(e) = s.pin_many(&items, now) {
+        let st = store_status(e);
+        for o in &mut out {
+            if o.is_ok() {
+                *o = Err(st.clone());
+            }
+        }
+    }
+    out
 }
 
 #[tonic::async_trait]

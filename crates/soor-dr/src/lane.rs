@@ -10,12 +10,74 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tonic::Status;
 
-use crate::service::{Caller, Dr, store_statuses};
+use crate::service::{Caller, Dr, store_group};
 
 /// Chunks stored per batch (one write and sync each), as on the control
 /// lane.
 const BATCH_CHUNKS: usize = 64;
 const BATCH_BYTES: usize = 16 << 20;
+
+/// One stream's batch waiting to be stored with others.
+pub struct Job {
+    agent: [u8; 32],
+    session: [u8; 16],
+    frames: Vec<Vec<u8>>,
+    reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
+}
+
+/// Most chunks, and bytes, stored in one group.
+const GROUP_CHUNKS: usize = 1024;
+const GROUP_BYTES: usize = 256 << 20;
+
+/// Stores the batches of all data lane streams in groups: whatever is
+/// waiting when the store is free goes in one write (group commit).
+pub async fn ingest(dr: Dr, mut rx: mpsc::Receiver<Job>) {
+    while let Some(first) = rx.recv().await {
+        let mut chunks = first.frames.len();
+        let mut bytes: usize = first.frames.iter().map(Vec::len).sum();
+        let mut jobs = vec![first];
+        while chunks < GROUP_CHUNKS && bytes < GROUP_BYTES {
+            match rx.try_recv() {
+                Ok(j) => {
+                    chunks += j.frames.len();
+                    bytes += j.frames.iter().map(Vec::len).sum::<usize>();
+                    jobs.push(j);
+                }
+                Err(_) => break,
+            }
+        }
+        let (data, replies): (Vec<_>, Vec<_>) = jobs
+            .into_iter()
+            .map(|j| ((j.agent, j.session, j.frames), j.reply))
+            .unzip();
+        let results = dr
+            .with_store(move |s, now| Ok(store_group(s, &data, now)))
+            .await;
+        match results {
+            Ok(rs) => {
+                for (r, reply) in rs.into_iter().zip(replies) {
+                    let _ = reply.send(r.map_err(|s| s.message().to_owned()));
+                }
+            }
+            Err(e) => {
+                for reply in replies {
+                    let _ = reply.send(Err(e.message().to_owned()));
+                }
+            }
+        }
+    }
+}
+
+/// The ingest task's queue (started on first use).
+fn ingest_queue(dr: &Dr) -> mpsc::Sender<Job> {
+    dr.ingest
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel(256);
+            tokio::spawn(ingest(dr.clone(), rx));
+            tx
+        })
+        .clone()
+}
 
 /// How a connection is secured.
 #[derive(Clone)]
@@ -228,10 +290,19 @@ async fn serve_frames<W: AsyncWrite + Unpin>(
                     .iter()
                     .map(|b| lane::key_of(b).unwrap_or([0; 64]))
                     .collect();
-                let statuses = dr
-                    .with_store(move |s, now| store_statuses(s, agent, &session, &bodies, now))
+                let (reply, wait) = tokio::sync::oneshot::channel();
+                ingest_queue(dr)
+                    .send(Job {
+                        agent,
+                        session,
+                        frames: bodies,
+                        reply,
+                    })
                     .await
-                    .map_err(|s| msg(&s))?;
+                    .map_err(|_| "the DR is shutting down".to_owned())?;
+                let statuses = wait
+                    .await
+                    .map_err(|_| "the DR is shutting down".to_owned())??;
                 let stored = statuses.iter().filter(|st| **st == lane::STORED).count() as u64;
                 dr.lane_in
                     .fetch_add(stored, std::sync::atomic::Ordering::Relaxed);

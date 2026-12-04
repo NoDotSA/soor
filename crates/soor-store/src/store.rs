@@ -1417,6 +1417,61 @@ impl Store {
         Ok(())
     }
 
+    /// A session's details if it belongs to `agent` and has not expired,
+    /// without renewing it (reads only).
+    pub fn check_session(
+        &self,
+        agent: [u8; 32],
+        id: &[u8; 16],
+        now_ms: u64,
+    ) -> Result<SessionInfo, Error> {
+        let r = self.load_session(id)?.ok_or(Error::SessionUnknown)?;
+        if r.agent != agent {
+            return Err(Error::SessionUnknown);
+        }
+        if r.expires_ms <= now_ms {
+            return Err(Error::SessionExpired);
+        }
+        Self::info(*id, &r)
+    }
+
+    /// Pins chunks to several sessions in one transaction, renewing each
+    /// (group commit for many uploads at once). A session that is unknown,
+    /// another agent's or expired fails the whole call; check them first.
+    pub fn pin_many(
+        &mut self,
+        items: &[([u8; 32], [u8; 16], Vec<ChunkPtr>)],
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut sessions = tx.open_table(SESSIONS)?;
+            let mut pins = tx.open_table(PINS)?;
+            for (agent, id, chunks) in items {
+                let mut r = sessions
+                    .get(id)?
+                    .map(|v| decode_session(v.value()))
+                    .transpose()?
+                    .ok_or(Error::SessionUnknown)?;
+                if r.agent != *agent {
+                    return Err(Error::SessionUnknown);
+                }
+                if r.expires_ms <= now_ms {
+                    return Err(Error::SessionExpired);
+                }
+                if r.kind != SessionKind::Seed as u32 {
+                    r.expires_ms = now_ms + BACKUP_SESSION_MS;
+                    sessions.insert(id, r.encode_to_vec().as_slice())?;
+                }
+                for c in chunks {
+                    pins.insert(pin_key(id, c), ())?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn drop_session(&self, tx: &redb::WriteTransaction, id: &[u8; 16]) -> Result<(), Error> {
         tx.open_table(SESSIONS)?.remove(id)?;
         tx.open_table(PINS)?
