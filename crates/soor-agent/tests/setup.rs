@@ -28,7 +28,7 @@ fn init_creates_identity_once_and_checks_the_clock() {
     assert!(node_line(&out).ends_with("(new)"), "{out}");
     assert!(out.contains(&format!("home DR:     {}", dr.addr)), "{out}");
     assert!(out.contains("(ok)"), "{out}");
-    assert!(out.contains("master key: missing"), "{out}");
+    assert!(out.contains("key ring: missing"), "{out}");
     assert!(!out.contains("warning"), "{out}");
 
     let (code, again) = soor(&["init", "--config", &c, "--silent"], "");
@@ -101,10 +101,18 @@ fn master_key_is_created_once_and_imported_elsewhere() {
     let cb = cfg(b.path(), "127.0.0.1:1");
     let (code, out) = soor(&["key", "init", "--config", &ca], "");
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("copy this file"), "{out}");
+    assert!(
+        out.contains("RECOVERY CODE") && out.contains("copy it to the other machines"),
+        "{out}"
+    );
     assert_eq!(soor(&["key", "init", "--config", &ca], "").0, 1);
+    // The ring is never kept as a raw key; the key file is locked.
+    let state_a = a.path().join("state");
+    assert!(!state_a.join("master.key").exists());
+    let file = std::fs::read(state_a.join("keyfile.soor")).unwrap();
+    assert!(file.starts_with(b"SOORKEY1"));
 
-    let key_a = a.path().join("state").join("master.key");
+    let key_a = state_a.join("keyfile.soor");
     let from = key_a.to_str().unwrap();
     assert_eq!(
         soor(&["key", "import", "--config", &cb, "--from", from], "").0,
@@ -168,5 +176,133 @@ fn state_directory_does_not_inherit_access() {
     assert!(!acl.contains("(I)"), "{acl}");
     assert!(!acl.contains("BUILTIN\\Users"), "{acl}");
     // The current user can still use it.
-    StateDir::open(&p).unwrap().create_master_key().unwrap();
+    std::fs::write(p.join("probe"), b"x").unwrap();
+}
+
+fn recovery_code(out: &str) -> String {
+    out.lines()
+        .map(str::trim)
+        .find(|l| l.len() == 63 && l.split('-').count() == 8)
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_key_file_opens_with_the_recovery_code_and_takes_a_new_passphrase() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let ca = cfg(a.path(), "127.0.0.1:1");
+    let cb = cfg(b.path(), "127.0.0.1:1");
+    let (code, out) = soor(&["key", "init", "--config", &ca], "");
+    assert_eq!(code, 0, "{out}");
+    let recovery = recovery_code(&out);
+    let from = a.path().join("state").join("keyfile.soor");
+    let from = from.to_str().unwrap();
+
+    // A wrong passphrase and a mistyped code are refused.
+    let (code, out) = soor(
+        &["key", "import", "--config", &cb, "--from", from],
+        "not the passphrase
+",
+    );
+    assert_eq!(code, 1, "{out}");
+    let (code, _) = soor(
+        &[
+            "key",
+            "import",
+            "--config",
+            &cb,
+            "--from",
+            from,
+            "--recovery",
+        ],
+        "0000000-0000000-0000000-0000000-0000000-0000000-0000000-0000000
+",
+    );
+    assert_eq!(code, 1);
+    let (code, out) = soor(
+        &[
+            "key",
+            "import",
+            "--config",
+            &cb,
+            "--from",
+            from,
+            "--recovery",
+        ],
+        &format!(
+            "{}
+",
+            recovery.to_lowercase()
+        ),
+    );
+    assert_eq!(code, 0, "{out}");
+
+    // New passphrase (asked twice; a mismatch is refused).
+    let (code, _) = soor(
+        &["key", "passphrase", "--config", &cb],
+        "test key passphrase
+another passphrase 1
+another passphrase 2
+",
+    );
+    assert_eq!(code, 1);
+    let (code, out) = soor(
+        &["key", "passphrase", "--config", &cb, "--recovery"],
+        &format!(
+            "{recovery}
+another passphrase 1
+another passphrase 1
+"
+        ),
+    );
+    assert_eq!(code, 0, "{out}");
+    let file_b = std::fs::read(b.path().join("state").join("keyfile.soor")).unwrap();
+    assert!(
+        soor_auth::ringfile::open(
+            &file_b,
+            soor_auth::ringfile::Unlock::Passphrase("another passphrase 1")
+        )
+        .is_ok()
+    );
+    assert!(
+        soor_auth::ringfile::open(&file_b, soor_auth::ringfile::Unlock::Recovery(&recovery))
+            .is_ok()
+    );
+
+    let (code, out) = soor(&["key", "show", "--config", &cb, "--json"], "");
+    assert_eq!(code, 0, "{out}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["current_key_id"], 1);
+    assert_eq!(v["keys"][0]["reason"], "initial");
+    assert!(v["stored"].as_str().unwrap().len() > 5);
+    #[cfg(windows)]
+    assert!(b.path().join("state").join("ring.dpapi").exists());
+}
+
+#[test]
+fn a_raw_master_key_from_before_key_files_becomes_key_one() {
+    let a = tempfile::tempdir().unwrap();
+    let ca = cfg(a.path(), "127.0.0.1:1");
+    let raw = a.path().join("old.key");
+    std::fs::write(&raw, [7u8; 32]).unwrap();
+    let (code, out) = soor(
+        &[
+            "key",
+            "import",
+            "--config",
+            &ca,
+            "--from",
+            raw.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("RECOVERY CODE"), "{out}");
+    let ring = StateDir::open(&a.path().join("state"))
+        .unwrap()
+        .key_ring()
+        .unwrap();
+    let old = soor_core::KeyRing::new(soor_core::MasterKey::from_bytes([7; 32]));
+    assert_eq!(ring.chunk_id(b"x"), old.chunk_id(b"x"));
 }

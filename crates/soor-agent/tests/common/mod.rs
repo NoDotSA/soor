@@ -165,7 +165,18 @@ pub fn write_config(dir: &Path, drs: &[&str], folders: &str) -> PathBuf {
 }
 
 /// Runs the CLI with `input` on stdin; returns (exit code, stdout).
+/// What `soor key ...` reads when a test passes no input: the key file
+/// passphrase, twice (new passphrases are confirmed).
+pub const KEY_INPUT: &str = "test key passphrase
+test key passphrase
+";
+
 pub fn soor(args: &[&str], input: &str) -> (i32, String) {
+    let input = if input.is_empty() && args.first() == Some(&"key") {
+        KEY_INPUT
+    } else {
+        input
+    };
     let mut argv = vec!["soor"];
     argv.extend_from_slice(args);
     let mut out = Vec::new();

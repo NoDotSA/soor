@@ -1,16 +1,15 @@
-//! The agent's local state directory: node key, master key, state database.
+//! The agent's local state directory: node key, key ring, state database.
 //!
 //! The directory is restricted to its owner (Unix mode 0700; on Windows the
 //! ACL grants only SYSTEM, Administrators and the current user).
 
 use std::path::{Path, PathBuf};
 
-use soor_core::{KeyRing, MasterKey, NodeKey, secret_file};
+use soor_core::{KeyRing, NodeKey};
 
 use crate::Error;
 
 pub const NODE_KEY: &str = "node.key";
-pub const MASTER_KEY: &str = "master.key";
 /// The agent's certificate (DER), once enrolled.
 pub const CERTIFICATE: &str = "node.crt";
 /// The intermediate of the DR that issued it (DER).
@@ -53,10 +52,6 @@ impl StateDir {
         self.path.join(NODE_KEY)
     }
 
-    pub fn master_key_path(&self) -> PathBuf {
-        self.path.join(MASTER_KEY)
-    }
-
     /// Loads the node key, creating it first if absent. Returns the key and
     /// whether it was created.
     pub fn ensure_node_key(&self) -> Result<(NodeKey, bool), Error> {
@@ -76,24 +71,14 @@ impl StateDir {
         NodeKey::load_file(&p).map_err(|e| Error::Io(p, e))
     }
 
-    /// Generates a new master key; refuses to replace an existing one.
-    pub fn create_master_key(&self) -> Result<(), Error> {
-        let p = self.master_key_path();
-        if p.exists() {
-            return Err(Error::Exists(p));
-        }
-        MasterKey::create_file(&p).map_err(|e| Error::Io(p, e))?;
-        Ok(())
+    /// Whether this machine holds the key ring.
+    pub fn has_key_ring(&self) -> bool {
+        crate::keystore::sealing(&self.path).is_some()
     }
 
-    /// Copies a master key file from another machine.
-    pub fn import_master_key(&self, from: &Path) -> Result<(), Error> {
-        let p = self.master_key_path();
-        if p.exists() {
-            return Err(Error::Exists(p));
-        }
-        let key = secret_file::read(from).map_err(|e| Error::Io(from.to_path_buf(), e))?;
-        secret_file::create(&p, &key).map_err(|e| Error::Io(p, e))
+    /// The portable key file (locked; safe to copy to other machines).
+    pub fn key_file_path(&self) -> PathBuf {
+        self.path.join(crate::keystore::KEY_FILE)
     }
 
     /// The agent's certificate and its issuer's intermediate; empty before
@@ -180,13 +165,9 @@ impl StateDir {
         Ok(added)
     }
 
+    /// The key ring sealed on this machine.
     pub fn key_ring(&self) -> Result<KeyRing, Error> {
-        let p = self.master_key_path();
-        if !p.exists() {
-            return Err(Error::NoMasterKey(p));
-        }
-        let k = MasterKey::load_file(&p).map_err(|e| Error::Io(p, e))?;
-        Ok(KeyRing::new(k))
+        Ok(crate::keystore::load(&self.path)?.key_ring())
     }
 }
 

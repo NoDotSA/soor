@@ -403,7 +403,7 @@ fn a_successor_takes_over_the_snapshots_and_series_of_the_old_machine() {
     let new = Agent::new(&c, &c.fingerprint());
     let (code, out) = new.run(&["init", "--silent"]);
     assert_eq!(code, 0, "{out}");
-    let key = old.dir.path().join("state").join("master.key");
+    let key = old.dir.path().join("state").join("keyfile.soor");
     let (code, out) = new.run(&["key", "import", "--from", key.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}");
     let code = new.enroll();

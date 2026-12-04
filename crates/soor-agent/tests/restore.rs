@@ -410,8 +410,9 @@ fn another_key_cannot_read_the_backup() {
     a.backup();
     let id = a.snapshot_ids().remove(0);
     // Replace the machine's key with a different one.
-    let key = a.dir.path().join("state").join("master.key");
-    std::fs::remove_file(&key).unwrap();
+    for f in ["keyfile.soor", "ring.dpapi", "ring.cred", "ring.key"] {
+        let _ = std::fs::remove_file(a.dir.path().join("state").join(f));
+    }
     assert_eq!(a.soor(&["key", "init"], "").0, 0);
     let out_dir = tempfile::tempdir().unwrap();
     let t = out_dir.path().to_str().unwrap();
@@ -465,9 +466,9 @@ fn unix_links_and_modes_come_back() {
 
 #[test]
 fn garbage_planted_under_real_chunk_ids_does_not_break_restores() {
+    use soor_core::Kind;
     use soor_core::chunker::CdcStream;
     use soor_core::seal::CompressionMode;
-    use soor_core::{Kind, MasterKey};
 
     let dr = TestDr::start(0);
     let a = Agent::new(&dr);
@@ -477,8 +478,10 @@ fn garbage_planted_under_real_chunk_ids_does_not_break_restores() {
     // A hostile machine holding the cluster key knows (or guesses) the file,
     // computes its chunks, and uploads damaged copies under the real IDs
     // before the owner backs up.
-    let key = std::fs::read(a.dir.path().join("state").join("master.key")).unwrap();
-    let ring = soor_core::KeyRing::new(MasterKey::from_bytes(key.try_into().unwrap()));
+    let ring = soor_agent::state::StateDir::open(&a.dir.path().join("state"))
+        .unwrap()
+        .key_ring()
+        .unwrap();
     let mut planted = Vec::new();
     for c in CdcStream::new(content.as_slice(), ring.cdc_seed()) {
         let mut framed = ring

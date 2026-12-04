@@ -136,6 +136,86 @@ async fn join(member: &Node) -> (tempfile::TempDir, TcpListener) {
     (data, peers)
 }
 
+async fn control(n: &Node) -> soor_dr::admin_cli::Conn {
+    let id = soor_dr::NodeKey::load(n.data.path()).unwrap().node_id();
+    soor_dr::admin_cli::Conn::connect(n.peer_addr, id)
+        .await
+        .unwrap()
+}
+
+/// Sets up the first admin on `n` and installs a test licence (a third DR
+/// needs one).
+async fn admin_with_licence(n: &Node) -> ed25519_dalek::SigningKey {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let k = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+    let setup = n.admin().await.setup_code().await.unwrap().code;
+    let p = cli::admins_initialized(
+        &k,
+        "first",
+        &ed25519_dalek::SigningKey::from_bytes(&[99; 32]),
+    );
+    let sig = cli::sign(&k, types::ADMINS_INITIALIZED, vec![], &p).unwrap();
+    control(n)
+        .await
+        .submit(types::ADMINS_INITIALIZED, p, vec![sig], &setup, "")
+        .await
+        .unwrap();
+    let cluster_id = n.admin().await.status().await.unwrap().cluster_id;
+    let l = soor_auth::pb::Licence {
+        format_version: 1,
+        licence_id: vec![7; 16],
+        cluster_id,
+        company: "Test".into(),
+        max_agents: 50,
+        issued_ms: 1,
+        expires_ms: i64::MAX / 2,
+        ..Default::default()
+    };
+    let vendor = ed25519_dalek::SigningKey::from_bytes(&soor_auth::licence::TEST_VENDOR_SEED);
+    let p = cli::licence_installed(soor_auth::licence::sign(
+        &vendor,
+        soor_auth::licence::TEST_VENDOR_KEY_ID,
+        &l,
+    ));
+    let sig = cli::sign(&k, types::LICENCE_INSTALLED, vec![], &p).unwrap();
+    control(n)
+        .await
+        .submit(types::LICENCE_INSTALLED, p, vec![sig], "", "")
+        .await
+        .unwrap();
+    k
+}
+
+/// Joins a new DR through `member`, approved by admin `k`.
+async fn admin_join(
+    member: &Node,
+    k: &ed25519_dalek::SigningKey,
+) -> (tempfile::TempDir, TcpListener) {
+    use soor_log::entry::types;
+    let (data, peers) = fresh().await;
+    let addr = peers.local_addr().unwrap().to_string();
+    let token = member.admin().await.create_token().await.unwrap().token;
+    let (code_tx, code_rx) = oneshot::channel::<String>();
+    let path = data.path().to_path_buf();
+    let joining = tokio::spawn(async move {
+        cluster::join(&path, &token, &addr, soor_dr::system_now(), move |c| {
+            let _ = code_tx.send(c.to_owned());
+        })
+        .await
+    });
+    let code = code_rx.await.unwrap();
+    let mut c = control(member).await;
+    let j = c.pending_join(&code).await.unwrap();
+    let p = prost::Message::encode_to_vec(&j);
+    let sig = soor_dr::admin_cli::sign(k, types::DR_JOINED, vec![], &p).unwrap();
+    c.submit(types::DR_JOINED, p, vec![sig], "", &code)
+        .await
+        .unwrap();
+    joining.await.unwrap().unwrap();
+    (data, peers)
+}
+
 async fn eventually(what: &str, mut f: impl AsyncFnMut() -> bool) {
     for _ in 0..200 {
         if f().await {
@@ -323,7 +403,9 @@ async fn three_drs_converge_exclude_a_removed_one_and_repair_from_each_other() {
     .unwrap();
     let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
     let (data2, peers2) = join(&dr1).await;
-    let (data3, peers3) = join(&dr1).await;
+    // A third DR is beyond the free tier: admins and a licence first.
+    let k = admin_with_licence(&dr1).await;
+    let (data3, peers3) = admin_join(&dr1, &k).await;
     let dr2 = Node::start(data2, peers2, cfg(1_000)).await;
     let dr3 = Node::start(data3, peers3, cfg(30 * 24 * 3_600_000)).await;
     let status = dr1.admin().await.status().await.unwrap();
@@ -344,7 +426,16 @@ async fn three_drs_converge_exclude_a_removed_one_and_repair_from_each_other() {
     // DR3 is cut off; meanwhile DR1 removes it and the agent backs up again.
     let dr3_id = soor_dr::NodeKey::load(dr3.data.path()).unwrap().node_id();
     let (data3, addr3) = dr3.stop().await;
-    dr1.admin().await.remove(dr3_id, "cut off").await.unwrap();
+    {
+        use soor_log::entry::types;
+        let p = soor_dr::admin_cli::dr_removed(&dr3_id, "cut off");
+        let sig = soor_dr::admin_cli::sign(&k, types::DR_REMOVED, vec![], &p).unwrap();
+        control(&dr1)
+            .await
+            .submit(types::DR_REMOVED, p, vec![sig], "", "")
+            .await
+            .unwrap();
+    }
     agent.write("docs/b.txt", b"beta");
     agent.backup(0);
     eventually("DR2 to get the new snapshot", async || {

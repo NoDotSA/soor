@@ -35,6 +35,7 @@ soor-core = { version = "0.1.0", path = "../soor-core" }
 soor-proto = { version = "0.1.0", path = "../soor-proto" }
 thiserror = "=2.0.21"
 tracing = "=0.1.44"
+zeroize = { version = "=1.9.2", features = ["derive"] }
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
@@ -53,7 +54,7 @@ soor-helper = { version = "0.1.0", path = "../soor-helper" }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Vss", "Win32_System_Com", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_Shell"] }
 windows-core = "=0.61.2"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 soor-dr = { version = "0.1.0", path = "../soor-dr" }

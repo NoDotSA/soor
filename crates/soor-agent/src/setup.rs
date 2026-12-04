@@ -102,7 +102,7 @@ pub struct Init {
 pub fn init_state(cfg: &Config) -> Result<(StateDir, Init), Error> {
     let state = StateDir::prepare(&cfg.state_dir.value)?;
     let (key, created) = state.ensure_node_key()?;
-    let master_key = state.master_key_path().exists();
+    let master_key = state.has_key_ring();
     Ok((
         state,
         Init {

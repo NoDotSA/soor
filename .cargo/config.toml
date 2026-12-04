@@ -1,0 +1,4 @@
+# Test-only: debug builds use a cheap key-file KDF when this is set (release
+# builds ignore it), so tests do not each take 256 MiB of Argon2 memory.
+[env]
+SOOR_TEST_CHEAP_KDF = "1"

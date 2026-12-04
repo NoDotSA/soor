@@ -6,6 +6,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
+use zeroize::Zeroizing;
 
 use soor_core::ChunkPtr;
 use soor_proto::v1::{ListSnapshotsReq, SnapshotInfo};
@@ -16,6 +17,7 @@ use crate::client::Dr;
 use crate::config::{self, Config, Options, Priority, Report, Severity, Source};
 use crate::daemon;
 use crate::db::StateDb;
+use crate::keystore;
 use crate::restore;
 use crate::setup;
 use crate::state::StateDir;
@@ -209,18 +211,40 @@ enum SeedCmd {
 
 #[derive(Subcommand)]
 enum KeyCmd {
-    /// Generate the cluster master key (first machine only).
+    /// Create the cluster's key ring (first machine only): a key file locked
+    /// by a passphrase (`SOOR_KEY_PASSPHRASE` or asked) and a recovery code,
+    /// printed once.
     Init {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Install a master key file copied from another machine.
+    /// Install the key file copied from another machine (asks for its
+    /// passphrase, or its recovery code with `--recovery`). A raw 32-byte
+    /// master key from before key files is turned into a new key file.
     Import {
         #[arg(long)]
         config: Option<PathBuf>,
-        /// The master.key file to import.
+        /// The key file to import.
         #[arg(long)]
         from: PathBuf,
+        /// Unlock with the recovery code (`SOOR_KEY_RECOVERY` or asked).
+        #[arg(long)]
+        recovery: bool,
+    },
+    /// Show the key ring: repository ID, key IDs, how it is stored here.
+    Show {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change the key file's passphrase (the recovery code stays).
+    Passphrase {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Unlock with the recovery code instead of the old passphrase.
+        #[arg(long)]
+        recovery: bool,
     },
 }
 
@@ -324,7 +348,7 @@ where
             report.exit_code()
         }
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
-        Cmd::Key { cmd } => finish(key(cmd, out)),
+        Cmd::Key { cmd } => finish(key(cmd, input, out)),
         Cmd::Verify {
             config,
             snapshot,
@@ -523,11 +547,11 @@ fn init(
     let check = runtime()?.block_on(setup::clock_check(&cfg, &id))?;
     setup::judge_clock(&check, silent, input, out)?;
     if init.master_key {
-        let _ = writeln!(out, "master key: present");
+        let _ = writeln!(out, "key ring: present");
     } else {
         let _ = writeln!(
             out,
-            "master key: missing; run `soor key init` on the first machine, then `soor key import --from <file>` here"
+            "key ring: missing; run `soor key init` on the first machine, then `soor key import --from <key file>` here"
         );
     }
     Ok(())
@@ -1161,6 +1185,18 @@ pub fn systemd_units(
 ) -> Vec<(String, String)> {
     let (exe, helper, config) = (exe.display(), helper.display(), config.display());
     let user = SERVICE_USER;
+    // The sealed key ring, decrypted by systemd into the service's memory.
+    let cred = cfg.state_dir.value.join(keystore::SEALED_CRED);
+    let credential = if cred.exists() {
+        format!(
+            "LoadCredentialEncrypted={}:{}
+",
+            keystore::CREDENTIAL,
+            cred.display()
+        )
+    } else {
+        String::new()
+    };
     let socket = |name: &str, path: &Path, accept: bool| {
         format!(
             "[Unit]
@@ -1206,7 +1242,7 @@ Wants=network-online.target soor-journal.socket soor-snapshot.socket soor-hook.s
 
 [Service]
 ExecStart={exe} run --config {config}
-User={user}
+{credential}User={user}
 Group={user}
 AmbientCapabilities=CAP_DAC_READ_SEARCH
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
@@ -1363,24 +1399,209 @@ fn install(path: Option<&Path>, print: bool, out: &mut dyn Write) -> Result<(), 
     Ok(())
 }
 
-fn key(cmd: KeyCmd, out: &mut dyn Write) -> Result<(), Error> {
+/// A secret from `env`, or a line of `input` (prompted on stderr).
+fn secret_line(
+    env: &str,
+    prompt: &str,
+    input: &mut dyn BufRead,
+) -> Result<Zeroizing<String>, Error> {
+    if let Ok(v) = std::env::var(env) {
+        return Ok(Zeroizing::new(v));
+    }
+    eprint!("{prompt}: ");
+    let mut line = Zeroizing::new(String::new());
+    input
+        .read_line(&mut line)
+        .map_err(|e| Error::Io(PathBuf::from("stdin"), e))?;
+    Ok(Zeroizing::new(
+        line.trim_end_matches(['\r', '\n']).to_owned(),
+    ))
+}
+
+/// A new passphrase: from `SOOR_KEY_PASSPHRASE`, or asked twice.
+fn new_passphrase(input: &mut dyn BufRead) -> Result<Zeroizing<String>, Error> {
+    if let Ok(v) = std::env::var(PASSPHRASE_ENV) {
+        return Ok(Zeroizing::new(v));
+    }
+    let a = secret_line(
+        PASSPHRASE_ENV,
+        "new key file passphrase (12 to 1,024 characters)",
+        input,
+    )?;
+    let b = secret_line(PASSPHRASE_ENV, "again", input)?;
+    if *a != *b {
+        return Err(Error::Key("the passphrases differ".into()));
+    }
+    Ok(a)
+}
+
+const PASSPHRASE_ENV: &str = "SOOR_KEY_PASSPHRASE";
+const RECOVERY_ENV: &str = "SOOR_KEY_RECOVERY";
+
+/// Key file cost: the real one, or (debug builds, tests only) a cheap one
+/// when `SOOR_TEST_CHEAP_KDF` is set.
+fn kdf_cost() -> soor_auth::keyfile::Cost {
+    if cfg!(debug_assertions) && std::env::var_os("SOOR_TEST_CHEAP_KDF").is_some() {
+        soor_auth::keyfile::Cost {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p: 1,
+        }
+    } else {
+        soor_auth::keyfile::Cost::default()
+    }
+}
+
+/// Opens a key file with its passphrase or recovery code.
+fn unlock(
+    file: &[u8],
+    recovery: bool,
+    input: &mut dyn BufRead,
+) -> Result<soor_auth::ringfile::Opened, Error> {
+    use soor_auth::ringfile::Unlock;
+    if recovery {
+        let code = secret_line(RECOVERY_ENV, "recovery code", input)?;
+        keystore::open(file, Unlock::Recovery(&code))
+    } else {
+        let pass = secret_line(PASSPHRASE_ENV, "key file passphrase", input)?;
+        keystore::open(file, Unlock::Passphrase(&pass))
+    }
+}
+
+fn print_recovery(code: &str, out: &mut dyn Write) {
+    let _ = writeln!(
+        out,
+        "RECOVERY CODE (shown once; print it and keep it offline, it unlocks the key file without the passphrase):\n\n    {code}\n"
+    );
+}
+
+fn print_stored(state: &StateDir, sealing: keystore::Sealing, out: &mut dyn Write) {
+    let _ = writeln!(
+        out,
+        "key file: {} (locked; copy it to the other machines and run `soor key import` there)\nkey ring on this machine: {}",
+        state.key_file_path().display(),
+        sealing.describe()
+    );
+    if sealing == keystore::Sealing::SystemdCredential {
+        let _ = writeln!(
+            out,
+            "run `soor install` again so the service receives the credential"
+        );
+    }
+    if sealing == keystore::Sealing::File {
+        let _ = writeln!(
+            out,
+            "warning: this system offers no sealing (systemd 250+ as root, or DPAPI); the ring is only as safe as this account"
+        );
+    }
+}
+
+fn key(cmd: KeyCmd, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<(), Error> {
+    use soor_auth::ringfile::{self, Ring};
     match cmd {
         KeyCmd::Init { config } => {
             let cfg = load_config(config.as_deref())?;
             let state = StateDir::prepare(&cfg.state_dir.value)?;
-            state.create_master_key()?;
+            if state.has_key_ring() || state.key_file_path().exists() {
+                return Err(Error::Exists(state.key_file_path()));
+            }
+            let pass = new_passphrase(input)?;
+            let ring = Ring::generate().map_err(|e| Error::Key(e.to_string()))?;
+            let (file, code) = ringfile::create(&ring, &pass, kdf_cost())
+                .map_err(|e| Error::Key(e.to_string()))?;
+            let sealing = keystore::store(state.path(), &file, &ring)?;
             let _ = writeln!(
                 out,
-                "created {}
-copy this file to every other machine of the cluster (`soor key import`); anyone holding it can read all backups",
-                state.master_key_path().display()
+                "created the key ring {}",
+                hex::encode(ring.master_key_id())
             );
+            print_recovery(&code, out);
+            print_stored(&state, sealing, out);
         }
-        KeyCmd::Import { config, from } => {
+        KeyCmd::Import {
+            config,
+            from,
+            recovery,
+        } => {
             let cfg = load_config(config.as_deref())?;
             let state = StateDir::prepare(&cfg.state_dir.value)?;
-            state.import_master_key(&from)?;
-            let _ = writeln!(out, "imported {}", state.master_key_path().display());
+            if state.has_key_ring() {
+                return Err(Error::Exists(state.key_file_path()));
+            }
+            let bytes =
+                Zeroizing::new(std::fs::read(&from).map_err(|e| Error::Io(from.clone(), e))?);
+            let (file, ring) = if bytes.len() == 32 {
+                // A raw master key from before key files: becomes key 1.
+                let mut k = Zeroizing::new([0u8; 32]);
+                k.copy_from_slice(&bytes);
+                let ring = Ring::from_key1(k);
+                let pass = new_passphrase(input)?;
+                let (file, code) = ringfile::create(&ring, &pass, kdf_cost())
+                    .map_err(|e| Error::Key(e.to_string()))?;
+                let _ = writeln!(out, "turned the raw master key into a key file");
+                print_recovery(&code, out);
+                (file, ring)
+            } else {
+                let opened = unlock(&bytes, recovery, input)?;
+                (bytes.to_vec(), opened.ring)
+            };
+            let sealing = keystore::store(state.path(), &file, &ring)?;
+            let _ = writeln!(
+                out,
+                "imported the key ring {} (keys {})",
+                hex::encode(ring.master_key_id()),
+                ring.keys()
+                    .iter()
+                    .map(|k| k.0.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            print_stored(&state, sealing, out);
+        }
+        KeyCmd::Show { config, json } => {
+            let cfg = load_config(config.as_deref())?;
+            let state = StateDir::open(&cfg.state_dir.value)?;
+            let ring = keystore::load(state.path())?;
+            let sealing = keystore::sealing(state.path());
+            if json {
+                let v = serde_json::json!({
+                    "repository": hex::encode(ring.master_key_id()),
+                    "current_key_id": ring.current_key_id(),
+                    "keys": ring.keys().iter().map(|(id, r)| serde_json::json!({"key_id": id, "reason": r.name()})).collect::<Vec<_>>(),
+                    "stored": sealing.map(|s| s.describe()),
+                    "key_file": state.key_file_path().exists().then(|| state.key_file_path().display().to_string()),
+                });
+                let _ = writeln!(out, "{v}");
+            } else {
+                let _ = writeln!(out, "repository: {}", hex::encode(ring.master_key_id()));
+                for (id, r) in ring.keys() {
+                    let mark = if id == ring.current_key_id() {
+                        " (current)"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(out, "key {id}: {}{mark}", r.name());
+                }
+                if let Some(s) = sealing {
+                    let _ = writeln!(out, "stored: {}", s.describe());
+                }
+            }
+        }
+        KeyCmd::Passphrase { config, recovery } => {
+            let cfg = load_config(config.as_deref())?;
+            let state = StateDir::open(&cfg.state_dir.value)?;
+            let path = state.key_file_path();
+            let file = std::fs::read(&path).map_err(|e| Error::Io(path.clone(), e))?;
+            let opened = unlock(&file, recovery, input)?;
+            let pass = new_passphrase(input)?;
+            let new = opened
+                .with_passphrase(&file, &pass, kdf_cost())
+                .map_err(|e| Error::Key(e.to_string()))?;
+            keystore::store(state.path(), &new, &opened.ring)?;
+            let _ = writeln!(
+                out,
+                "passphrase changed; copies of the old key file elsewhere still open with the old one"
+            );
         }
     }
     Ok(())

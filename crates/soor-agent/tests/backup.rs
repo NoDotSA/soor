@@ -119,7 +119,7 @@ fn normal_series(a: &Agent) -> [u8; 16] {
 }
 
 fn share_key(from: &Agent, to: &Agent) {
-    let key = from.dir.path().join("state").join("master.key");
+    let key = from.dir.path().join("state").join("keyfile.soor");
     let (code, out) = soor(
         &[
             "key",
