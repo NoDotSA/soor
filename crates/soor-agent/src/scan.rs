@@ -56,6 +56,10 @@ pub struct DirRecord {
     pub files: u64,
     pub dirs: u64,
     pub bytes: u64,
+    /// Which directory this was (`meta::dir_identity`); a directory at the
+    /// same path with another identity (swapped in by renames, or deleted
+    /// and recreated) is never reused. Empty = unknown, never reused.
+    pub ident: Vec<u8>,
 }
 
 /// Previous-run directory records, by full path.
@@ -367,6 +371,7 @@ impl Walk<'_, '_> {
                 files: self.stats.files - before.files,
                 dirs: self.stats.dirs - before.dirs,
                 bytes: self.stats.logical_bytes - before.logical_bytes,
+                ident: meta::dir_identity(&self.sc.source(path), m),
             },
         );
         let mut e = meta::entry(name, &self.sc.source(path), m, Type::Dir, &mut self.names);
@@ -391,6 +396,9 @@ impl Walk<'_, '_> {
         let Some(rec) = self.sc.previous_dirs.get(path) else {
             return Ok(None);
         };
+        if rec.ident.is_empty() || rec.ident != meta::dir_identity(&self.sc.source(path), m) {
+            return Ok(None);
+        }
         let mut all = Vec::new();
         for (p, r) in self.sc.previous_dirs.range(path.to_path_buf()..) {
             if !p.starts_with(path) {

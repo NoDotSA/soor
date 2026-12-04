@@ -43,6 +43,9 @@ struct DirRow {
     dirs: u64,
     #[prost(uint64, tag = "5")]
     bytes: u64,
+    /// Directory identity (`meta::dir_identity`).
+    #[prost(bytes = "vec", tag = "6")]
+    ident: Vec<u8>,
 }
 
 fn ptr64(b: &[u8]) -> Option<soor_core::ChunkPtr> {
@@ -157,6 +160,7 @@ impl StateDb {
                     files: r.files,
                     dirs: r.dirs,
                     bytes: r.bytes,
+                    ident: r.ident,
                 },
             );
         }
@@ -209,6 +213,7 @@ impl StateDb {
                     files: r.files,
                     dirs: r.dirs,
                     bytes: r.bytes,
+                    ident: r.ident.clone(),
                 };
                 let key = meta::name_bytes(path.as_os_str());
                 d.insert((g, key.as_slice()), row.encode_to_vec().as_slice())

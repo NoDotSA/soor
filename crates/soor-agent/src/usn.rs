@@ -20,9 +20,10 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_DESCRIPTOR,
-    FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, GetFinalPathNameByHandleW,
-    GetVolumeNameForVolumeMountPointW, OPEN_EXISTING, OpenFileById,
+    FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileIdType,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW,
+    OPEN_EXISTING, OpenFileById,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -190,6 +191,31 @@ fn path_of(volume: &Handle, id: u128) -> Option<PathBuf> {
     Some(PathBuf::from(
         s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned(),
     ))
+}
+
+/// The 128-bit file ID of a file or directory (`FileIdInfo`).
+pub fn file_id(path: &Path) -> Option<u128> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .ok()?;
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the handle is open for the call; `info` is writable for the
+    // size given.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(f.as_raw_handle()),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            u32::try_from(size_of::<FILE_ID_INFO>()).ok()?,
+        )
+    }
+    .ok()?;
+    Some(u128::from_le_bytes(info.FileId.Identifier))
 }
 
 /// The directories of `root`'s volume that changed between `since` and

@@ -87,6 +87,37 @@ pub fn link_id(m: &Metadata) -> Option<(u64, u64)> {
     }
 }
 
+/// Which directory is at a path, so a record is only reused for the same
+/// directory: (device, inode, status-change time) on Unix (a recreated
+/// directory that got the old inode back has a new ctime, as has one moved
+/// in by a rename); the 128-bit file ID on Windows (NTFS IDs carry a
+/// sequence number that changes when a record is reused). Empty when it
+/// cannot be read.
+pub fn dir_identity(source: &Path, m: &Metadata) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = source;
+        let ctime = m.ctime().saturating_mul(1_000_000_000) + m.ctime_nsec();
+        [
+            m.dev().to_le_bytes(),
+            m.ino().to_le_bytes(),
+            ctime.to_le_bytes(),
+        ]
+        .concat()
+    }
+    #[cfg(windows)]
+    {
+        let _ = m;
+        crate::usn::file_id(source).map_or_else(Vec::new, |id| id.to_le_bytes().to_vec())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (source, m);
+        Vec::new()
+    }
+}
+
 /// Device of a directory, to stay on one filesystem.
 pub fn device(m: &Metadata) -> Option<u64> {
     #[cfg(unix)]

@@ -548,4 +548,21 @@ path = \"@/data\"
     assert_eq!(third.stats.reused_dirs, 1);
     assert_eq!(third.root, full.root);
     assert_eq!(third.stats.files, 3);
+
+    // Swapped by renames (`mv a old; mv b a`): a journal reports only the
+    // parent, and the directory now at `a` is another one: listed, never
+    // reused from a's record.
+    std::fs::rename(d.join("a"), d.join("old")).unwrap();
+    std::fs::rename(d.join("b"), d.join("a")).unwrap();
+    let parent = Dirty::new([cfg.folders[0].path.clone()]);
+    let fourth = scan_with(&cfg, &mut sink, &third.cache, &third.dirs, Some(&parent));
+    let full = scan_with(&cfg, &mut sink, &FileCache::new(), &DirCache::new(), None);
+    assert_eq!(fourth.root, full.root);
+    let got = materialize(&sink, &fourth.root);
+    assert_eq!(
+        got[&key(&d, "a/z.txt")],
+        Node::File(b"after, longer".to_vec())
+    );
+    assert!(!got.contains_key(&key(&d, "a/x.txt")));
+    assert_eq!(fourth.stats.files, 3);
 }
