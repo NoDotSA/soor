@@ -137,16 +137,17 @@ impl Admin for AdminService {
         self.check(&req)?;
         let r = req.into_inner();
         let now = self.dr.now_ms();
-        if self
+        let c = self
             .dr
             .with_store(|s, _| s.cluster().map_err(store_status))
-            .await?
-            .has_admins()
-        {
+            .await?;
+        if c.has_admins() {
             return Err(Status::failed_precondition(
                 "the cluster has admins: approve with `soor-dr admin approve-dr`",
             ));
         }
+        c.may_join_dr(now)
+            .map_err(|e| Status::resource_exhausted(e.to_string()))?;
         let p = self
             .dr
             .joins
@@ -271,7 +272,7 @@ impl Admin for AdminService {
         req: Request<ClusterStatusReq>,
     ) -> Result<Response<ClusterStatusResp>, Status> {
         self.check(&req)?;
-        let (cluster_id, members, versions, own, admins, licence, verified) = self
+        let (cluster_id, members, versions, own, admins, licence, verified, limits) = self
             .dr
             .with_store(|s, now| {
                 let c = s.cluster().map_err(store_status)?;
@@ -322,6 +323,7 @@ impl Admin for AdminService {
                         failures: v.failures,
                     })
                     .collect::<Vec<_>>();
+                let limits = (c.limits(now), c.agents_in_use());
                 Ok((
                     c.cluster_id.map(|i| i.to_vec()).unwrap_or_default(),
                     members,
@@ -330,6 +332,7 @@ impl Admin for AdminService {
                     admins,
                     c.licence,
                     verified,
+                    limits,
                 ))
             })
             .await?;
@@ -360,6 +363,15 @@ impl Admin for AdminService {
                 .map(|l| l.licence.licence_id.clone())
                 .unwrap_or_default(),
             verified,
+            agents_in_use: limits.1,
+            agent_limit: limits.0.max_agents,
+            dr_limit: limits.0.max_drs.unwrap_or(0),
+            licence_standing: match limits.0.standing {
+                Some(soor_auth::licence::Standing::Valid) => "valid",
+                Some(soor_auth::licence::Standing::Grace) => "grace",
+                _ => "free",
+            }
+            .into(),
         }))
     }
 }

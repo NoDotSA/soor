@@ -135,6 +135,8 @@ impl Dr {
                     "this machine is already known; an admin must approve it",
                 ));
             }
+            c.may_approve_agent(now)
+                .map_err(|e| Status::resource_exhausted(e.to_string()))?;
             let t = c
                 .tokens
                 .get(&id)

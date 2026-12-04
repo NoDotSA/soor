@@ -171,6 +171,10 @@ message ClusterStatusResp {
   bool licence_released = 12;
   bytes licence_id = 13;
   repeated AgentVerified verified = 14; // each agent's latest restore test
+  uint32 agents_in_use = 15;        // approved, not revoked or retired
+  uint32 agent_limit = 16;          // what new approvals are held to now
+  uint32 dr_limit = 17;             // 0: no limit
+  string licence_standing = 18;     // valid, grace, or free (none, released or past grace)
 }
 message AdminInfo { bytes admin_id = 1; string name = 2; bool removed = 3; }
 // The release a peer or agent last reported, and since when it runs it.

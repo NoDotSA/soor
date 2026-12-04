@@ -647,6 +647,33 @@ async fn admins_take_over_membership() {
     dr1.stop().await;
 }
 
+/// Installs a test licence for 50 agents (cluster limits lifted: more DRs,
+/// Quorum mode).
+async fn install_licence(n: &Node, by: &ed25519_dalek::SigningKey) {
+    use soor_auth::licence;
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let cluster_id = n.admin().await.status().await.unwrap().cluster_id;
+    let l = soor_auth::pb::Licence {
+        format_version: 1,
+        licence_id: vec![7; 16],
+        cluster_id,
+        company: "Test".into(),
+        max_agents: 50,
+        issued_ms: 1,
+        expires_ms: i64::MAX / 2,
+        ..Default::default()
+    };
+    let vendor = ed25519_dalek::SigningKey::from_bytes(&licence::TEST_VENDOR_SEED);
+    let p = cli::licence_installed(licence::sign(&vendor, licence::TEST_VENDOR_KEY_ID, &l));
+    let sig = cli::sign(by, types::LICENCE_INSTALLED, vec![], &p).unwrap();
+    control(n)
+        .await
+        .submit(types::LICENCE_INSTALLED, p, vec![sig], "", "")
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_admin_admits_a_dr_by_its_code_and_the_recovery_key_adds_an_admin() {
     use soor_dr::admin_cli as cli;
@@ -654,7 +681,8 @@ async fn an_admin_admits_a_dr_by_its_code_and_the_recovery_key_adds_an_admin() {
     let (dr1, dr2) = with_admin().await;
     let k = admin_key(1);
 
-    // DR3 asks to join; the admin signs the request matching its code.
+    // DR3 asks to join; the admin signs the request matching its code. A
+    // third DR needs a licence: refused on the free tier, then accepted.
     let (data3, peers3) = Node::prepare().await;
     let addr3 = peers3.local_addr().unwrap().to_string();
     let token = dr1.admin().await.create_token().await.unwrap().token;
@@ -686,6 +714,14 @@ async fn an_admin_admits_a_dr_by_its_code_and_the_recovery_key_adds_an_admin() {
         .await
         .is_err()
     );
+    let free = c
+        .submit(types::DR_JOINED, payload.clone(), vec![sig], "", &code)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(free.contains("free tier allows 2"), "{free}");
+    install_licence(&dr1, &k).await;
+    let sig = cli::sign(&k, types::DR_JOINED, vec![], &payload).unwrap();
     c.submit(types::DR_JOINED, payload, vec![sig], "", &code)
         .await
         .unwrap();
@@ -950,6 +986,7 @@ async fn quorum_mode_acceptance() {
             .await
             .unwrap();
     }
+    install_licence(&dr1, &a).await;
     // Quorum mode on: proposed by A, approved by B.
     let (q, _, _) = ask(
         &dr1,

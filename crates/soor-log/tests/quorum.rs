@@ -163,6 +163,16 @@ fn cancel(id: u8) -> Vec<u8> {
 }
 
 fn quorum_on(c: &mut Cluster, wall: u64) {
+    if c.licence.is_none() {
+        c.apply(&entry(
+            &dr(1),
+            wall,
+            types::LICENCE_INSTALLED,
+            installed(licence_file(0, 9)),
+            Some(&admin(10)),
+        ))
+        .unwrap();
+    }
     let q = pb::QuorumModeChanged {
         enabled: true,
         slow_track_days: 7,
@@ -762,4 +772,164 @@ fn licences_install_replace_and_release() {
     ))
     .unwrap();
     assert!(c.licence.as_ref().unwrap().released);
+}
+
+fn quorum_request(c: &mut Cluster, wall: u64, id: u8) {
+    let q = pb::QuorumModeChanged {
+        enabled: true,
+        slow_track_days: 7,
+        required_approvals: 0,
+    };
+    ask(
+        c,
+        wall,
+        id,
+        types::QUORUM_MODE_CHANGED,
+        q.encode_to_vec(),
+        10,
+    );
+    c.apply(&entry(
+        &dr(1),
+        wall + 1,
+        types::REQUEST_APPROVED,
+        approve(id),
+        Some(&admin(11)),
+    ))
+    .unwrap();
+}
+
+fn approved(n: u8) -> Vec<u8> {
+    let k = NodeKey::from_seed(&[n; 32]);
+    pb::AgentApproved {
+        node: node(&k),
+        public_key: k.public_key().to_vec(),
+        hostname: format!("h{n}"),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn the_free_tier_and_the_licence_limit_new_approvals_only() {
+    let mut c = three_admins();
+    // Free tier: no Quorum mode, seven agents.
+    quorum_request(&mut c, T + 10, 30);
+    assert!(c.quorum.is_none());
+    assert!(matches!(
+        c.requests[&[30; 16]].state,
+        RequestState::Failed(_)
+    ));
+    for n in 0..7 {
+        c.apply(&entry(
+            &dr(1),
+            T + 20 + u64::from(n),
+            types::AGENT_APPROVED,
+            approved(100 + n),
+            Some(&admin(10)),
+        ))
+        .unwrap();
+    }
+    assert_eq!(c.agents_in_use(), 7);
+    let eighth = entry(
+        &dr(1),
+        T + 30,
+        types::AGENT_APPROVED,
+        approved(120),
+        Some(&admin(10)),
+    );
+    assert!(matches!(c.apply(&eighth), Err(Refused::LicenceLimit(_))));
+    // Re-approving an agent in use adds none.
+    c.apply(&entry(
+        &dr(1),
+        T + 31,
+        types::AGENT_APPROVED,
+        approved(100),
+        Some(&admin(11)),
+    ))
+    .unwrap();
+    // A retired agent stops counting at once.
+    let retired = pb::AgentRetired {
+        node: node(&NodeKey::from_seed(&[101; 32])),
+        keep_snapshots: false,
+        ..Default::default()
+    };
+    c.apply(&entry(
+        &dr(1),
+        T + 32,
+        types::AGENT_RETIRED,
+        retired.encode_to_vec(),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    assert_eq!(c.agents_in_use(), 6);
+    c.apply(&entry(
+        &dr(1),
+        T + 33,
+        types::AGENT_APPROVED,
+        approved(120),
+        Some(&admin(11)),
+    ))
+    .unwrap();
+    assert_eq!(c.agents_in_use(), 7);
+    // A successor replaces one: allowed at the limit.
+    let next = NodeKey::from_seed(&[121; 32]);
+    let s = pb::AgentSucceeded {
+        old_node: node(&NodeKey::from_seed(&[102; 32])),
+        node: node(&next),
+        public_key: next.public_key().to_vec(),
+        hostname: "new".into(),
+        ..Default::default()
+    };
+    c.apply(&entry(
+        &dr(1),
+        T + 34,
+        types::AGENT_SUCCEEDED,
+        s.encode_to_vec(),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    assert_eq!(c.agents_in_use(), 7);
+
+    // A licence for 50 (expires at 1_800_000_000_000): approvals go on and
+    // Quorum mode may be switched on.
+    c.apply(&entry(
+        &dr(1),
+        T + 40,
+        types::LICENCE_INSTALLED,
+        installed(licence_file(0, 5)),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    c.apply(&entry(
+        &dr(1),
+        T + 41,
+        types::AGENT_APPROVED,
+        approved(130),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    assert_eq!(c.limits(T + 41).max_agents, 50);
+    assert_eq!(c.limits(T + 41).max_drs, None);
+    quorum_request(&mut c, T + 50, 31);
+    assert!(c.quorum.is_some());
+
+    // Within the 30-day grace the licence still counts; after it the free
+    // tier applies to new approvals, and Quorum mode stays on.
+    let expiry = 1_800_000_000_000;
+    let grace = c.limits(expiry + DAY);
+    assert_eq!(grace.standing, Some(soor_auth::licence::Standing::Grace));
+    assert_eq!(grace.max_agents, 50);
+    c.apply(&entry(
+        &dr(1),
+        expiry + DAY,
+        types::AGENT_APPROVED,
+        approved(131),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    let late = expiry + 31 * DAY;
+    assert_eq!(c.limits(late).max_agents, soor_log::cluster::FREE_AGENTS);
+    assert!(c.limits(late).standing.is_none());
+    assert!(c.quorum.is_some());
+    assert!(c.may_approve_agent(late).is_err());
 }

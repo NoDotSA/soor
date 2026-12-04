@@ -172,10 +172,29 @@ fn the_first_admin_ends_dr_only_membership_changes() {
         )),
         Err(Refused::NeedsAdmin)
     );
-    // ...but an admin can, through any DR, even one not (yet) a member.
+    // ...but an admin can, through any DR, even one not (yet) a member,
+    // within the free tier's two DRs.
+    assert!(matches!(
+        c.apply(&entry(
+            &dr(3),
+            T + 5,
+            types::DR_JOINED,
+            joined_payload(&dr(3)),
+            &[&admin(10)],
+        )),
+        Err(Refused::LicenceLimit(_))
+    ));
+    c.apply(&entry(
+        &dr(1),
+        T + 5,
+        types::DR_REMOVED,
+        removed_payload(&dr(2)),
+        &[&admin(10)],
+    ))
+    .unwrap();
     c.apply(&entry(
         &dr(3),
-        T + 5,
+        T + 6,
         types::DR_JOINED,
         joined_payload(&dr(3)),
         &[&admin(10)],

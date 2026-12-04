@@ -900,6 +900,23 @@ fn exec(cli: Cli) -> Result<(), Error> {
                     if s.licence_released { " (released)" } else { "" }
                 );
             }
+            if s.licence_standing == "grace" {
+                println!("licence EXPIRED: within the 30-day grace period; install a new licence");
+            }
+            if s.licence_standing == "free" && !s.licence_company.is_empty() {
+                println!("licence not in force (released or past its grace period): free-tier limits apply");
+            }
+            println!(
+                "agents: {} in use, {} allows {}{}",
+                s.agents_in_use,
+                if s.licence_standing == "free" { "the free tier" } else { "the licence" },
+                s.agent_limit,
+                if s.agents_in_use > s.agent_limit {
+                    ": new approvals are blocked until agents are retired or the licence grows"
+                } else {
+                    ""
+                }
+            );
             for a in &s.admins {
                 println!(
                     "admin {} {}{}",

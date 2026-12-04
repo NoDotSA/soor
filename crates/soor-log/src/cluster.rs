@@ -192,6 +192,22 @@ pub struct Quorum {
     pub required_approvals: u32,
 }
 
+/// Free tier: agents and DRs a cluster may have without a licence.
+pub const FREE_AGENTS: u32 = 7;
+pub const FREE_DRS: u32 = 2;
+
+/// What the licence allows at a given time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The licence in force (valid or in grace), if any.
+    pub standing: Option<soor_auth::licence::Standing>,
+    pub max_agents: u32,
+    /// `None`: no limit (DRs are free with a licence).
+    pub max_drs: Option<u32>,
+    /// Whether Quorum mode may be switched on.
+    pub quorum_mode: bool,
+}
+
 /// Where a request stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestState {
@@ -259,6 +275,8 @@ pub enum Refused {
     OverCap,
     #[error("the licence is not valid for this cluster")]
     BadLicence,
+    #[error("{0}")]
+    LicenceLimit(String),
     #[error("certificate refused: {0}")]
     BadCertificate(String),
     #[error("the agent is not approved, or was revoked")]
@@ -313,6 +331,88 @@ enum By<'a> {
 }
 
 impl Cluster {
+    /// What the licence allows at `now_ms`: a valid licence, or one within
+    /// its grace period, sets the agent limit (DRs are then free); without
+    /// one (none, released, or past grace) the free tier applies.
+    pub fn limits(&self, now_ms: u64) -> Limits {
+        let free = Limits {
+            standing: None,
+            max_agents: FREE_AGENTS,
+            max_drs: Some(FREE_DRS),
+            quorum_mode: false,
+        };
+        let Some(l) = self.licence.as_ref().filter(|l| !l.released) else {
+            return free;
+        };
+        let standing = soor_auth::licence::standing(&l.licence, now_ms);
+        if standing == soor_auth::licence::Standing::Expired {
+            return free;
+        }
+        let quorum_feature = l.licence.features.iter().find_map(|f| {
+            (f.name == "quorum_mode").then_some(match f.value {
+                Some(soor_auth::pb::feature::Value::Flag(b)) => b,
+                _ => true,
+            })
+        });
+        Limits {
+            standing: Some(standing),
+            max_agents: l.licence.max_agents,
+            max_drs: None,
+            quorum_mode: quorum_feature.unwrap_or(true),
+        }
+    }
+
+    /// Agents counting toward the licence: approved and not revoked or
+    /// retired (a successor replaces its predecessor, which is retired).
+    pub fn agents_in_use(&self) -> u32 {
+        let n = self.agents.values().filter(|a| a.revoked.is_none()).count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
+    fn check_agent_limit(&self, now_ms: u64) -> Result<(), Refused> {
+        let l = self.limits(now_ms);
+        let used = self.agents_in_use();
+        if used >= l.max_agents {
+            return Err(Refused::LicenceLimit(if l.standing.is_some() {
+                format!(
+                    "{used} agents in use, the licence allows {}: retire agents or install a larger licence",
+                    l.max_agents
+                )
+            } else {
+                format!(
+                    "{used} agents in use, the free tier allows {}: install a licence",
+                    l.max_agents
+                )
+            }));
+        }
+        Ok(())
+    }
+
+    fn check_dr_limit(&self, now_ms: u64) -> Result<(), Refused> {
+        let l = self.limits(now_ms);
+        let used = u32::try_from(self.current().count()).unwrap_or(u32::MAX);
+        match l.max_drs {
+            Some(max) if used >= max => Err(Refused::LicenceLimit(format!(
+                "{used} DRs in the cluster, the free tier allows {max}: install a licence"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether one more agent may be approved at `now_ms` (for a clear
+    /// answer before an approval is written).
+    pub fn may_approve_agent(&self, now_ms: u64) -> Result<(), Refused> {
+        if self.licence.as_ref().is_some_and(|l| l.released) {
+            return Err(Refused::BadLicence);
+        }
+        self.check_agent_limit(now_ms)
+    }
+
+    /// Whether one more DR may join at `now_ms`.
+    pub fn may_join_dr(&self, now_ms: u64) -> Result<(), Refused> {
+        self.check_dr_limit(now_ms)
+    }
+
     /// Whether `node` is a member now.
     pub fn is_member(&self, node: &[u8; 32]) -> bool {
         self.members.get(node).is_some_and(|m| m.removed.is_none())
@@ -555,6 +655,9 @@ impl Cluster {
                     return Err(Refused::Malformed);
                 }
                 let used = self.membership_authority(e)?;
+                if !self.is_member(&node) {
+                    self.check_dr_limit(e.hlc.wall_ms)?;
+                }
                 self.record(used);
                 self.members.insert(
                     node,
@@ -673,6 +776,10 @@ impl Cluster {
                 }
                 if self.licence.as_ref().is_some_and(|l| l.released) {
                     return Err(Refused::BadLicence);
+                }
+                // A new agent, or a revoked one coming back, adds one.
+                if self.agents.get(&node).is_none_or(|r| r.revoked.is_some()) {
+                    self.check_agent_limit(e.hlc.wall_ms)?;
                 }
                 let token = if e.admin_sigs.is_empty() && !a.token_id.is_empty() {
                     // With a token: written by the DR the agent enrolled
@@ -1097,6 +1204,13 @@ impl Cluster {
                     }
                     if self.current_admins().count() < 3 {
                         return Err(Refused::TooFewAdmins);
+                    }
+                    // Switching it on needs a licence; a lapsed licence never
+                    // switches it off (that would lower protection).
+                    if self.quorum.is_none() && !self.limits(e.hlc.wall_ms).quorum_mode {
+                        return Err(Refused::LicenceLimit(
+                            "Quorum mode needs a licence (the free tier has none)".into(),
+                        ));
                     }
                     self.quorum = Some(Quorum {
                         slow_track_ms: u64::from(q.slow_track_days) * 86_400_000,
