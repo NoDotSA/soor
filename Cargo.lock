@@ -2099,6 +2099,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "soor-helper"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libc",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "soor-log"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,114 @@
+//! What the helpers may touch: the folders of the agent's configuration.
+//!
+//! Only the few keys the helpers need are read (`snapshot`, and each
+//! `[[folder]]`'s `path` and `snapshot`); the agent validates the rest. A
+//! path the two read differently is simply refused, never widened.
+
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub path: PathBuf,
+    /// Snapshots allowed (`snapshot` is not `off`).
+    pub snapshot: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub folders: Vec<Folder>,
+}
+
+/// A path from the root without `..`, with `.` parts and trailing separators
+/// dropped (as the agent normalises folder paths).
+pub fn normalize(p: &Path) -> Option<PathBuf> {
+    if !p.has_root() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    Some(p.components().collect())
+}
+
+fn snapshot_mode(v: Option<&toml::Value>, default: bool) -> Result<bool, String> {
+    match v {
+        None => Ok(default),
+        Some(toml::Value::String(s)) => match s.as_str() {
+            "off" => Ok(false),
+            "auto" | "required" => Ok(true),
+            other => Err(format!("unknown snapshot setting `{other}`")),
+        },
+        Some(_) => Err("`snapshot` must be a string".into()),
+    }
+}
+
+/// The scope in an agent configuration.
+pub fn parse(src: &str) -> Result<Scope, String> {
+    let t: toml::Table = src
+        .parse()
+        .map_err(|e: toml::de::Error| format!("agent configuration: {}", e.message()))?;
+    let default = snapshot_mode(t.get("snapshot"), true)?;
+    let mut folders = Vec::new();
+    if let Some(list) = t.get("folder") {
+        let list = list.as_array().ok_or("`folder` must be a list of tables")?;
+        for f in list {
+            let f = f.as_table().ok_or("`folder` must be a list of tables")?;
+            let raw = f
+                .get("path")
+                .and_then(toml::Value::as_str)
+                .ok_or("every folder needs a `path`")?;
+            let path = normalize(Path::new(raw))
+                .ok_or_else(|| format!("folder `{raw}` is not an absolute path"))?;
+            folders.push(Folder {
+                path,
+                snapshot: snapshot_mode(f.get("snapshot"), default)?,
+            });
+        }
+    }
+    Ok(Scope { folders })
+}
+
+/// Reads the scope from the agent's configuration file, refusing a file
+/// that someone other than root could change.
+pub fn load(path: &Path) -> Result<Scope, String> {
+    #[cfg(unix)]
+    trusted(path)?;
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse(&src)
+}
+
+/// The file and every directory above it belong to root and are not
+/// writable by anyone else (a sticky directory may be: others cannot
+/// replace a root-owned entry in it).
+#[cfg(unix)]
+pub fn trusted(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for (i, p) in real.ancestors().enumerate() {
+        let m = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let sticky = m.is_dir() && m.mode() & 0o1000 != 0;
+        if m.uid() != 0 {
+            return Err(format!(
+                "{} must belong to root: the helpers only trust a configuration the agent cannot change",
+                p.display()
+            ));
+        }
+        if m.mode() & 0o022 != 0 && (i == 0 || !sticky) {
+            return Err(format!(
+                "{} must not be writable by group or others",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Scope {
+    /// The configured folder at exactly this path.
+    pub fn folder(&self, p: &Path) -> Option<&Folder> {
+        let p = normalize(p)?;
+        self.folders.iter().find(|f| f.path == p)
+    }
+
+    /// Whether a path is inside a configured folder.
+    pub fn covers(&self, p: &Path) -> bool {
+        self.folders.iter().any(|f| p.starts_with(&f.path))
+    }
+}
