@@ -209,6 +209,10 @@ struct Walk<'s, 'a> {
     root_dev: Option<u64>,
     names: Names,
     links: HashMap<(u64, u64), Vec<u8>>,
+    /// Directories holding a file with several hard links: never reused, as
+    /// a journal names only the directory of the link a change was made
+    /// through.
+    linked: HashSet<PathBuf>,
     stats: Stats,
     cache: FileCache,
     problems: Vec<(PathBuf, String)>,
@@ -240,6 +244,7 @@ impl Scanner<'_> {
                 root_dev: None,
                 names: Names::default(),
                 links: HashMap::new(),
+                linked: HashSet::new(),
                 stats: Stats::default(),
                 cache: FileCache::new(),
                 problems: Vec::new(),
@@ -371,7 +376,11 @@ impl Walk<'_, '_> {
                 files: self.stats.files - before.files,
                 dirs: self.stats.dirs - before.dirs,
                 bytes: self.stats.logical_bytes - before.logical_bytes,
-                ident: meta::dir_identity(&self.sc.source(path), m),
+                ident: if self.linked.contains(path) {
+                    Vec::new()
+                } else {
+                    meta::dir_identity(&self.sc.source(path), m)
+                },
             },
         );
         let mut e = meta::entry(name, &self.sc.source(path), m, Type::Dir, &mut self.names);
@@ -489,6 +498,9 @@ impl Walk<'_, '_> {
                     return Ok(None);
                 }
                 if let Some(id) = meta::link_id(&m) {
+                    if let Some(p) = path.parent() {
+                        self.linked.insert(p.to_path_buf());
+                    }
                     if let Some(first) = self.links.get(&id) {
                         let mut e = meta::entry(
                             name,

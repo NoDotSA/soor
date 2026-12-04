@@ -566,3 +566,28 @@ path = \"@/data\"
     assert!(!got.contains_key(&key(&d, "a/x.txt")));
     assert_eq!(fourth.stats.files, 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn directories_with_hard_links_are_always_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().join("data");
+    write(&d.join("a/f"), b"before");
+    std::fs::create_dir_all(d.join("b")).unwrap();
+    std::fs::hard_link(d.join("a/f"), d.join("b/f")).unwrap();
+    let cfg = config(
+        dir.path(),
+        "[[folder]]
+path = \"@/data\"
+",
+    );
+    let mut sink = MemSink::default();
+    let first = scan_with(&cfg, &mut sink, &FileCache::new(), &DirCache::new(), None);
+    // Changed through b: a journal names only b.
+    std::fs::write(d.join("b/f"), b"after, through the other link").unwrap();
+    let dirty = Dirty::new([cfg.folders[0].path.join("b")]);
+    let second = scan_with(&cfg, &mut sink, &first.cache, &first.dirs, Some(&dirty));
+    assert_eq!(second.stats.reused_dirs, 0);
+    let full = scan_with(&cfg, &mut sink, &FileCache::new(), &DirCache::new(), None);
+    assert_eq!(second.root, full.root);
+}
