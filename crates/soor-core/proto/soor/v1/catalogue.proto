@@ -86,3 +86,21 @@ message SnapshotRecord {
   bytes series_id = 17;
   RetentionPolicy retention = 18;
 }
+
+// One piece of a database's continuous log (Postgres WAL), sealed as a
+// catalogue chunk and committed on the database's stream session. Its data
+// chunks, in order, are the log bytes from start_lsn to end_lsn.
+message WalSegment {
+  bytes database_id = 1;          // 16 bytes, keyed derivation (opaque to DRs)
+  uint32 timeline = 2;
+  uint64 start_lsn = 3;
+  uint64 end_lsn = 4;             // exclusive
+  int64 first_ms = 5;             // server send time of the first message
+  int64 last_ms = 6;              // server send time of the last message
+  repeated ChunkRef data = 7;
+  repeated TimelineHistory history = 8;  // history files received with it
+  uint32 wal_segment_size = 9;    // bytes, from the server
+  uint64 system_identifier = 10;  // the database cluster's identifier
+  bytes segment_id = 11;          // 16 random bytes, same as the commit's snapshot ID
+}
+message TimelineHistory { uint32 timeline = 1; bytes content = 2; }

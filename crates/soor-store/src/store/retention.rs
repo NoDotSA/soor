@@ -14,6 +14,12 @@
 //! A newest policy that keeps less than the one applied so far is not
 //! applied: the series keeps a policy covering both, and the shrink is
 //! logged until an admin approves it.
+//!
+//! Database log segments in a series (its base backups' series) are not
+//! judged by the policy: a segment is deleted only once the oldest base
+//! backup still kept started after it was committed (with a margin for
+//! clocks of different DRs), and never while the series has no base
+//! backup.
 
 use std::collections::HashSet;
 
@@ -24,7 +30,12 @@ use redb::ReadableTable;
 use soor_core::catalogue::pb::RetentionPolicy;
 use soor_core::retention::Policy;
 
-use super::{Error, MANIFESTS, SERIES, SNAPSHOTS, SnapshotMeta, Store, prefix_range};
+use super::{CommitKind, Error, MANIFESTS, SERIES, SNAPSHOTS, SnapshotMeta, Store, prefix_range};
+
+/// A log segment is kept until this long after the oldest kept base backup
+/// started (DR clocks may differ by up to five minutes before sessions are
+/// refused).
+pub const LOG_MARGIN_MS: u64 = 10 * 60 * 1000;
 
 /// One snapshot as retention sees it.
 #[derive(Clone, Copy, Debug)]
@@ -178,11 +189,11 @@ impl Store {
         let cluster = self.cluster()?;
         let lineage = cluster.lineage_of(&agent);
         let members = cluster.lineage_members(&lineage);
-        let mut snaps: Vec<SnapshotMeta> = self
+        let (mut snaps, segments): (Vec<SnapshotMeta>, Vec<SnapshotMeta>) = self
             .list_snapshots(None)?
             .into_iter()
             .filter(|m| m.series_id == series && members.contains(&m.agent))
-            .collect();
+            .partition(|m| m.kind == CommitKind::Snapshot);
         snaps.sort_by_key(|m| std::cmp::Reverse(m.committed_at));
         let Some(newest) = snaps.first() else {
             return Ok(Vec::new());
@@ -206,11 +217,25 @@ impl Store {
             })
             .collect();
         let keep = kept_snapshots(&candidates, &policy, &self.tz);
-        let drop: Vec<[u8; 16]> = candidates
+        let mut drop: Vec<[u8; 16]> = candidates
             .iter()
             .map(|c| c.id)
             .filter(|id| !keep.contains(id))
             .collect();
+        // Log older than every kept base backup is no longer needed.
+        if let Some(oldest) = snaps
+            .iter()
+            .filter(|m| keep.contains(&m.snapshot_id))
+            .map(|m| m.opened_ms)
+            .min()
+        {
+            drop.extend(
+                segments
+                    .iter()
+                    .filter(|s| s.committed_at.wall_ms.saturating_add(LOG_MARGIN_MS) < oldest)
+                    .map(|s| s.snapshot_id),
+            );
+        }
         if drop.is_empty() {
             return Ok(drop);
         }

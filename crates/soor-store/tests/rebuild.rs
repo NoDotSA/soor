@@ -292,7 +292,7 @@ fn a_shared_chunk_raises_its_segment_priority() {
             session: sess.id,
             snapshot_id: [0x51; 16],
             snapshot_record: low,
-            root: low,
+            root: Some(low),
             all_chunks: vec![low],
             partial: false,
             series_id: [0x5e; 16],

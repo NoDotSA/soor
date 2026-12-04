@@ -15,6 +15,7 @@ use crate::catalogue::pb::RetentionPolicy;
 use crate::keys::KeyRing;
 
 const CTX_SERIES: &[u8] = b"soor v1 series";
+const CTX_DATABASE: &[u8] = b"soor v1 database";
 
 /// Length of the canonical policy bytes.
 pub const CANONICAL_LEN: usize = 6 * 4 + 1;
@@ -131,6 +132,15 @@ impl KeyRing {
     /// The series ID of an agent's snapshot group.
     pub fn series_id(&self, agent: &[u8; 32], priority: u8, policy: &Policy) -> [u8; 16] {
         let h = self.id_hash(&[CTX_SERIES, agent, &[priority], &policy.canonical_bytes()]);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&h[..16]);
+        out
+    }
+
+    /// The ID of a database whose log an agent streams (by its lineage and
+    /// the database's replication slot name).
+    pub fn database_id(&self, lineage: &[u8; 32], slot: &str) -> [u8; 16] {
+        let h = self.id_hash(&[CTX_DATABASE, lineage, slot.as_bytes()]);
         let mut out = [0u8; 16];
         out.copy_from_slice(&h[..16]);
         out

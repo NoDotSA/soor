@@ -362,7 +362,8 @@ impl Store {
             committed_logical: meta.committed_at.logical,
             committed_node: meta.committed_at.node.to_vec(),
             partial: meta.partial,
-            root: Some(meta.root.into()),
+            // A log segment has no root tree.
+            root: (meta.kind == super::CommitKind::Snapshot).then(|| meta.root.into()),
             logical_bytes: meta.logical_bytes,
             snapshot_record: Some(meta.snapshot_record.into()),
             series_id: meta.series_id.to_vec(),
@@ -370,6 +371,8 @@ impl Store {
             opened_ms: meta.opened_ms,
             manifest_hash: soor_log::entry::manifest_hash(&keys).to_vec(),
             manifest_chunks: keys.len() as u64,
+            kind: meta.kind.to_wire(),
+            database_id: meta.database_id.clone(),
         };
         self.append_log(types::SNAPSHOT_COMMITTED, entry.encode_to_vec(), now_ms)?;
         Ok(())

@@ -13,7 +13,7 @@ use soor_core::ChunkPtr;
 use soor_log::entry::{Entry, manifest_hash, types};
 use soor_log::hlc::Hlc;
 
-use super::{Error, MANIFESTS, SNAPSHOTS, SnapshotMeta, Store, pin_key};
+use super::{CommitKind, Error, MANIFESTS, SNAPSHOTS, SnapshotMeta, Store, pin_key};
 use crate::pb::SnapshotMeta as PbSnapshotMeta;
 
 /// dr_id -> highest entry of its log already acted on here.
@@ -41,6 +41,8 @@ pub fn announced(e: &Entry) -> Result<Option<Announced>, Error> {
     }
     let bad = || Error::Corrupt("malformed SnapshotCommitted entry");
     let c = soor_log::pb::SnapshotCommitted::decode(e.payload.as_slice()).map_err(|_| bad())?;
+    let kind = CommitKind::from_wire(c.kind).ok_or_else(bad)?;
+    let record = ptr_of(c.snapshot_record.as_ref())?;
     let meta = SnapshotMeta {
         snapshot_id: c.snapshot_id.as_slice().try_into().map_err(|_| bad())?,
         agent: c
@@ -55,12 +57,17 @@ pub fn announced(e: &Entry) -> Result<Option<Announced>, Error> {
             node: c.committed_node.as_slice().try_into().map_err(|_| bad())?,
         },
         partial: c.partial,
-        root: ptr_of(c.root.as_ref())?,
+        root: match kind {
+            CommitKind::Snapshot => ptr_of(c.root.as_ref())?,
+            CommitKind::LogSegment => record,
+        },
         logical_bytes: c.logical_bytes,
-        snapshot_record: ptr_of(c.snapshot_record.as_ref())?,
+        snapshot_record: record,
         series_id: c.series_id.as_slice().try_into().map_err(|_| bad())?,
         retention: c.retention.map(Into::into).ok_or_else(bad)?,
         opened_ms: c.opened_ms,
+        kind,
+        database_id: c.database_id,
     };
     Ok(Some(Announced {
         seq: e.seq,
@@ -126,6 +133,8 @@ impl Store {
             series_id: m.series_id.to_vec(),
             retention: Some(m.retention.into()),
             opened_ms: m.opened_ms,
+            kind: m.kind.to_wire(),
+            database_id: m.database_id.clone(),
         };
         let tx = self.db.begin_write()?;
         {

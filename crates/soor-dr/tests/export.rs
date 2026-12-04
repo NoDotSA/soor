@@ -51,7 +51,7 @@ async fn source() -> (tempfile::TempDir, [u8; 16], Vec<(ChunkPtr, Vec<u8>)>) {
                 session: sess.id,
                 snapshot_id: [0x33; 16],
                 snapshot_record: ptrs[0],
-                root: ptrs[1],
+                root: Some(ptrs[1]),
                 all_chunks: ptrs,
                 partial: false,
                 series_id: [0x5e; 16],

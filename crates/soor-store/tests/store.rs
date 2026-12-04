@@ -8,8 +8,8 @@
 
 use soor_core::{ChunkPtr, KeyRing, Kind, MasterKey, seal::CompressionMode};
 use soor_store::store::{
-    BACKUP_SESSION_MS, CommitInput, Error, PutResult, SEED_SESSION_MS, SessionKind, Store,
-    StoreConfig,
+    BACKUP_SESSION_MS, CommitInput, CommitKind, Error, PutResult, SEED_SESSION_MS, SessionKind,
+    Store, StoreConfig,
 };
 use std::path::Path;
 
@@ -322,7 +322,7 @@ fn commit_input(ids: &[ChunkPtr], session: [u8; 16], snap: u8) -> CommitInput {
         session,
         snapshot_id: [snap; 16],
         snapshot_record: ids[0],
-        root: ids[1],
+        root: Some(ids[1]),
         all_chunks: ids.to_vec(),
         partial: false,
         series_id: [0x5e; 16],
@@ -641,4 +641,60 @@ fn commits_and_manifests_name_exact_copies() {
     s.commit(AGENT, input, T0).unwrap();
     let m = s.manifest(&[1; 16]).unwrap().unwrap();
     assert!(m.contains(&b) && !m.contains(&bad_ptr));
+}
+
+#[test]
+fn a_stream_session_commits_log_segments_and_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let sess = s
+        .open_session(AGENT, SessionKind::Stream, 0, b"database-id-16b!", None, T0)
+        .unwrap();
+    let mut total_pins = Vec::new();
+    for (n, seg) in [(10u32, 1u8), (20, 2)] {
+        let frames: Vec<_> = (n..n + 3).map(chunk).collect();
+        let refs: Vec<&[u8]> = frames.iter().map(|(_, f)| f.as_slice()).collect();
+        s.put_batch(&refs, 0, T0).unwrap();
+        let ids: Vec<ChunkPtr> = frames.iter().map(|(id, _)| *id).collect();
+        s.pin(AGENT, &sess.id, &ids, T0).unwrap();
+        let mut input = commit_input(&ids, sess.id, seg);
+        // A log segment has no root tree.
+        assert!(matches!(
+            s.commit(AGENT, input.clone(), T0 + 5),
+            Err(Error::InvalidCommit(_))
+        ));
+        input.root = None;
+        let meta = s.commit(AGENT, input, T0 + u64::from(seg) * 10).unwrap();
+        assert_eq!(meta.kind, CommitKind::LogSegment);
+        assert_eq!(meta.database_id, b"database-id-16b!");
+        assert_eq!(meta.root, ids[0], "its record stands in for a root");
+        // Only this segment's chunks are its manifest.
+        let mut want = ids.clone();
+        want.sort();
+        assert_eq!(s.manifest(&[seg; 16]).unwrap().unwrap(), want);
+        assert_eq!(
+            s.stats().unwrap().pins,
+            0,
+            "pins reset for the next segment"
+        );
+        // Still open.
+        s.touch_session(AGENT, &sess.id, T0 + 100).unwrap();
+        total_pins.extend(ids);
+    }
+    let list = s.list_snapshots(Some(AGENT)).unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().all(|m| m.kind == CommitKind::LogSegment));
+    // A snapshot cannot leave out its root.
+    let (ids, backup) = upload(&mut s, 40);
+    let mut input = commit_input(&ids, backup, 9);
+    input.root = None;
+    assert!(matches!(
+        s.commit(AGENT, input, T0 + 200),
+        Err(Error::InvalidCommit(_))
+    ));
+    // Survives a restart with its kind.
+    drop(s);
+    let s = open(dir.path());
+    let list = s.list_snapshots(Some(AGENT)).unwrap();
+    assert!(list.iter().all(|m| m.kind == CommitKind::LogSegment));
 }

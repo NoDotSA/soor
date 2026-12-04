@@ -8,7 +8,8 @@ use jiff::tz::TimeZone;
 use soor_core::retention::Policy;
 use soor_core::{ChunkPtr, KeyRing, Kind, MasterKey, seal::CompressionMode};
 use soor_store::store::{
-    CommitInput, RetentionCandidate as Candidate, SessionKind, Store, StoreConfig, kept_snapshots,
+    CommitInput, CommitKind, LOG_MARGIN_MS, RetentionCandidate as Candidate, SessionKind, Store,
+    StoreConfig, kept_snapshots,
 };
 
 const HOUR: u64 = 3_600_000;
@@ -172,7 +173,7 @@ fn commit(s: &mut Store, n: u8, at: u64, policy: Policy) -> [u8; 16] {
             session: sess.id,
             snapshot_id: id,
             snapshot_record: ptr,
-            root: ptr,
+            root: Some(ptr),
             all_chunks: vec![ptr],
             partial: false,
             series_id: SERIES,
@@ -249,4 +250,102 @@ fn an_unknown_time_zone_is_refused() {
         ..StoreConfig::default()
     };
     assert!(Store::open(dir.path(), DR, cfg, MIDNIGHT).is_err());
+}
+
+/// Commits a log segment of `SERIES` on a stream session (its own: the
+/// test jumps days, real streams commit every few seconds).
+fn segment(s: &mut Store, n: u8, at: u64) {
+    let sess = s
+        .open_session(AGENT, SessionKind::Stream, 0, &[n; 16], None, at)
+        .unwrap()
+        .id;
+    let sealed = KeyRing::new(MasterKey::from_bytes([3; 32]))
+        .seal(Kind::Catalogue, &[n; 90], CompressionMode::Never)
+        .unwrap();
+    let ptr: ChunkPtr = sealed.ptr();
+    s.put_batch(&[&sealed.framed], 0, at).unwrap();
+    s.pin(AGENT, &sess, &[ptr], at).unwrap();
+    s.commit(
+        AGENT,
+        CommitInput {
+            session: sess,
+            snapshot_id: [n; 16],
+            snapshot_record: ptr,
+            root: None,
+            all_chunks: vec![ptr],
+            partial: false,
+            series_id: SERIES,
+            retention: None,
+            logical_bytes: 0,
+        },
+        at,
+    )
+    .unwrap();
+}
+
+#[test]
+fn log_is_kept_as_long_as_a_base_backup_needs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path(), true);
+    // Log before any base backup is never deleted.
+    for n in 100..105u8 {
+        segment(&mut s, n, MIDNIGHT + u64::from(n - 100) * HOUR);
+    }
+    assert_eq!(ids(&s).len(), 5);
+    // Base backups weekly, two kept; log every day.
+    let keep2 = only(|p| p.keep_last = 2);
+    let mut seg = 110u8;
+    for week in 1..=3u64 {
+        commit(
+            &mut s,
+            u8::try_from(week).unwrap(),
+            MIDNIGHT + week * 7 * DAY,
+            keep2,
+        );
+        for d in 1..7u64 {
+            segment(&mut s, seg, MIDNIGHT + (week * 7 + d) * DAY);
+            seg += 1;
+        }
+    }
+    let have = ids(&s);
+    // Base backups 2 and 3 kept; 1 pruned by the policy.
+    assert!(have.contains(&2) && have.contains(&3) && !have.contains(&1));
+    // Log from before backup 2 is gone; from backup 2 on it is all there.
+    for n in 100..105u8 {
+        assert!(!have.contains(&n), "early log {n} released");
+    }
+    for n in 110..116u8 {
+        assert!(!have.contains(&n), "week-1 log {n} released");
+    }
+    for n in 116..seg {
+        assert!(
+            have.contains(&n),
+            "log {n} after the oldest kept base backup"
+        );
+    }
+    // Policy never counted segments: they are no snapshots.
+    let kinds: Vec<CommitKind> = s
+        .list_snapshots(Some(AGENT))
+        .unwrap()
+        .iter()
+        .map(|m| m.kind)
+        .collect();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == CommitKind::Snapshot).count(),
+        2
+    );
+}
+
+#[test]
+fn log_just_before_a_base_backup_is_kept_for_clock_differences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path(), true);
+    let keep1 = only(|p| p.keep_last = 1);
+    commit(&mut s, 1, MIDNIGHT + DAY, keep1);
+    let base2 = MIDNIGHT + 2 * DAY;
+    segment(&mut s, 50, base2 - LOG_MARGIN_MS - 1);
+    segment(&mut s, 51, base2 - LOG_MARGIN_MS / 2);
+    commit(&mut s, 2, base2, keep1);
+    let have = ids(&s);
+    assert!(!have.contains(&50) && have.contains(&51), "{have:?}");
 }

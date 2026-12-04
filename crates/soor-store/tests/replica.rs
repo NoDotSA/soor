@@ -33,7 +33,7 @@ fn origin(chunks: &[(ChunkPtr, Vec<u8>)]) -> (Rig, Entry) {
             session: sess.id,
             snapshot_id: [0x42; 16],
             snapshot_record: ptrs[0],
-            root: ptrs[0],
+            root: Some(ptrs[0]),
             all_chunks: ptrs,
             partial: false,
             series_id: [0x5e; 16],
@@ -103,4 +103,52 @@ fn other_entries_announce_nothing() {
         admin_sigs: Vec::new(),
     };
     assert_eq!(announced(&e).unwrap(), None);
+}
+
+#[test]
+fn a_replicated_log_segment_keeps_its_kind_and_database() {
+    let chunks: Vec<_> = (0..3).map(chunk).collect();
+    let key = Arc::new(NodeKey::from_seed(&[0x62; 32]));
+    let rig = Rig::for_node(1, key.node_id());
+    let mut s = rig.open(40_000);
+    s.set_signer(Arc::clone(&key));
+    let frames: Vec<&[u8]> = chunks.iter().map(|(_, f)| f.as_slice()).collect();
+    s.put_batch(&frames, 0, T0).unwrap();
+    let ptrs: Vec<ChunkPtr> = chunks.iter().map(|(p, _)| *p).collect();
+    let sess = s
+        .open_session(AGENT, SessionKind::Stream, 0, &[9; 16], None, T0)
+        .unwrap();
+    s.pin(AGENT, &sess.id, &ptrs, T0).unwrap();
+    s.commit(
+        AGENT,
+        CommitInput {
+            session: sess.id,
+            snapshot_id: [0x43; 16],
+            snapshot_record: ptrs[1],
+            root: None,
+            all_chunks: ptrs.clone(),
+            partial: false,
+            series_id: [0x5e; 16],
+            retention: None,
+            logical_bytes: 3,
+        },
+        T0,
+    )
+    .unwrap();
+    let framed = s.log_entries(&key.node_id(), 0, 10).unwrap();
+    let e = Entry::open(&framed[0]).unwrap().0;
+    let a = announced(&e).unwrap().unwrap();
+    assert_eq!(a.meta.kind, soor_store::store::CommitKind::LogSegment);
+    assert_eq!(a.meta.database_id, [9; 16]);
+    assert_eq!(
+        a.meta.root, ptrs[1],
+        "no root on the wire; the record stands in"
+    );
+
+    let (_r, mut r) = replica();
+    r.put_batch(&frames, 0, T0).unwrap();
+    r.import_snapshot(&a, &ptrs, T0).unwrap();
+    let got = r.list_snapshots(None).unwrap();
+    assert_eq!(got[0].kind, soor_store::store::CommitKind::LogSegment);
+    assert_eq!(got[0].database_id, [9; 16]);
 }

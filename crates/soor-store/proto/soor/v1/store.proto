@@ -46,6 +46,8 @@ message SnapshotMeta {
   bytes series_id = 11;
   RetentionPolicy retention = 12;
   uint64 opened_ms = 13;          // when its upload session opened
+  uint32 kind = 14;               // 0 snapshot, 1 database log segment
+  bytes database_id = 15;         // log segments only
 }
 
 // Last HLC timestamp issued, so the clock never runs backwards on restart.

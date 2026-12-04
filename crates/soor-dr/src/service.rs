@@ -22,7 +22,7 @@ use soor_proto::v1::{
 };
 use soor_proto::{MAX_FRAMED_ON_WIRE, MAX_HAVE_IDS, PROTOCOL_MAX, PROTOCOL_MIN, errors};
 use soor_store::disk::DiskState;
-use soor_store::store::{CommitInput, PutResult, SessionKind, SnapshotMeta, Store};
+use soor_store::store::{CommitInput, CommitKind, PutResult, SessionKind, SnapshotMeta, Store};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::{MetadataMap, MetadataValue};
@@ -582,10 +582,12 @@ fn snapshot_info(m: SnapshotMeta) -> SnapshotInfo {
         priority: u32::from(m.priority),
         committed_at: Some(pb_hlc(m.committed_at)),
         partial: m.partial,
-        root: Some(m.root.into()),
+        root: (m.kind == CommitKind::Snapshot).then(|| m.root.into()),
         logical_bytes: m.logical_bytes,
         series_id: m.series_id.to_vec(),
         retention: Some(m.retention.into()),
+        kind: m.kind.to_wire(),
+        database_id: m.database_id,
     }
 }
 
@@ -902,11 +904,18 @@ impl Backup for Dr {
     ) -> Result<Response<CommitResp>, Status> {
         let agent = self.enrolled(Caller::of(&req)).await?;
         let r = req.into_inner();
+        let snapshot_record = chunk_ptr(r.snapshot_record.as_ref(), "snapshot_record")?;
         let input = CommitInput {
             session: session_of(&r.session_id)?,
             snapshot_id: id16(&r.snapshot_id, "snapshot_id")?,
-            snapshot_record: chunk_ptr(r.snapshot_record.as_ref(), "snapshot_record")?,
-            root: chunk_ptr(r.root.as_ref(), "root")?,
+            snapshot_record,
+            // A database log segment has none (the store checks the
+            // session's kind).
+            root: r
+                .root
+                .as_ref()
+                .map(|_| chunk_ptr(r.root.as_ref(), "root"))
+                .transpose()?,
             all_chunks: chunk_ptrs(&r.all_chunks)?,
             partial: r.partial,
             logical_bytes: r.logical_bytes,

@@ -449,7 +449,16 @@ fn machine(path: Option<&Path>) -> Result<Machine, Error> {
     Ok(Machine { cfg, state, id })
 }
 
+/// The machine's snapshots (database log segments are restored with their
+/// database, not listed here).
 async fn list(dr: &mut Dr) -> Result<Vec<SnapshotInfo>, Error> {
+    list_all(dr)
+        .await
+        .map(|v| v.into_iter().filter(|s| s.kind == 0).collect())
+}
+
+/// Snapshots and database log segments.
+pub(crate) async fn list_all(dr: &mut Dr) -> Result<Vec<SnapshotInfo>, Error> {
     match dr
         .rpc
         .list_snapshots(ListSnapshotsReq { agent: None })

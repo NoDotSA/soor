@@ -137,12 +137,12 @@ message ManifestPart {
 
 message CommitReq {
   reserved 1, 2, 3;                // were ChunkId snapshot_record, root, all_chunks
-  bytes session_id = 4;            // the commit closes the session
+  bytes session_id = 4;            // the commit closes the session (a stream session stays open)
   bytes snapshot_id = 5;           // 16 bytes, same ID as inside the SnapshotRecord
   bool partial = 6;
   uint64 logical_bytes = 7;
   ChunkPtr snapshot_record = 8;    // encrypted SnapshotRecord chunk, uploaded in this session
-  ChunkPtr root = 9;               // root tree chunk
+  ChunkPtr root = 9;               // root tree chunk; none for a log segment (stream session)
   repeated ChunkPtr all_chunks = 10; // added to the staged manifest; together the full chunk list incl. catalogue chunks, which becomes the GC manifest
   bytes series_id = 11;            // 16 bytes: the snapshot group, opaque to the DR
   RetentionPolicy retention = 12;  // the group's policy
@@ -161,6 +161,8 @@ message SnapshotInfo {
   ChunkPtr root = 8;
   bytes series_id = 9;
   RetentionPolicy retention = 10;
+  uint32 kind = 11;                // 0 snapshot, 1 database log segment (no root)
+  bytes database_id = 12;          // log segments only
 }
 message ListSnapshotsResp { repeated SnapshotInfo snapshots = 1; }
 

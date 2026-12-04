@@ -283,6 +283,36 @@ impl KeyRing {
     pub fn open_snapshot_record(&self, framed: &[u8]) -> Result<SnapshotRecord, Error> {
         decode_snapshot_record(&self.open_catalogue(framed)?)
     }
+
+    pub fn seal_wal_segment(&self, w: &pb::WalSegment) -> Result<Sealed, Error> {
+        validate_wal_segment(w)?;
+        self.seal(Kind::Catalogue, &w.encode_to_vec(), CompressionMode::Auto)
+    }
+
+    pub fn open_wal_segment(&self, framed: &[u8]) -> Result<pb::WalSegment, Error> {
+        let w = pb::WalSegment::decode(self.open_catalogue(framed)?.as_slice())
+            .map_err(|_| Error::InvalidCatalogue("malformed WAL segment"))?;
+        validate_wal_segment(&w)?;
+        Ok(w)
+    }
+}
+
+fn validate_wal_segment(w: &pb::WalSegment) -> Result<(), Error> {
+    if w.database_id.len() != 16 || w.segment_id.len() != SNAPSHOT_ID_LEN {
+        return Err(Error::InvalidCatalogue(
+            "database and segment IDs must be 16 bytes",
+        ));
+    }
+    if w.end_lsn < w.start_lsn {
+        return Err(Error::InvalidCatalogue("WAL segment ends before it starts"));
+    }
+    let total: u64 = w.data.iter().map(|r| u64::from(r.plain_len)).sum();
+    if total != w.end_lsn - w.start_lsn {
+        return Err(Error::InvalidCatalogue(
+            "WAL segment data does not cover its LSN range",
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

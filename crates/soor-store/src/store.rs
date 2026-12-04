@@ -158,7 +158,8 @@ pub struct CommitInput {
     pub session: [u8; 16],
     pub snapshot_id: [u8; 16],
     pub snapshot_record: ChunkPtr,
-    pub root: ChunkPtr,
+    /// The root tree; none for a database log segment.
+    pub root: Option<ChunkPtr>,
     pub all_chunks: Vec<ChunkPtr>,
     pub partial: bool,
     pub logical_bytes: u64,
@@ -183,6 +184,37 @@ pub struct SnapshotMeta {
     pub retention: Policy,
     /// When its upload session opened.
     pub opened_ms: u64,
+    /// What was committed: a snapshot, or a database log segment.
+    pub kind: CommitKind,
+    /// The database of a log segment (empty for snapshots).
+    pub database_id: Vec<u8>,
+}
+
+/// A snapshot, or one piece of a database's streamed log (committed on a
+/// stream session, which stays open; it has no root tree, `root` is its
+/// record).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommitKind {
+    #[default]
+    Snapshot,
+    LogSegment,
+}
+
+impl CommitKind {
+    pub fn to_wire(self) -> u32 {
+        match self {
+            Self::Snapshot => 0,
+            Self::LogSegment => 1,
+        }
+    }
+
+    pub fn from_wire(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Snapshot),
+            1 => Some(Self::LogSegment),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -375,6 +407,8 @@ fn to_meta(p: &PbSnapshotMeta) -> Result<SnapshotMeta, Error> {
         series_id: p.series_id.as_slice().try_into().map_err(|_| bad())?,
         retention: p.retention.map(Policy::from).ok_or_else(bad)?,
         opened_ms: p.opened_ms,
+        kind: CommitKind::from_wire(p.kind).ok_or_else(bad)?,
+        database_id: p.database_id.clone(),
     })
 }
 
@@ -423,7 +457,9 @@ pub use legal::LegalReport;
 pub use log::PeerEntry;
 pub use rebuild::{RebuildReport, SweepReport};
 pub use replica::{Announced, announced};
-pub use retention::{Candidate as RetentionCandidate, PendingShrink, kept_snapshots};
+pub use retention::{
+    Candidate as RetentionCandidate, LOG_MARGIN_MS, PendingShrink, kept_snapshots,
+};
 pub use scrub::ScrubReport;
 pub use space::{ALERT_AT_PERCENT, Fill, PAUSE_AT_PERCENT, SpaceProbe};
 
@@ -1462,9 +1498,17 @@ impl Store {
         now_ms: u64,
     ) -> Result<SnapshotMeta, Error> {
         let session = self.touch_session(agent, &input.session, now_ms)?;
-        if session.kind == SessionKind::Stream {
-            return Err(Error::Unsupported("committing database log segments"));
-        }
+        // A stream session commits its database's log piece by piece and
+        // stays open.
+        let stream = session.kind == SessionKind::Stream;
+        let root = match (stream, input.root) {
+            (true, None) => input.snapshot_record,
+            (false, Some(r)) => r,
+            (true, Some(_)) => {
+                return Err(Error::InvalidCommit("a log segment has no root tree"));
+            }
+            (false, None) => return Err(Error::InvalidCommit("a snapshot needs a root tree")),
+        };
         {
             let tx = self.db.begin_read()?;
             if tx.open_table(SNAPSHOTS)?.get(&input.snapshot_id)?.is_some() {
@@ -1472,9 +1516,13 @@ impl Store {
             }
         }
 
-        let opened_ms = self
-            .load_session(&input.session)?
-            .map_or(now_ms, |r| r.created_ms);
+        let record = self.load_session(&input.session)?;
+        let opened_ms = record.as_ref().map_or(now_ms, |r| r.created_ms);
+        let database_id = if stream {
+            record.map(|r| r.database_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let stamp = self.clock.tick(now_ms);
         let meta = SnapshotMeta {
             snapshot_id: input.snapshot_id,
@@ -1482,7 +1530,7 @@ impl Store {
             priority: session.priority,
             committed_at: stamp,
             partial: input.partial,
-            root: input.root,
+            root,
             logical_bytes: input.logical_bytes,
             snapshot_record: input.snapshot_record,
             series_id: input.series_id,
@@ -1490,6 +1538,12 @@ impl Store {
                 .retention
                 .unwrap_or_else(|| Policy::default_for(session.priority)),
             opened_ms,
+            kind: if stream {
+                CommitKind::LogSegment
+            } else {
+                CommitKind::Snapshot
+            },
+            database_id,
         };
         let pb = PbSnapshotMeta {
             snapshot_id: meta.snapshot_id.to_vec(),
@@ -1505,6 +1559,8 @@ impl Store {
             series_id: meta.series_id.to_vec(),
             retention: Some(meta.retention.into()),
             opened_ms,
+            kind: meta.kind.to_wire(),
+            database_id: meta.database_id.clone(),
         };
         // One transaction: anything wrong aborts it and leaves the staged
         // manifest and the session as they were.
@@ -1531,7 +1587,7 @@ impl Store {
                     chunks.insert(&id.key(), loc)?;
                 }
                 has_record |= id == input.snapshot_record;
-                has_root |= id == input.root;
+                has_root |= id == root;
                 manifest.insert(pin_key(&meta.snapshot_id, &id), ())?;
             }
             if missing > 0 {
@@ -1550,7 +1606,16 @@ impl Store {
         }
         tx.open_table(SNAPSHOTS)?
             .insert(&meta.snapshot_id, pb.encode_to_vec().as_slice())?;
-        self.drop_session(&tx, &input.session)?;
+        if stream {
+            // The segment's chunks are its manifest now; the next segment
+            // starts with nothing pinned or staged.
+            tx.open_table(PINS)?
+                .retain_in(prefix_range(&input.session), |_, _| false)?;
+            tx.open_table(STAGED)?
+                .retain_in(prefix_range(&input.session), |_, _| false)?;
+        } else {
+            self.drop_session(&tx, &input.session)?;
+        }
         self.save_clock(&tx)?;
         tx.commit()?;
         self.log_commit(&meta, now_ms)?;

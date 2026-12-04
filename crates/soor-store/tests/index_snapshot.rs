@@ -34,7 +34,7 @@ fn commit(s: &mut Store, snap: u8, ptrs: &[ChunkPtr], at: u64) {
             session: sess.id,
             snapshot_id: [snap; 16],
             snapshot_record: ptrs[0],
-            root: ptrs[0],
+            root: Some(ptrs[0]),
             all_chunks: ptrs.to_vec(),
             partial: false,
             series_id: [snap; 16],

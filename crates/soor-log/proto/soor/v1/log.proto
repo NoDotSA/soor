@@ -221,6 +221,8 @@ message SnapshotCommitted {
   uint64 opened_ms = 13;
   bytes manifest_hash = 14;       // BLAKE3 of the sorted 64-byte chunk keys
   uint64 manifest_chunks = 15;
+  uint32 kind = 16;               // 0 snapshot, 1 database log segment (no root)
+  bytes database_id = 17;         // log segments only
 }
 
 message SnapshotDeleted {
