@@ -271,7 +271,7 @@ impl Admin for AdminService {
         req: Request<ClusterStatusReq>,
     ) -> Result<Response<ClusterStatusResp>, Status> {
         self.check(&req)?;
-        let (cluster_id, members, versions, own, admins, licence) = self
+        let (cluster_id, members, versions, own, admins, licence, verified) = self
             .dr
             .with_store(|s, now| {
                 let c = s.cluster().map_err(store_status)?;
@@ -307,6 +307,21 @@ impl Admin for AdminService {
                         removed: a.removed.is_some(),
                     })
                     .collect();
+                let verified = c
+                    .verified
+                    .iter()
+                    .map(|(a, v)| soor_proto::v1::AgentVerified {
+                        agent: Some(node(a)),
+                        snapshot_id: v.snapshot_id.clone(),
+                        level: v.level,
+                        ok: v.ok,
+                        at_ms: v.at.wall_ms,
+                        test_machine: v.test_machine.clone(),
+                        problem: v.problem.clone(),
+                        files_checked: v.files_checked,
+                        failures: v.failures,
+                    })
+                    .collect::<Vec<_>>();
                 Ok((
                     c.cluster_id.map(|i| i.to_vec()).unwrap_or_default(),
                     members,
@@ -314,6 +329,7 @@ impl Admin for AdminService {
                     own,
                     admins,
                     c.licence,
+                    verified,
                 ))
             })
             .await?;
@@ -343,6 +359,7 @@ impl Admin for AdminService {
                 .as_ref()
                 .map(|l| l.licence.licence_id.clone())
                 .unwrap_or_default(),
+            verified,
         }))
     }
 }

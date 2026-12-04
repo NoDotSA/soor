@@ -423,7 +423,24 @@ pub struct Config {
     pub folders: Vec<Folder>,
     /// Databases whose log is streamed.
     pub databases: Vec<Database>,
+    /// Scheduled restore tests.
+    pub verify: Verify,
 }
+
+/// Restore tests run on a schedule (`[verify]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Verify {
+    /// How often; `None` = never.
+    pub every_ms: Option<u64>,
+    /// Files restored at random (level 2); `None` = all of them (level 3).
+    pub sample: Option<usize>,
+    /// App check run on a full restore.
+    pub hook: Option<String>,
+}
+
+/// By default a weekly sample of 100 files.
+pub const DEFAULT_VERIFY_EVERY_MS: u64 = 7 * 86_400_000;
+pub const DEFAULT_VERIFY_SAMPLE: usize = 100;
 
 /// How chunks travel to and from DRs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -626,6 +643,7 @@ struct RawConfig {
     folder: Vec<Spanned<RawFolder>>,
     #[serde(default)]
     database: Vec<Spanned<RawDatabase>>,
+    verify: Option<Spanned<RawVerify>>,
 }
 
 #[derive(Deserialize)]
@@ -667,6 +685,14 @@ struct RawFolder {
     retention: Option<Spanned<toml::Value>>,
     hooks: Option<Spanned<toml::Value>>,
     snapshot: Option<Spanned<String>>,
+}
+
+#[derive(Deserialize)]
+struct RawVerify {
+    every: Option<Spanned<String>>,
+    sample: Option<Spanned<i64>>,
+    full: Option<Spanned<bool>>,
+    hook: Option<Spanned<String>>,
 }
 
 #[derive(Deserialize)]
@@ -759,6 +785,15 @@ const TOP: &[(&str, Schema)] = &[
         ]),
     ),
     ("folder", Schema::TableArray(FOLDER)),
+    (
+        "verify",
+        Schema::Table(&[
+            ("every", Schema::Leaf),
+            ("sample", Schema::Leaf),
+            ("full", Schema::Leaf),
+            ("hook", Schema::Leaf),
+        ]),
+    ),
     (
         "database",
         Schema::TableArray(&[
@@ -1182,6 +1217,44 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
     }
 
     let databases = parse_databases(&raw.database, &mut d);
+    let mut verify = Verify {
+        every_ms: Some(DEFAULT_VERIFY_EVERY_MS),
+        sample: Some(DEFAULT_VERIFY_SAMPLE),
+        hook: None,
+    };
+    if let Some(v) = &raw.verify {
+        let v = v.get_ref();
+        if let Some(e) = &v.every {
+            verify.every_ms = match e.get_ref().as_str() {
+                "off" => None,
+                other => match parse_duration_ms(other) {
+                    Some(ms) => Some(ms),
+                    None => {
+                        d.err(&e.span(), "verify.every looks like 7d or 24h, or \"off\"");
+                        None
+                    }
+                },
+            };
+        }
+        if let Some(n) = &v.sample {
+            match usize::try_from(*n.get_ref()) {
+                Ok(n) if n >= 1 => verify.sample = Some(n),
+                _ => d.err(&n.span(), "verify.sample must be at least 1"),
+            }
+        }
+        if v.full.as_ref().is_some_and(|f| *f.get_ref()) {
+            verify.sample = None;
+        }
+        if let Some(h) = &v.hook {
+            if verify.sample.is_some() {
+                d.err(
+                    &h.span(),
+                    "verify.hook runs on a full restore: set `full = true`",
+                );
+            }
+            verify.hook = Some(h.get_ref().clone());
+        }
+    }
     let transport = match &raw.transport {
         None => Setting::new(None, Transport::Auto),
         Some(t) => {
@@ -1238,6 +1311,7 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             default_exclusions,
             folders: folders.into_iter().map(|(f, _)| f).collect(),
             databases,
+            verify,
         });
     }
     report

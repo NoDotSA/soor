@@ -87,6 +87,8 @@ service Backup {
   rpc CommitSnapshot(CommitReq) returns (CommitResp);
   rpc ListSnapshots(ListSnapshotsReq) returns (ListSnapshotsResp);
   rpc RestorePrepare(RestorePrepareReq) returns (stream RestoreStatus);
+  // A restore test's result, logged by the DR (RestoreVerified).
+  rpc ReportVerified(VerifiedReport) returns (Ack);
 }
 
 // Upload sessions. kind: 0 = backup, 1 = stream (database logs), 2 = seed.
@@ -184,3 +186,13 @@ message Ack {}
 
 // The DR-to-DR Cluster service (LogFetch, Notify, peer HaveChunks/GetChunks)
 // is added together with the signed log.
+
+message VerifiedReport {
+  bytes snapshot_id = 1;
+  uint32 level = 2;                // 2 sample restore, 3 full restore drill
+  uint64 files_checked = 3;
+  uint64 failures = 4;
+  string test_machine = 5;
+  bool ok = 6;
+  string problem = 7;              // "backup", "test machine" or empty
+}

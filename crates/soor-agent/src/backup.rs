@@ -469,7 +469,7 @@ pub fn snapshot(
     }
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     #[cfg(unix)]
     {
         nix::unistd::gethostname()

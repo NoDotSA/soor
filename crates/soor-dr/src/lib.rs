@@ -908,6 +908,19 @@ fn exec(cli: Cli) -> Result<(), Error> {
                     if a.removed { " (removed)" } else { "" }
                 );
             }
+            for v in &s.verified {
+                println!(
+                    "agent {} last verified at {} ms: level {}, {} ({} files, {} failures) on {}{}",
+                    hex::encode(v.agent.as_ref().map(|n| n.id.clone()).unwrap_or_default()),
+                    v.at_ms,
+                    v.level,
+                    if v.ok { "ok" } else { "FAILED" },
+                    v.files_checked,
+                    v.failures,
+                    v.test_machine,
+                    if v.problem.is_empty() { String::new() } else { format!(" ({})", v.problem) }
+                );
+            }
             println!("software {}", s.software);
             for v in &s.versions {
                 println!(

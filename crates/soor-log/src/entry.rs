@@ -46,6 +46,7 @@ pub mod types {
     pub const REQUEST_CANCELLED: &str = "RequestCancelled";
     pub const REQUEST_OBJECTED: &str = "RequestObjected";
     pub const REQUEST_EXECUTED: &str = "RequestExecuted";
+    pub const RESTORE_VERIFIED: &str = "RestoreVerified";
 
     /// Setting keys (unknown keys are kept and ignored).
     pub mod settings {
@@ -103,6 +104,7 @@ pub mod types {
                 | REQUEST_CANCELLED
                 | REQUEST_OBJECTED
                 | REQUEST_EXECUTED
+                | RESTORE_VERIFIED
         )
     }
 }

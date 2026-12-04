@@ -554,6 +554,17 @@ async fn a_seed_disk_is_imported_and_a_snapshot_comes_back_on_a_disk() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("uploaded 0 chunks (0 bytes)"), "{out}");
 
+    // A restore test is logged: the cluster knows when it last passed.
+    let c = cfg0.clone();
+    let (code, out) =
+        tokio::task::spawn_blocking(move || soor(&["verify", "--sample", "5", "--config", &c], ""))
+            .await
+            .unwrap();
+    assert_eq!(code, 0, "{out}");
+    let st = dr.admin().await.status().await.unwrap();
+    assert_eq!(st.verified.len(), 1, "{st:?}");
+    assert!(st.verified[0].ok && st.verified[0].level == 2);
+
     // Bulk restore: the DR writes the snapshot to a disk; the agent
     // restores from it without a DR.
     let snap = dr

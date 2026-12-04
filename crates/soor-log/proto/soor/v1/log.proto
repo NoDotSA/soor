@@ -249,3 +249,16 @@ message IndexSnapshot {
   uint64 seq = 2;                 // the index snapshot's own sequence number
   uint64 covered_until_ms = 3;
 }
+
+// A restore test's result (levels 2 and 3), written by the DR the agent
+// reported it to: the cluster knows when each machine was last verified.
+message RestoreVerified {
+  NodeId agent = 1;
+  bytes snapshot_id = 2;
+  uint32 level = 3;               // 2 sample restore, 3 full restore drill
+  uint64 files_checked = 4;
+  uint64 failures = 5;
+  string test_machine = 6;        // host name of the machine that restored
+  bool ok = 7;
+  string problem = 8;             // "backup", "test machine" or empty
+}

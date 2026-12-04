@@ -1180,6 +1180,36 @@ impl Backup for Dr {
         }))
     }
 
+    async fn report_verified(
+        &self,
+        req: Request<soor_proto::v1::VerifiedReport>,
+    ) -> Result<Response<Ack>, Status> {
+        let agent = self.enrolled(Caller::of(&req)).await?;
+        let r = req.into_inner();
+        let entry = soor_log::pb::RestoreVerified {
+            agent: Some(PbNodeId { id: agent.to_vec() }),
+            snapshot_id: r.snapshot_id,
+            level: r.level,
+            files_checked: r.files_checked,
+            failures: r.failures,
+            test_machine: r.test_machine,
+            ok: r.ok,
+            problem: r.problem,
+        };
+        self.with_store(move |s, now| {
+            s.append_log(
+                soor_log::entry::types::RESTORE_VERIFIED,
+                prost::Message::encode_to_vec(&entry),
+                now,
+            )
+            .map(drop)
+            .map_err(store_status)
+        })
+        .await?;
+        self.announce();
+        Ok(Response::new(Ack {}))
+    }
+
     type RestorePrepareStream = ReceiverStream<Result<RestoreStatus, Status>>;
 
     async fn restore_prepare(

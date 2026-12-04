@@ -23,6 +23,7 @@ pub mod setup;
 pub mod state;
 #[cfg(windows)]
 pub mod usn;
+pub mod verify;
 #[cfg(windows)]
 pub mod vss;
 

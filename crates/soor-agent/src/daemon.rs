@@ -75,6 +75,9 @@ pub async fn run(
     for (priority, schedules) in groups {
         tasks.spawn(group_loop(Arc::clone(&shared), priority, schedules));
     }
+    if shared.cfg.verify.every_ms.is_some() {
+        tasks.spawn(verify_loop(Arc::clone(&shared)));
+    }
     for i in 0..shared.cfg.databases.len() {
         let base_due = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tasks.spawn(stream_loop(Arc::clone(&shared), i, Arc::clone(&base_due)));
@@ -304,5 +307,63 @@ async fn base_loop(
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
         }
+    }
+}
+
+/// When the last restore test ran (state file `last-verify`, ms).
+fn last_verify(sh: &Shared) -> u64 {
+    std::fs::read_to_string(sh.state.path().join("last-verify"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Restore tests on the configured schedule. A test runs on its own
+/// thread (it restores files) and never stops the agent.
+async fn verify_loop(sh: Arc<Shared>) -> Result<(), Error> {
+    let Some(every) = sh.cfg.verify.every_ms else {
+        return Ok(());
+    };
+    // The first test comes one interval after the agent first ran.
+    if last_verify(&sh) == 0 {
+        let _ = std::fs::write(
+            sh.state.path().join("last-verify"),
+            client::now_ms().to_string(),
+        );
+    }
+    loop {
+        sleep_until(last_verify(&sh).saturating_add(every)).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let s2 = Arc::clone(&sh);
+        std::thread::spawn(move || {
+            let o = crate::verify::Options {
+                snapshot: "latest".into(),
+                priority: None,
+                sample: s2.cfg.verify.sample,
+                hook: s2.cfg.verify.hook.clone(),
+            };
+            let _ = tx.send(crate::verify::run(
+                &s2.cfg,
+                &s2.state,
+                &o,
+                &mut std::io::sink(),
+            ));
+        });
+        match rx.await {
+            Ok(Ok(v)) if v.ok => tracing::info!(
+                level = v.level,
+                files = v.files_checked,
+                "restore test passed"
+            ),
+            Ok(Ok(v)) => {
+                tracing::error!(level = v.level, failures = v.failures, problem = %v.problem, "alert: restore test failed")
+            }
+            Ok(Err(e)) => tracing::error!(error = %e, "alert: restore test could not run"),
+            Err(_) => tracing::error!("alert: restore test stopped"),
+        }
+        let _ = std::fs::write(
+            sh.state.path().join("last-verify"),
+            client::now_ms().to_string(),
+        );
     }
 }

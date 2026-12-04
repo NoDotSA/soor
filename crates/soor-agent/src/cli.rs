@@ -163,6 +163,30 @@ enum Cmd {
         #[command(subcommand)]
         cmd: KeyCmd,
     },
+    /// Test that a snapshot restores: a random sample of files (or all,
+    /// `--full`) restored into a temporary folder and checked, then wiped.
+    /// The result is logged by the DR.
+    Verify {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Snapshot ID (or a unique prefix), or `latest`.
+        #[arg(long, default_value = "latest")]
+        snapshot: String,
+        /// With `latest`: the newest snapshot of this priority group.
+        #[arg(long)]
+        priority: Option<String>,
+        /// How many files to restore, chosen at random.
+        #[arg(long, default_value_t = crate::config::DEFAULT_VERIFY_SAMPLE)]
+        sample: usize,
+        /// Restore everything (a restore drill).
+        #[arg(long)]
+        full: bool,
+        /// With `--full`: run this on the restored folder (in
+        /// `SOOR_VERIFY_DIR`); it must succeed, e.g. start a database and
+        /// query it.
+        #[arg(long, requires = "full")]
+        hook: Option<String>,
+    },
     /// Seeding: write the first backup to a portable disk to carry to a DR.
     Seed {
         #[command(subcommand)]
@@ -301,6 +325,51 @@ where
         }
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
         Cmd::Key { cmd } => finish(key(cmd, out)),
+        Cmd::Verify {
+            config,
+            snapshot,
+            priority,
+            sample,
+            full,
+            hook,
+        } => {
+            let r = (|| {
+                let m = machine(config.as_deref())?;
+                let o = crate::verify::Options {
+                    snapshot,
+                    priority: priority.as_deref().map(parse_priority).transpose()?,
+                    sample: (!full).then_some(sample),
+                    hook,
+                };
+                crate::verify::run(&m.cfg, &m.state, &o, out)
+            })();
+            match r {
+                Ok(v) => {
+                    let _ = writeln!(
+                        out,
+                        "level {} restore test of snapshot {}: {} ({} files checked, {} failed){}",
+                        v.level,
+                        hex::encode(&v.snapshot_id),
+                        if v.ok { "ok" } else { "FAILED" },
+                        v.files_checked,
+                        v.failures,
+                        if v.problem.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; problem: {}", v.problem)
+                        }
+                    );
+                    for d in v.details.iter().take(20) {
+                        let _ = writeln!(out, "  {d}");
+                    }
+                    i32::from(!v.ok)
+                }
+                Err(e) => {
+                    eprintln!("soor: {e}");
+                    1
+                }
+            }
+        }
         Cmd::Seed {
             cmd: SeedCmd::Export { config, to },
         } => finish(seed_export(config.as_deref(), &to, out)),
@@ -589,7 +658,7 @@ fn machine(path: Option<&Path>) -> Result<Machine, Error> {
 
 /// The machine's snapshots (database log segments are restored with their
 /// database, not listed here).
-async fn list(dr: &mut Dr) -> Result<Vec<SnapshotInfo>, Error> {
+pub(crate) async fn list(dr: &mut Dr) -> Result<Vec<SnapshotInfo>, Error> {
     list_all(dr)
         .await
         .map(|v| v.into_iter().filter(|s| s.kind == 0).collect())
@@ -660,7 +729,11 @@ fn parse_priority(s: &str) -> Result<u32, Error> {
     }
 }
 
-fn pick(list: &[SnapshotInfo], which: &str, priority: Option<u32>) -> Result<SnapshotInfo, Error> {
+pub(crate) fn pick(
+    list: &[SnapshotInfo],
+    which: &str,
+    priority: Option<u32>,
+) -> Result<SnapshotInfo, Error> {
     if which == "latest" {
         return list
             .iter()
@@ -683,8 +756,8 @@ fn pick(list: &[SnapshotInfo], which: &str, priority: Option<u32>) -> Result<Sna
 
 /// Returns `Ok(false)` when some files failed or the user declined.
 /// The DRs a restore reads from, holding the snapshot.
-struct Restoring {
-    fetch: restore::Fetcher,
+pub(crate) struct Restoring {
+    pub(crate) fetch: restore::Fetcher,
     held: Vec<crate::client::Backup>,
     snapshot: Vec<u8>,
     renew: tokio::task::JoinHandle<()>,
@@ -702,7 +775,7 @@ impl Restoring {
     }
 
     /// Ends the holds.
-    fn finish(self, rt: &tokio::runtime::Runtime) {
+    pub(crate) fn finish(self, rt: &tokio::runtime::Runtime) {
         self.renew.abort();
         for mut rpc in self.held {
             let req = soor_proto::v1::RestorePrepareReq {
@@ -766,20 +839,21 @@ async fn prepare_on(
 
 /// Connects to every reachable DR (`first` is connected already), puts each
 /// in restore mode for the snapshot, and reads from those that have it.
-fn restore_sources(
+pub(crate) fn restore_sources(
     rt: &tokio::runtime::Runtime,
-    m: &Machine,
+    cfg: &Config,
+    id: &crate::client::Identity,
     first: Dr,
     snapshot: &[u8],
     out: &mut dyn Write,
 ) -> Result<Restoring, Error> {
     let out = std::sync::Mutex::new(out);
     let mut drs = vec![first];
-    for a in &m.cfg.drs {
+    for a in &cfg.drs {
         if drs.iter().any(|d| &d.address == a) {
             continue;
         }
-        if let Ok(d) = rt.block_on(Dr::connect(a, &m.id)) {
+        if let Ok(d) = rt.block_on(Dr::connect(a, id)) {
             drs.push(d);
         }
     }
@@ -791,7 +865,7 @@ fn restore_sources(
             continue;
         }
         held.push(d.rpc.clone());
-        let lane = restore_lane(rt, &mut d, &m.cfg);
+        let lane = restore_lane(rt, &mut d, cfg);
         sources.push(restore::Source::new(address, d.rpc.clone(), lane));
     }
     if sources.is_empty() {
@@ -827,7 +901,7 @@ fn restore_sources(
 
 /// The data lane for a restore, when the DR offers one and the
 /// configuration allows it (a handshake tells its port).
-fn restore_lane(
+pub(crate) fn restore_lane(
     rt: &tokio::runtime::Runtime,
     dr: &mut Dr,
     cfg: &config::Config,
@@ -932,7 +1006,7 @@ fn restore_cmd(
             let snap = pick(&rt.block_on(list(&mut dr))?, &a.snapshot, priority)?;
             // Every reachable DR that has the snapshot ready serves part of
             // it, each holding it until the restore is done.
-            let restoring = restore_sources(&rt, &m, dr, &snap.snapshot_id, out)?;
+            let restoring = restore_sources(&rt, &m.cfg, &m.id, dr, &snap.snapshot_id, out)?;
             (snap, restoring)
         }
     };

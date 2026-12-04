@@ -56,6 +56,19 @@ pub struct Admin {
     pub removed: Option<Hlc>,
 }
 
+/// A restore test's result, as a DR logged it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    pub snapshot_id: Vec<u8>,
+    pub level: u32,
+    pub ok: bool,
+    pub at: Hlc,
+    pub files_checked: u64,
+    pub failures: u64,
+    pub test_machine: String,
+    pub problem: String,
+}
+
 /// The cluster as the control entries describe it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cluster {
@@ -84,6 +97,8 @@ pub struct Cluster {
     pub settings: BTreeMap<String, String>,
     /// Snapshots admins deleted, and when.
     pub deletions: BTreeMap<[u8; 16], Hlc>,
+    /// The latest restore test of each agent.
+    pub verified: BTreeMap<[u8; 32], Verified>,
     /// Retention shrinks admins approved, by (agent, series).
     pub retention_approvals:
         BTreeMap<([u8; 32], [u8; 16]), soor_core::catalogue::pb::RetentionPolicy>,
@@ -1090,6 +1105,28 @@ impl Cluster {
                 } else {
                     self.quorum = None;
                 }
+                Ok(())
+            }
+            types::RESTORE_VERIFIED => {
+                if !self.is_member(&e.dr_id) {
+                    return Err(Refused::NotAMember);
+                }
+                let v = pb::RestoreVerified::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let agent = node_of(v.agent.as_ref())?;
+                self.verified.insert(
+                    agent,
+                    Verified {
+                        snapshot_id: v.snapshot_id,
+                        level: v.level,
+                        ok: v.ok,
+                        at: e.hlc,
+                        files_checked: v.files_checked,
+                        failures: v.failures,
+                        test_machine: v.test_machine,
+                        problem: v.problem,
+                    },
+                );
                 Ok(())
             }
             _ => Ok(()),

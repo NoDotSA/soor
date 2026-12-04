@@ -90,6 +90,9 @@ pub struct Report {
     pub untranslated: Vec<PathBuf>,
     /// Owners as mapped: "ali (1001) -> ali (1004)".
     pub owners: std::collections::BTreeSet<String>,
+    /// Of the failures, those of this machine (writing, disk space) rather
+    /// than of the backup (missing or damaged data).
+    pub failed_here: u64,
 }
 
 /// Where chunks are read from: a DR (gRPC, and its data lane while it
@@ -492,6 +495,9 @@ impl Restorer<'_> {
                 )),
             };
             if let Err(e) = res {
+                if matches!(e, Error::Io(..) | Error::Permissions(..)) {
+                    r.failed_here += 1;
+                }
                 r.failed.push((it.dest.clone(), e.to_string()));
             }
         }

@@ -170,6 +170,7 @@ message ClusterStatusResp {
   int64 licence_expires_ms = 11;
   bool licence_released = 12;
   bytes licence_id = 13;
+  repeated AgentVerified verified = 14; // each agent's latest restore test
 }
 message AdminInfo { bytes admin_id = 1; string name = 2; bool removed = 3; }
 // The release a peer or agent last reported, and since when it runs it.
@@ -179,4 +180,16 @@ message SeenVersion {
   string software = 3;
   uint64 since_ms = 4;             // first seen with this release
   uint64 seen_ms = 5;              // last seen
+}
+
+message AgentVerified {
+  NodeId agent = 1;
+  bytes snapshot_id = 2;
+  uint32 level = 3;
+  bool ok = 4;
+  uint64 at_ms = 5;
+  string test_machine = 6;
+  string problem = 7;
+  uint64 files_checked = 8;
+  uint64 failures = 9;
 }

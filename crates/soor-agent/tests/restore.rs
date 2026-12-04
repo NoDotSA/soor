@@ -793,3 +793,43 @@ fn setuid_is_dropped_when_the_owner_changes() {
         0o4755
     );
 }
+
+#[test]
+fn a_restore_test_checks_a_sample_and_wipes_it() {
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    for i in 0..30 {
+        a.write(&format!("f{i}.bin"), &noise(20_000, i));
+    }
+    a.backup();
+    let before: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("soor-verify-"))
+        .map(|e| e.file_name())
+        .collect();
+    let (code, out) = a.soor(&["verify", "--sample", "10"], "");
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("level 2 restore test") && out.contains(": ok (10 files checked, 0 failed)"),
+        "{out}"
+    );
+    let (code, out) = a.soor(&["verify", "--full"], "");
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("level 3") && out.contains("30 files checked"),
+        "{out}"
+    );
+    // Nothing left behind.
+    let after: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("soor-verify-"))
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(before, after);
+    // A failing app check fails the test.
+    let (code, out) = a.soor(&["verify", "--full", "--hook", "exit 3"], "");
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("problem: app check"), "{out}");
+}
