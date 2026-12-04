@@ -442,3 +442,38 @@ fn a_successor_takes_over_the_snapshots_and_series_of_the_old_machine() {
     let (code, _) = old.run(&["snapshots"]);
     assert_ne!(code, 0);
 }
+
+#[test]
+fn the_data_lane_runs_over_quic_with_the_agents_certificate() {
+    let c = Cluster::start();
+    let a = Agent::new(&c, &c.fingerprint());
+    a.init();
+    let typed = a.enroll();
+    let found = c.pending(&typed).unwrap();
+    c.submit(types::AGENT_APPROVED, found[0].clone(), "");
+    let (code, out) = a.run(&["enroll", "--no-wait"]);
+    assert_eq!(code, 0, "{out}");
+    let cfg = std::fs::read_to_string(a.cfg()).unwrap();
+    std::fs::write(
+        a.cfg(),
+        format!("transport = \"quic\"\nlane_streams = 3\n{cfg}"),
+    )
+    .unwrap();
+    std::fs::write(a.dir.path().join("src/big.bin"), vec![7u8; 3_000_000]).unwrap();
+    let before = c.dr.lane_chunks();
+    let (code, out) = a.run(&["backup"]);
+    assert_eq!(code, 0, "{out}");
+    let after = c.dr.lane_chunks();
+    assert!(after.0 > before.0, "chunks went over QUIC");
+    let target = tempfile::tempdir().unwrap();
+    let (code, out) = a.run(&[
+        "restore",
+        "--snapshot",
+        "latest",
+        "--target",
+        target.path().to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("0 failed"), "{out}");
+    assert!(c.dr.lane_chunks().1 > after.1, "and came back over it");
+}

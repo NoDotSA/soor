@@ -25,6 +25,7 @@ postgres-protocol = "=0.6.13"
 bytes = "=1.12.2"
 fallible-iterator = "=0.2.0"
 prost = "=0.14.6"
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 redb = "=5.0.0"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -66,3 +67,7 @@ nix = { version = "=0.32.0", features = ["user"] }
 [[bin]]
 name = "soor"
 path = "src/main.rs"
+
+[[bench]]
+name = "lane"
+harness = false

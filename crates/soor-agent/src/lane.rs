@@ -48,6 +48,8 @@ pub struct Lane {
     streams: Vec<Option<Stream>>,
     addr: String,
     sec: Security,
+    /// QUIC: the endpoint and connection the streams belong to.
+    quic: Option<(quinn::Endpoint, quinn::Connection)>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -171,7 +173,61 @@ impl Lane {
             streams,
             addr: addr.to_owned(),
             sec: sec.clone(),
+            quic: None,
         })
+    }
+
+    /// Opens `n` streams on one QUIC connection to `addr`.
+    pub async fn connect_quic(addr: &str, sec: &Security, n: usize) -> Result<Self, String> {
+        let Security::Tls(cfg) = sec else {
+            return Err(err("QUIC needs TLS"));
+        };
+        let target = tokio::net::lookup_host(addr)
+            .await
+            .map_err(err)?
+            .next()
+            .ok_or_else(|| err("no address"))?;
+        let local: std::net::SocketAddr = if target.is_ipv6() {
+            "[::]:0".parse().map_err(err)?
+        } else {
+            "0.0.0.0:0".parse().map_err(err)?
+        };
+        let crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from((**cfg).clone()).map_err(err)?;
+        let mut cc = quinn::ClientConfig::new(Arc::new(crypto));
+        cc.transport_config(Arc::new(quic_transport()));
+        let mut ep = quinn::Endpoint::client(local).map_err(err)?;
+        ep.set_default_client_config(cc);
+        let conn = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ep.connect(target, "soor-dr").map_err(err)?,
+        )
+        .await
+        .map_err(|_| err("QUIC connect timed out"))?
+        .map_err(err)?;
+        let mut streams = Vec::new();
+        for _ in 0..n.max(1) {
+            let (send, recv) = conn.open_bi().await.map_err(err)?;
+            let io: Box<dyn Io> = Box::new(tokio::io::join(recv, send));
+            let (r, w) = tokio::io::split(io);
+            streams.push(Some(Stream {
+                r: BufReader::with_capacity(1 << 20, r),
+                w: BufWriter::with_capacity(1 << 20, w),
+                kernel: false,
+                sent: 0,
+            }));
+        }
+        Ok(Self {
+            streams,
+            addr: addr.to_owned(),
+            sec: sec.clone(),
+            quic: Some((ep, conn)),
+        })
+    }
+
+    /// Whether this lane runs over QUIC.
+    pub fn is_quic(&self) -> bool {
+        self.quic.is_some()
     }
 
     /// Streams, and how many run on kernel TLS.
@@ -198,11 +254,12 @@ impl Lane {
             if part.is_empty() {
                 continue;
             }
-            if self
-                .streams
-                .get(i)
-                .and_then(Option::as_ref)
-                .is_some_and(|s| s.sent > STREAM_BYTES)
+            if self.quic.is_none()
+                && self
+                    .streams
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|s| s.sent > STREAM_BYTES)
             {
                 let fresh = open(&self.addr, &self.sec).await?;
                 if let Some(slot) = self.streams.get_mut(i) {
@@ -278,4 +335,16 @@ impl Lane {
         }
         Ok(out)
     }
+}
+
+/// QUIC flow-control windows for bulk transfer (as the DR's).
+fn quic_transport() -> quinn::TransportConfig {
+    let mut t = quinn::TransportConfig::default();
+    t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(0));
+    t.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    t.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
+    t.receive_window(quinn::VarInt::from_u32(256 << 20));
+    t.send_window(256 << 20);
+    t.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    t
 }

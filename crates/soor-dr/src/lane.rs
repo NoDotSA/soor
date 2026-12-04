@@ -84,12 +84,20 @@ async fn connection(dr: Dr, tcp: TcpStream, sec: Security) -> Result<(), String>
             return Err(s.message().to_owned());
         }
     };
+    serve_io(dr, agent, io, true).await
+}
+
+/// Serves frames on one stream: a TCP connection (which says `READY`
+/// first) or a QUIC stream (which starts with the client's frames).
+async fn serve_io(dr: Dr, agent: [u8; 32], io: Box<dyn Io>, ready: bool) -> Result<(), String> {
     let (r, w) = tokio::io::split(io);
     let mut w = BufWriter::new(w);
-    lane::write(&mut w, &Frame::new(Type::Ready, [0; 16], Vec::new()))
-        .await
-        .map_err(|e| e.to_string())?;
-    w.flush().await.map_err(|e| e.to_string())?;
+    if ready {
+        lane::write(&mut w, &Frame::new(Type::Ready, [0; 16], Vec::new()))
+            .await
+            .map_err(|e| e.to_string())?;
+        w.flush().await.map_err(|e| e.to_string())?;
+    }
     // Frames are read ahead so PUTs can be stored in batches.
     let (tx, mut rx) = mpsc::channel::<Frame>(lane::WINDOW_CHUNKS * 2);
     let reader = tokio::spawn(async move {
@@ -263,5 +271,65 @@ async fn serve_frames<W: AsyncWrite + Unpin>(
             }
             _ => return Err("unexpected frame".into()),
         }
+    }
+}
+
+/// QUIC flow-control windows for bulk transfer.
+pub fn quic_transport() -> quinn::TransportConfig {
+    let mut t = quinn::TransportConfig::default();
+    t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(64));
+    t.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    t.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
+    t.receive_window(quinn::VarInt::from_u32(256 << 20));
+    t.send_window(256 << 20);
+    t.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    t
+}
+
+/// A QUIC endpoint for the data lane on `addr` (UDP), with the node's
+/// certificates.
+pub fn quic_endpoint(
+    cfg: rustls::ServerConfig,
+    addr: std::net::SocketAddr,
+) -> Result<quinn::Endpoint, String> {
+    let crypto =
+        quinn::crypto::rustls::QuicServerConfig::try_from(cfg).map_err(|e| e.to_string())?;
+    let mut sc = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    sc.transport_config(Arc::new(quic_transport()));
+    quinn::Endpoint::server(sc, addr).map_err(|e| e.to_string())
+}
+
+/// Serves the data lane over QUIC: each bidirectional stream works like one
+/// TCP connection.
+pub async fn serve_quic(dr: Dr, endpoint: quinn::Endpoint) {
+    while let Some(incoming) = endpoint.accept().await {
+        let dr = dr.clone();
+        tokio::spawn(async move {
+            let Ok(conn) = incoming.await else { return };
+            let chain: Vec<Vec<u8>> = conn
+                .peer_identity()
+                .and_then(|i| {
+                    i.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                        .ok()
+                })
+                .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
+                .unwrap_or_default();
+            let agent = match dr.enrolled(Caller::Tls(chain)).await {
+                Ok(a) => a,
+                Err(s) => {
+                    conn.close(quinn::VarInt::from_u32(1), s.message().as_bytes());
+                    return;
+                }
+            };
+            while let Ok((send, recv)) = conn.accept_bi().await {
+                let dr = dr.clone();
+                tokio::spawn(async move {
+                    let io: Box<dyn Io> = Box::new(tokio::io::join(recv, send));
+                    if let Err(e) = serve_io(dr, agent, io, false).await {
+                        tracing::debug!(error = %e, "data lane stream ended");
+                    }
+                });
+            }
+        });
     }
 }

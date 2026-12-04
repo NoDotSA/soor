@@ -624,7 +624,7 @@ fn restore_lane(
     }
     rt.block_on(async {
         dr.handshake(crate::client::now_ms()).await.ok()?;
-        dr.open_lane(cfg.lane_streams).await
+        dr.open_lane(cfg.lane_streams, cfg.transport.value).await
     })
 }
 

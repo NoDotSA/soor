@@ -171,8 +171,29 @@ pub async fn serve_all(
                 )),
                 None => lane::Security::InsecureDev,
             };
-            let _ = dr.lane.set((port, soor_proto::lane::TRANSPORT_TCP));
-            Some(tokio::spawn(lane::serve(dr.clone(), data, sec)))
+            // QUIC on the same port (UDP), with TLS only.
+            let mut transports = soor_proto::lane::TRANSPORT_TCP;
+            let quic = match (&slot, data.local_addr()) {
+                (Some(slot), Ok(addr)) => soor_auth::tls::lane_server_config(Arc::clone(slot))
+                    .map_err(|e| e.to_string())
+                    .and_then(|c| lane::quic_endpoint(c, addr)),
+                _ => Err("no TLS".to_owned()),
+            };
+            let quic = match quic {
+                Ok(ep) => {
+                    transports |= soor_proto::lane::TRANSPORT_QUIC;
+                    Some(tokio::spawn(lane::serve_quic(dr.clone(), ep)))
+                }
+                Err(e) => {
+                    if slot.is_some() {
+                        tracing::warn!(error = %e, "data lane: no QUIC");
+                    }
+                    None
+                }
+            };
+            let _ = dr.lane.set((port, transports));
+            let tcp = tokio::spawn(lane::serve(dr.clone(), data, sec));
+            Some((tcp, quic))
         }
         None => None,
     };
@@ -197,9 +218,11 @@ pub async fn serve_all(
             .await
     };
     let _ = stop_tx.send(true);
-    if let Some(l) = lane {
-        l.abort();
-        let _ = l.await;
+    if let Some((tcp, quic)) = lane {
+        for t in std::iter::once(tcp).chain(quic) {
+            t.abort();
+            let _ = t.await;
+        }
     }
     for task in [peers, admin].into_iter().flatten() {
         match task.await {

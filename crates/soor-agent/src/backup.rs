@@ -644,7 +644,10 @@ impl Run<'_> {
         use crate::config::Transport;
         match self.cfg.transport.value {
             Transport::Grpc => None,
-            _ => dr.open_lane(self.cfg.lane_streams).await,
+            _ => {
+                dr.open_lane(self.cfg.lane_streams, self.cfg.transport.value)
+                    .await
+            }
         }
     }
 

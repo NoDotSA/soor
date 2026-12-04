@@ -191,6 +191,8 @@ pub struct Dr {
     lane_sec: Option<crate::lane::Security>,
     /// The DR's data lane port, from the handshake (`None`: it has none).
     pub lane_port: Option<u16>,
+    /// The transports it offers there (`soor_proto::lane::TRANSPORT_*`).
+    pub lane_transports: u32,
 }
 
 /// The data lane's security for an identity: the same certificates as the
@@ -239,6 +241,7 @@ impl Dr {
             state: id.state.clone(),
             lane_sec: lane_security(id),
             lane_port: None,
+            lane_transports: 0,
         })
     }
 
@@ -285,10 +288,8 @@ impl Dr {
             Ok(r) => r.into_inner(),
             Err(s) => return Err(self.status(s)),
         };
-        self.lane_port = (r.data_transports & soor_proto::lane::TRANSPORT_TCP != 0)
-            .then(|| u16::try_from(r.data_port).ok())
-            .flatten()
-            .filter(|p| *p != 0);
+        self.lane_port = u16::try_from(r.data_port).ok().filter(|p| *p != 0);
+        self.lane_transports = r.data_transports;
         // Remember removed DRs, so they are refused from now on.
         let removed: Vec<[u8; 32]> = r
             .removed_drs
@@ -319,7 +320,13 @@ pub fn now_ms() -> u64 {
 impl Dr {
     /// Opens the data lane to this DR with `streams` parallel streams, if
     /// it has one; `None` (gRPC is used) when it cannot be reached.
-    pub async fn open_lane(&self, streams: usize) -> Option<crate::lane::Lane> {
+    pub async fn open_lane(
+        &self,
+        streams: usize,
+        transport: crate::config::Transport,
+    ) -> Option<crate::lane::Lane> {
+        use crate::config::Transport;
+        use soor_proto::lane::{TRANSPORT_QUIC, TRANSPORT_TCP};
         let (Some(port), Some(sec)) = (self.lane_port, self.lane_sec.as_ref()) else {
             return None;
         };
@@ -328,16 +335,36 @@ impl Dr {
             None => self.address.as_str(),
         };
         let addr = format!("{host}:{port}");
-        match crate::lane::Lane::connect(&addr, sec, streams).await {
-            Ok(l) => {
-                let (n, kernel) = l.streams();
-                tracing::debug!(%addr, streams = n, kernel_tls = kernel, "data lane open");
-                Some(l)
+        let tcp = self.lane_transports & TRANSPORT_TCP != 0;
+        let quic = self.lane_transports & TRANSPORT_QUIC != 0;
+        // TCP (kernel TLS) first unless QUIC is asked for; the other one
+        // when the first cannot be reached.
+        let order: Vec<bool> = match transport {
+            Transport::Grpc => return None,
+            Transport::Quic => vec![true],
+            Transport::Tcp => vec![false],
+            Transport::Auto => vec![false, true],
+        };
+        let mut last = String::from("not offered by the DR");
+        for use_quic in order {
+            if (use_quic && !quic) || (!use_quic && !tcp) {
+                continue;
             }
-            Err(e) => {
-                tracing::warn!(%addr, error = %e, "data lane unavailable; using gRPC");
-                None
+            let r = if use_quic {
+                crate::lane::Lane::connect_quic(&addr, sec, streams).await
+            } else {
+                crate::lane::Lane::connect(&addr, sec, streams).await
+            };
+            match r {
+                Ok(l) => {
+                    let (n, kernel) = l.streams();
+                    tracing::debug!(%addr, streams = n, quic = use_quic, kernel_tls = kernel, "data lane open");
+                    return Some(l);
+                }
+                Err(e) => last = e,
             }
         }
+        tracing::warn!(%addr, error = %last, "data lane unavailable; using gRPC");
+        None
     }
 }
