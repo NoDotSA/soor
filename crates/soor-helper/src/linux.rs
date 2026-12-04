@@ -4,10 +4,11 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use soor_helper::hooks::{self, Hook};
 use soor_helper::journal::Journal;
 use soor_helper::mountinfo::{self, Mount};
 use soor_helper::scope::{self, Scope};
@@ -16,7 +17,8 @@ use soor_helper::sys;
 
 const USAGE: &str = "usage:
   soor-helper journal  --config FILE [--socket PATH] [--allow-user USER]
-  soor-helper snapshot --config FILE [--socket PATH] [--allow-user USER] [--mount-dir DIR]";
+  soor-helper snapshot --config FILE [--socket PATH] [--allow-user USER] [--mount-dir DIR]
+  soor-helper hook     --config FILE [--socket PATH] [--allow-user USER] [--run-dir DIR]";
 
 struct Args {
     role: String,
@@ -24,6 +26,7 @@ struct Args {
     socket: Option<PathBuf>,
     allow: Option<u32>,
     mount_dir: PathBuf,
+    run_dir: PathBuf,
 }
 
 /// A user name or number from /etc/passwd.
@@ -46,6 +49,7 @@ fn args() -> Result<Args, String> {
     let mut socket = None;
     let mut allow = None;
     let mut mount_dir = PathBuf::from("/run/soor/snapshots");
+    let mut run_dir = PathBuf::from("/run/soor/hooks");
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{a} needs a value"));
         match a.as_str() {
@@ -56,6 +60,7 @@ fn args() -> Result<Args, String> {
                 allow = Some(uid_of(&u).ok_or_else(|| format!("unknown user {u}"))?);
             }
             "--mount-dir" => mount_dir = PathBuf::from(val()?),
+            "--run-dir" => run_dir = PathBuf::from(val()?),
             _ => return Err(format!("unknown argument {a}\n{USAGE}")),
         }
     }
@@ -65,6 +70,7 @@ fn args() -> Result<Args, String> {
         socket,
         allow,
         mount_dir,
+        run_dir,
     })
 }
 
@@ -93,7 +99,8 @@ pub fn main() -> ExitCode {
     };
     let r = match a.role.as_str() {
         "journal" => journal(&a, scope),
-        "snapshot" => snapshots(&a, &scope),
+        "snapshot" => connections(&a, &scope, Role::Snapshot),
+        "hook" => connections(&a, &scope, Role::Hook),
         _ => Err(USAGE.to_owned()),
     };
     match r {
@@ -115,15 +122,34 @@ fn journal(a: &Args, scope: Scope) -> Result<(), String> {
     j.serve(listener, a.allow)
 }
 
-fn snapshots(a: &Args, scope: &Scope) -> Result<(), String> {
+/// What one connection runs: a snapshot or a hook session.
+#[derive(Clone, Copy)]
+enum Role {
+    Snapshot,
+    Hook,
+}
+
+/// Serves connections: from `--socket` (a thread each), or the single
+/// connection on standard input and output (systemd `Accept=yes`).
+fn connections(a: &Args, scope: &Scope, role: Role) -> Result<(), String> {
+    let dir = match role {
+        Role::Snapshot => a.mount_dir.clone(),
+        Role::Hook => a.run_dir.clone(),
+    };
     match &a.socket {
         Some(p) => {
             let listener = listen(p)?;
             for s in listener.incoming() {
                 let Ok(s) = s else { continue };
-                let (scope, a_allow, dir) = (scope.clone(), a.allow, a.mount_dir.clone());
+                let (scope, allow, dir) = (scope.clone(), a.allow, dir.clone());
                 std::thread::spawn(move || {
-                    if let Err(e) = connection(&s, &scope, a_allow, &dir) {
+                    let r = (|| {
+                        check_peer(s.as_raw_fd(), allow)?;
+                        let mut w = s.try_clone().map_err(|e| e.to_string())?;
+                        let mut r = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
+                        run_session(role, &scope, &dir, &mut r, &mut w)
+                    })();
+                    if let Err(e) = r {
                         eprintln!("{e}");
                     }
                 });
@@ -131,28 +157,21 @@ fn snapshots(a: &Args, scope: &Scope) -> Result<(), String> {
             Ok(())
         }
         None => {
-            // systemd Accept=yes: the connection is standard input and
-            // output.
             let stdin = std::io::stdin();
-            let uid = sys::peer_uid(stdin.as_raw_fd()).map_err(|e| format!("not a socket: {e}"))?;
-            if uid != 0 && Some(uid) != a.allow {
-                return Err(format!("refused a connection from user {uid}"));
-            }
+            check_peer(stdin.as_raw_fd(), a.allow)?;
             let mut input = stdin.lock();
             let mut out = std::io::stdout().lock();
-            run_session(scope, &a.mount_dir, &mut input, &mut out)
+            run_session(role, scope, &dir, &mut input, &mut out)
         }
     }
 }
 
-fn connection(s: &UnixStream, scope: &Scope, allow: Option<u32>, dir: &Path) -> Result<(), String> {
-    let uid = sys::peer_uid(s.as_raw_fd()).map_err(|e| e.to_string())?;
+fn check_peer(fd: std::os::fd::RawFd, allow: Option<u32>) -> Result<(), String> {
+    let uid = sys::peer_uid(fd).map_err(|e| format!("not a socket: {e}"))?;
     if uid != 0 && Some(uid) != allow {
         return Err(format!("refused a connection from user {uid}"));
     }
-    let mut w = s.try_clone().map_err(|e| e.to_string())?;
-    let mut r = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
-    run_session(scope, dir, &mut r, &mut w)
+    Ok(())
 }
 
 fn session_id() -> String {
@@ -170,30 +189,140 @@ fn session_id() -> String {
     hex::encode(b)
 }
 
+/// Whether a live session holds this ID's lock (a stale lock file is
+/// removed).
+fn held(dir: &Path, id: &str) -> bool {
+    let p = dir.join(format!("{id}.lock"));
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&p) else {
+        return false;
+    };
+    match sys::try_lock(&f) {
+        Ok(true) => {
+            let _ = std::fs::remove_file(&p);
+            false
+        }
+        _ => true,
+    }
+}
+
 fn run_session(
+    role: Role,
     scope: &Scope,
     dir: &Path,
     input: &mut dyn std::io::BufRead,
     out: &mut dyn std::io::Write,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     let id = session_id();
     let lock_path = dir.join(format!("{id}.lock"));
     let lock = File::create(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     if !sys::try_lock(&lock).map_err(|e| e.to_string())? {
         return Err("session lock is taken".into());
     }
-    let mut host = System {
-        dir: dir.to_path_buf(),
+    let r = match role {
+        Role::Snapshot => {
+            let mut host = System {
+                dir: dir.to_path_buf(),
+            };
+            for e in snapshot::remove_leftovers(&mut host, scope, dir) {
+                eprintln!("removing a leftover snapshot failed: {e}");
+            }
+            snapshot::session(&mut host, scope, dir, &id, input, out)
+        }
+        Role::Hook => {
+            run_leftover_hooks(dir);
+            let mut exec = HookExec {
+                file: dir.join(format!("{id}.hooks")),
+            };
+            hooks::session(&mut exec, scope, input, out)
+        }
     };
-    for e in snapshot::remove_leftovers(&mut host, scope, dir) {
-        eprintln!("removing a leftover snapshot failed: {e}");
-    }
-    let r = snapshot::session(&mut host, scope, dir, &id, input, out);
     drop(lock);
     let _ = std::fs::remove_file(&lock_path);
     r
+}
+
+/// Post hooks of sessions whose helper died (their lock is not held).
+fn run_leftover_hooks(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".hooks") else {
+            continue;
+        };
+        if held(dir, id) {
+            continue;
+        }
+        // Claimed by renaming, so two sessions never both run them.
+        let claimed = dir.join(format!("{id}.hooks.{}", std::process::id()));
+        if std::fs::rename(e.path(), &claimed).is_err() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&claimed).unwrap_or_default();
+        let posts: Vec<Hook> = text.lines().filter_map(hooks::decode).collect();
+        let mut exec = HookExec {
+            file: claimed.clone(),
+        };
+        for err in hooks::run_posts(&mut exec, &posts) {
+            eprintln!("leftover post hook failed: {err}");
+        }
+        let _ = std::fs::remove_file(&claimed);
+    }
+}
+
+/// Runs hooks through `sh -c` as this process (root).
+struct HookExec {
+    file: PathBuf,
+}
+
+impl hooks::Exec for HookExec {
+    fn run(&mut self, h: &Hook) -> Result<(), String> {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&h.command)
+            .env(
+                "PATH",
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .envs(h.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("`{}` did not start: {e}", h.command))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(h.timeout_ms);
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) if st.success() => return Ok(()),
+                Ok(Some(st)) => return Err(format!("`{}` failed: {st}", h.command)),
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "`{}` was stopped after {} s",
+                        h.command,
+                        h.timeout_ms / 1000
+                    ));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(e) => return Err(format!("`{}`: {e}", h.command)),
+            }
+        }
+    }
+
+    fn keep(&mut self, pending: &[Hook]) {
+        if pending.is_empty() {
+            let _ = std::fs::remove_file(&self.file);
+            return;
+        }
+        let text: String = pending.iter().map(|h| hooks::encode(h) + "\n").collect();
+        let tmp = self.file.with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.file);
+        }
+    }
 }
 
 /// The real system.
@@ -269,16 +398,6 @@ impl Host for System {
     }
 
     fn held(&mut self, id: &str) -> bool {
-        let p = self.dir.join(format!("{id}.lock"));
-        let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&p) else {
-            return false;
-        };
-        match sys::try_lock(&f) {
-            Ok(true) => {
-                let _ = std::fs::remove_file(&p);
-                false
-            }
-            _ => true,
-        }
+        held(&self.dir, id)
     }
 }

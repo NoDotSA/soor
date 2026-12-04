@@ -208,6 +208,59 @@ fn install_prints_a_systemd_unit() {
         "{out}"
     );
     assert!(out.contains("Restart=on-failure") && out.contains("WantedBy=multi-user.target"));
+    // Unprivileged, with only the right to read every file.
+    assert!(out.contains("User=soor\n"), "{out}");
+    assert!(
+        out.contains(
+            "AmbientCapabilities=CAP_DAC_READ_SEARCH\nCapabilityBoundingSet=CAP_DAC_READ_SEARCH\n"
+        ),
+        "{out}"
+    );
+    // The helpers: the journal holds only what fanotify needs; snapshots and
+    // hooks run per agent connection, on sockets only the agent's group opens.
+    let helper = exe.with_file_name("soor-helper");
+    for (unit, line) in [
+        (
+            "soor-journal.service",
+            format!(
+                "ExecStart={} journal --config {} --allow-user soor\nCapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH\n",
+                helper.display(),
+                abs.display()
+            ),
+        ),
+        (
+            "soor-journal.socket",
+            "ListenStream=/run/soor/journal.sock\nSocketUser=root\nSocketGroup=soor\nSocketMode=0660\nAccept=no\n".into(),
+        ),
+        (
+            "soor-snapshot.socket",
+            "ListenStream=/run/soor/snapshot.sock\nSocketUser=root\nSocketGroup=soor\nSocketMode=0660\nAccept=yes\n".into(),
+        ),
+        (
+            "soor-snapshot@.service",
+            format!(
+                "ExecStart={} snapshot --config {} --allow-user soor\nStandardInput=socket\n",
+                helper.display(),
+                abs.display()
+            ),
+        ),
+        ("soor-hook.socket", "ListenStream=/run/soor/hook.sock\n".into()),
+        (
+            "soor-hook@.service",
+            format!(
+                "ExecStart={} hook --config {} --allow-user soor\n",
+                helper.display(),
+                abs.display()
+            ),
+        ),
+    ] {
+        let at = out
+            .find(&format!("# /etc/systemd/system/{unit}\n"))
+            .unwrap_or_else(|| panic!("{unit} missing:\n{out}"));
+        let body = &out[at..];
+        let body = &body[..body[1..].find("\n# /etc/").map_or(body.len(), |i| i + 1)];
+        assert!(body.contains(&line), "{unit}:\n{body}");
+    }
 
     // An invalid config is refused before anything is installed.
     std::fs::write(&cfg, "config_version = 7\n").unwrap();

@@ -1,5 +1,5 @@
 //! The agent's side of the Linux helpers (see the `soor-helper` crate):
-//! the change journal and filesystem snapshots, over local sockets.
+//! the change journal, filesystem snapshots and hooks, over local sockets.
 
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -135,6 +135,70 @@ impl Drop for Snapshots {
                 Ok(l) => tracing::error!(reply = %l, "alert: removing a snapshot failed"),
                 Err(e) => tracing::error!(error = %e, "alert: removing a snapshot failed"),
             }
+        }
+    }
+}
+
+/// A group's hooks run by the hook helper (as root, only those named in
+/// the configuration). Its post hooks run at `end`, or if this is dropped
+/// or the agent dies, when the connection closes.
+pub struct HookSession {
+    conn: Conn,
+}
+
+impl HookSession {
+    /// Starts a session for a group's folders; `None` when no hook helper
+    /// is installed (the agent then runs hooks itself).
+    pub fn begin(socket: &Path, priority: &str, folders: &[&Path]) -> Result<Option<Self>, String> {
+        let s = match UnixStream::connect(socket) {
+            Ok(s) => s,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("{}: {e}", socket.display())),
+        };
+        // Hooks may run for their whole timeout (hours at most).
+        let timeout = Some(Duration::from_secs(6 * 3600));
+        s.set_read_timeout(timeout).map_err(|e| e.to_string())?;
+        s.set_write_timeout(timeout).map_err(|e| e.to_string())?;
+        let mut conn = Conn {
+            w: s.try_clone().map_err(|e| e.to_string())?,
+            r: BufReader::new(s),
+        };
+        conn.send(&format!("begin {priority} {}", hex_paths(folders)))?;
+        let l = conn.line()?;
+        if l != "ok" {
+            return Err(l.strip_prefix("no ").unwrap_or(&l).to_owned());
+        }
+        Ok(Some(Self { conn }))
+    }
+
+    /// Runs a folder's pre hook.
+    pub fn pre(&mut self, folder: &Path) -> Result<(), String> {
+        self.conn
+            .send(&format!("pre {}", proto::path_hex(folder)))?;
+        let l = self.conn.line()?;
+        if l == "ok" {
+            Ok(())
+        } else {
+            Err(l.strip_prefix("failed ").unwrap_or(&l).to_owned())
+        }
+    }
+
+    /// Runs the post hooks; their failures.
+    pub fn end(mut self) -> Vec<String> {
+        if let Err(e) = self.conn.send("end") {
+            return vec![e];
+        }
+        match self.conn.line() {
+            Ok(l) if l == "ok" => Vec::new(),
+            Ok(l) => vec![l.strip_prefix("failed ").unwrap_or(&l).to_owned()],
+            Err(e) => vec![e],
         }
     }
 }

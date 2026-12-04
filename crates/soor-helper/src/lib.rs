@@ -10,6 +10,8 @@
 //! - `snapshot`: started per connection; takes LVM, ZFS or Btrfs snapshots
 //!   of the filesystems of configured folders and removes them when the
 //!   connection closes, also when the agent dies.
+//! - `hook`: started per connection; runs the pre and post hooks named in
+//!   the configuration as root, and the post hooks if the agent dies.
 //!
 //! What a helper may touch comes from the agent's configuration file, read
 //! by the helper itself and only when root owns it and nobody else can
@@ -17,6 +19,7 @@
 
 pub mod changes;
 pub mod events;
+pub mod hooks;
 pub mod mountinfo;
 pub mod proto;
 pub mod scope;
@@ -31,3 +34,5 @@ pub mod sys;
 pub const JOURNAL_SOCKET: &str = "/run/soor/journal.sock";
 /// Default socket of the snapshot helper.
 pub const SNAPSHOT_SOCKET: &str = "/run/soor/snapshot.sock";
+/// Default socket of the hook helper.
+pub const HOOK_SOCKET: &str = "/run/soor/hook.sock";

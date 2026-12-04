@@ -545,3 +545,158 @@ fn a_session_removes_its_snapshots_however_it_ends() {
     assert_eq!(lines[2], "err unknown request");
     assert!(!h.ran.iter().any(|l| l.starts_with("lvcreate")));
 }
+
+#[derive(Default)]
+struct FakeExec {
+    ran: Vec<String>,
+    fail: Vec<String>,
+    kept: Vec<Vec<String>>,
+}
+
+impl soor_helper::hooks::Exec for FakeExec {
+    fn run(&mut self, h: &soor_helper::hooks::Hook) -> Result<(), String> {
+        let phase = &h.env.iter().find(|(k, _)| k == "SOOR_HOOK").unwrap().1;
+        let prio = &h.env.iter().find(|(k, _)| k == "SOOR_PRIORITY").unwrap().1;
+        self.ran
+            .push(format!("{phase} {prio} {} {}", h.command, h.timeout_ms));
+        if self.fail.contains(&h.command) {
+            Err(format!("{} failed", h.command))
+        } else {
+            Ok(())
+        }
+    }
+    fn keep(&mut self, pending: &[soor_helper::hooks::Hook]) {
+        self.kept
+            .push(pending.iter().map(|h| h.command.clone()).collect());
+    }
+}
+
+fn hook_conf() -> scope::Scope {
+    scope::parse(
+        r#"
+[[folder]]
+path = "/db"
+hooks = { pre = "freeze db", post = "thaw db", timeout = "30s" }
+[[folder]]
+path = "/web"
+hooks = { pre = "stop web", post = "start web" }
+[[folder]]
+path = "/plain"
+"#,
+    )
+    .unwrap()
+}
+
+fn run_hooks(exec: &mut FakeExec, req: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    soor_helper::hooks::session(
+        exec,
+        &hook_conf(),
+        &mut Cursor::new(req.as_bytes().to_vec()),
+        &mut out,
+    )
+    .unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn hooks_come_from_the_configuration_and_posts_always_run() {
+    let h = |p: &str| proto::path_hex(Path::new(p));
+    let mut e = FakeExec::default();
+    let out = run_hooks(
+        &mut e,
+        &format!(
+            "begin high {} {} {}\npre {}\npre {}\npre {}\nend\n",
+            h("/db"),
+            h("/web"),
+            h("/plain"),
+            h("/db"),
+            h("/web"),
+            h("/plain")
+        ),
+    );
+    assert_eq!(out, ["ok", "ok", "ok", "ok", "ok"]);
+    assert_eq!(
+        e.ran,
+        [
+            "pre high freeze db 30000",
+            "pre high stop web 600000",
+            "post high start web 600000",
+            "post high thaw db 30000",
+        ]
+    );
+    // Pending posts kept from `begin`, dropped once run.
+    assert_eq!(e.kept[0], ["start web", "thaw db"]);
+    assert!(e.kept.last().unwrap().is_empty());
+
+    // The agent dies after a pre hook: the posts still run.
+    let mut e = FakeExec::default();
+    let out = run_hooks(
+        &mut e,
+        &format!("begin normal {}\npre {}\n", h("/db"), h("/db")),
+    );
+    assert_eq!(out, ["ok", "ok"]);
+    assert_eq!(
+        e.ran,
+        ["pre normal freeze db 30000", "post normal thaw db 30000"]
+    );
+
+    // A failing pre hook is reported; posts run at the end.
+    let mut e = FakeExec {
+        fail: vec!["freeze db".into()],
+        ..FakeExec::default()
+    };
+    let out = run_hooks(
+        &mut e,
+        &format!("begin low {}\npre {}\nend\n", h("/db"), h("/db")),
+    );
+    assert_eq!(out[1], "failed freeze db failed");
+    assert_eq!(out[2], "ok");
+    assert_eq!(e.ran.last().unwrap(), "post low thaw db 30000");
+
+    // Only configured folders; never commands; one group per session.
+    let mut e = FakeExec::default();
+    let out = run_hooks(
+        &mut e,
+        &format!(
+            "pre {}\nbegin high {}\nbegin urgent {}\nbegin high {}\npre {}\nbegin high {}\nend\n",
+            h("/db"),
+            h("/etc"),
+            h("/db"),
+            h("/web"),
+            h("/db"),
+            h("/db")
+        ),
+    );
+    assert_eq!(out[0], "err no group begun");
+    assert!(out[1].starts_with("no "), "{out:?}");
+    assert_eq!(out[2], "no unknown priority");
+    assert_eq!(out[3], "ok");
+    assert_eq!(out[4], "failed not a folder of this group");
+    assert_eq!(out[5], "err unknown request");
+    assert_eq!(e.ran, ["post high start web 600000"]);
+}
+
+#[test]
+fn pending_hooks_round_trip() {
+    use soor_helper::hooks::{Hook, decode, encode};
+    let h = Hook {
+        command: "pg_ctl -D '/var/lib/pg data' stop\n; echo é".into(),
+        timeout_ms: 30_000,
+        env: vec![
+            ("SOOR_HOOK".into(), "post".into()),
+            ("A".into(), String::new()),
+        ],
+    };
+    assert_eq!(decode(&encode(&h)).unwrap(), h);
+    assert!(decode("x 00").is_none());
+    assert!(decode("5 zz").is_none());
+    assert!(decode("5 61 62").is_none());
+    assert_eq!(scope::duration_ms("10 m"), Some(600_000));
+    assert_eq!(scope::duration_ms("0s"), None);
+    assert_eq!(scope::duration_ms("5d"), None);
+}

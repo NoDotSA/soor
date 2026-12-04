@@ -344,3 +344,47 @@ fn lvm_snapshots_are_frozen_and_removed() {
     }
     snapshot_round_trip(&mnt.join("data"), private.path(), false);
 }
+
+#[test]
+fn post_hooks_run_when_the_agent_goes_away() {
+    if !privileged() {
+        return;
+    }
+    let private = tempfile::tempdir().unwrap();
+    let mark = private.path().join("marks");
+    let folder = private.path().join("data");
+    std::fs::create_dir(&folder).unwrap();
+    let cfg = private.path().join("agent.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "config_version = 1\n[[folder]]\npath = \"{}\"\nhooks = {{ pre = \"echo pre-$SOOR_PRIORITY >> {m}\", post = \"echo post-$SOOR_HOOK >> {m}\", timeout = \"30s\" }}\n",
+            folder.display(),
+            m = mark.display()
+        ),
+    )
+    .unwrap();
+    let sock = private.path().join("hook.sock");
+    let run_dir = private.path().join("run");
+    let _h = start(
+        "hook",
+        &cfg,
+        &sock,
+        &["--run-dir", run_dir.to_str().unwrap()],
+    );
+    let mut c = Conn::new(&sock);
+    c.send(&format!("begin high {}", proto::path_hex(&folder)));
+    assert_eq!(c.line(), "ok");
+    c.send(&format!("pre {}", proto::path_hex(&folder)));
+    assert_eq!(c.line(), "ok");
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "pre-high\n");
+    drop(c);
+    let t = Instant::now();
+    while std::fs::read_to_string(&mark).unwrap() != "pre-high\npost-post\n" {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "post hook did not run"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

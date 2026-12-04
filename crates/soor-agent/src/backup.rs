@@ -309,6 +309,24 @@ impl Frozen {
     }
 }
 
+/// A group's result with its post hooks' failures (alerted, and listed as
+/// problems).
+fn finish_hooks(
+    r: Result<GroupReport, Error>,
+    post_errors: Vec<String>,
+) -> Result<GroupReport, Error> {
+    for e in &post_errors {
+        tracing::error!(error = %e, "alert: post hook failed");
+    }
+    let mut r = r?;
+    r.problems.extend(
+        post_errors
+            .into_iter()
+            .map(|e| (std::path::PathBuf::from("post hook"), e)),
+    );
+    Ok(r)
+}
+
 /// Takes the filesystem snapshots a group's folders ask for. Returns the
 /// view to keep alive and, per folder, where to read it from.
 pub fn snapshot(
@@ -790,6 +808,36 @@ impl Run<'_> {
         if pres.is_empty() && posts.is_empty() {
             return self.group_either(dr.as_deref_mut(), group).await;
         }
+        // As root through the hook helper, when one is installed.
+        #[cfg(target_os = "linux")]
+        {
+            let folders: Vec<&std::path::Path> = group
+                .folders
+                .iter()
+                .filter(|f| f.hooks.is_some())
+                .map(|f| f.path.as_path())
+                .collect();
+            if let Some(mut s) = crate::helper::HookSession::begin(
+                &self.cfg.hook_socket.value,
+                group.priority.name(),
+                &folders,
+            )
+            .map_err(Error::Hook)?
+            {
+                for f in &group.folders {
+                    if f.hooks.as_ref().is_some_and(|h| h.pre.is_some())
+                        && let Err(e) = s.pre(&f.path)
+                    {
+                        for pe in s.end() {
+                            tracing::error!(error = %pe, "alert: post hook failed");
+                        }
+                        return Err(Error::Hook(e));
+                    }
+                }
+                let r = self.group_either(dr, group).await;
+                return finish_hooks(r, s.end());
+            }
+        }
         // Post hooks undo pre hooks in reverse order.
         posts.reverse();
         let exe = crate::hooks::agent_exe();
@@ -803,17 +851,7 @@ impl Run<'_> {
             }
         }
         let r = self.group_either(dr, group).await;
-        let post_errors = guard.finish();
-        for e in &post_errors {
-            tracing::error!(error = %e, "alert: post hook failed");
-        }
-        let mut r = r?;
-        r.problems.extend(
-            post_errors
-                .into_iter()
-                .map(|e| (std::path::PathBuf::from("post hook"), e)),
-        );
-        Ok(r)
+        finish_hooks(r, guard.finish())
     }
 
     async fn group_either(

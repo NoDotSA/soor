@@ -645,38 +645,149 @@ fn run_daemon(path: Option<&Path>) -> Result<(), Error> {
     ))
 }
 
-/// The systemd unit that runs `soor run` with this config.
-pub fn systemd_unit(exe: &Path, config: &Path, limits: &crate::config::Limits) -> String {
-    format!(
-        "[Unit]
-Description=SOOR backup agent
-After=network-online.target
-Wants=network-online.target
+/// The service user the agent runs as.
+pub const SERVICE_USER: &str = "soor";
+
+/// The systemd units: the agent as an unprivileged user that can read
+/// every file, and the helpers that do what needs more (change journal,
+/// snapshots, hooks). (file name, contents).
+pub fn systemd_units(
+    exe: &Path,
+    helper: &Path,
+    config: &Path,
+    cfg: &crate::config::Config,
+) -> Vec<(String, String)> {
+    let (exe, helper, config) = (exe.display(), helper.display(), config.display());
+    let user = SERVICE_USER;
+    let socket = |name: &str, path: &Path, accept: bool| {
+        format!(
+            "[Unit]
+Description=SOOR {name} helper socket
+
+[Socket]
+ListenStream={}
+SocketUser=root
+SocketGroup={user}
+SocketMode=0660
+Accept={}
+
+[Install]
+WantedBy=sockets.target
+",
+            path.display(),
+            if accept { "yes" } else { "no" }
+        )
+    };
+    let per_connection = |name: &str, role: &str, caps: Option<&str>| {
+        format!(
+            "[Unit]
+Description=SOOR {name} helper (one agent connection)
 
 [Service]
-ExecStart={} run --config {}
+ExecStart={helper} {role} --config {config} --allow-user {user}
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+{}",
+            caps.map(|c| format!("CapabilityBoundingSet={c}\nNoNewPrivileges=yes\n"))
+                .unwrap_or_default()
+        )
+    };
+    vec![
+        (
+            "soor.service".into(),
+            format!(
+                "[Unit]
+Description=SOOR backup agent
+After=network-online.target soor-journal.socket soor-snapshot.socket soor-hook.socket
+Wants=network-online.target soor-journal.socket soor-snapshot.socket soor-hook.socket
+
+[Service]
+ExecStart={exe} run --config {config}
+User={user}
+Group={user}
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=30
 {}
 [Install]
 WantedBy=multi-user.target
 ",
-        exe.display(),
-        config.display(),
-        crate::limits::systemd_lines(limits)
-    )
+                crate::limits::systemd_lines(&cfg.limits)
+            ),
+        ),
+        (
+            "soor-journal.socket".into(),
+            socket("change journal", &cfg.journal_socket.value, false),
+        ),
+        (
+            "soor-journal.service".into(),
+            format!(
+                "[Unit]
+Description=SOOR change journal helper
+Requires=soor-journal.socket
+
+[Service]
+ExecStart={helper} journal --config {config} --allow-user {user}
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+Restart=on-failure
+RestartSec=10
+"
+            ),
+        ),
+        (
+            "soor-snapshot.socket".into(),
+            socket("snapshot", &cfg.snapshot_socket.value, true),
+        ),
+        (
+            "soor-snapshot@.service".into(),
+            per_connection(
+                "snapshot",
+                "snapshot",
+                Some(
+                    "CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN CAP_MKNOD CAP_IPC_LOCK CAP_SYS_RESOURCE CAP_SYS_RAWIO",
+                ),
+            ),
+        ),
+        (
+            "soor-hook.socket".into(),
+            socket("hook", &cfg.hook_socket.value, true),
+        ),
+        // Hooks are the administrator's own commands, run as root.
+        (
+            "soor-hook@.service".into(),
+            per_connection("hook", "hook", None),
+        ),
+    ]
 }
 
-pub const UNIT_PATH: &str = "/etc/systemd/system/soor.service";
+/// Where unit files go.
+pub const UNIT_DIR: &str = "/etc/systemd/system";
+
+fn command(program: &str, args: &[&str]) -> Result<bool, Error> {
+    std::process::Command::new(program)
+        .args(args)
+        .status()
+        .map(|st| st.success())
+        .map_err(|e| Error::Io(PathBuf::from(program), e))
+}
 
 fn install(path: Option<&Path>, print: bool, out: &mut dyn Write) -> Result<(), Error> {
     let config = path.map_or_else(config::default_config_path, Path::to_path_buf);
     let cfg = load_config(Some(&config))?;
     let config = std::path::absolute(&config).map_err(|e| Error::Io(config.clone(), e))?;
     let exe = std::env::current_exe().map_err(|e| Error::Io(PathBuf::from("soor"), e))?;
-    let unit = systemd_unit(&exe, &config, &cfg.limits);
+    let helper = exe.with_file_name("soor-helper");
+    let units = systemd_units(&exe, &helper, &config, &cfg);
     if print {
-        let _ = write!(out, "{unit}");
+        for (name, text) in &units {
+            let _ = write!(out, "# {UNIT_DIR}/{name}\n{text}\n");
+        }
         return Ok(());
     }
     if !cfg!(target_os = "linux") {
@@ -684,20 +795,69 @@ fn install(path: Option<&Path>, print: bool, out: &mut dyn Write) -> Result<(), 
             "installing as a service is only supported with systemd on Linux so far; use --print or run `soor run` from your service manager".into(),
         ));
     }
-    std::fs::write(UNIT_PATH, unit).map_err(|e| Error::Io(PathBuf::from(UNIT_PATH), e))?;
+    if !helper.is_file() {
+        return Err(Error::Usage(format!(
+            "{} is missing: the agent runs unprivileged and needs its helpers",
+            helper.display()
+        )));
+    }
+    // The helpers trust only a configuration the agent cannot change.
+    #[cfg(target_os = "linux")]
+    soor_helper::scope::trusted(&config).map_err(Error::Usage)?;
+    if !command("id", &["-u", SERVICE_USER])? {
+        let home = cfg.state_dir.value.display().to_string();
+        if !command(
+            "useradd",
+            &[
+                "--system",
+                "--user-group",
+                "--no-create-home",
+                "--home-dir",
+                &home,
+                "--shell",
+                "/usr/sbin/nologin",
+                SERVICE_USER,
+            ],
+        )? {
+            return Err(Error::Usage(format!(
+                "could not create the user {SERVICE_USER}"
+            )));
+        }
+    }
+    // The agent's own directories belong to it.
+    let owner = format!("{SERVICE_USER}:{SERVICE_USER}");
+    for dir in [&cfg.state_dir.value, &cfg.cache_dir.value] {
+        std::fs::create_dir_all(dir).map_err(|e| Error::Io(dir.clone(), e))?;
+        let d = dir.display().to_string();
+        if !command("chown", &["-R", &owner, &d])? {
+            return Err(Error::Usage(format!(
+                "could not give {d} to {SERVICE_USER}"
+            )));
+        }
+    }
+    for (name, text) in &units {
+        let p = Path::new(UNIT_DIR).join(name);
+        std::fs::write(&p, text).map_err(|e| Error::Io(p, e))?;
+    }
     for args in [
         &["daemon-reload"][..],
-        &["enable", "--now", "soor.service"][..],
+        &[
+            "enable",
+            "--now",
+            "soor-journal.socket",
+            "soor-snapshot.socket",
+            "soor-hook.socket",
+        ][..],
+        &["enable", "--now", "soor-journal.service", "soor.service"][..],
     ] {
-        let st = std::process::Command::new("systemctl")
-            .args(args)
-            .status()
-            .map_err(|e| Error::Io(PathBuf::from("systemctl"), e))?;
-        if !st.success() {
+        if !command("systemctl", args)? {
             return Err(Error::Usage(format!("systemctl {} failed", args.join(" "))));
         }
     }
-    let _ = writeln!(out, "installed and started soor.service");
+    let _ = writeln!(
+        out,
+        "installed and started soor.service (as user {SERVICE_USER}) and its helpers"
+    );
     Ok(())
 }
 

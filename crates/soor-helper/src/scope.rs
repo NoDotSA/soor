@@ -11,6 +11,27 @@ pub struct Folder {
     pub path: PathBuf,
     /// Snapshots allowed (`snapshot` is not `off`).
     pub snapshot: bool,
+    /// `hooks = { pre, post, timeout }`.
+    pub pre: Option<String>,
+    pub post: Option<String>,
+    pub timeout_ms: u64,
+}
+
+/// Hook timeout when none is set.
+pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 600_000;
+
+/// `30s`, `10m`, `2h` in milliseconds (as the agent reads them).
+pub fn duration_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = n.parse().ok()?;
+    let mul = match unit.trim() {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => return None,
+    };
+    n.checked_mul(mul).filter(|&v| v > 0)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,9 +77,34 @@ pub fn parse(src: &str) -> Result<Scope, String> {
                 .ok_or("every folder needs a `path`")?;
             let path = normalize(Path::new(raw))
                 .ok_or_else(|| format!("folder `{raw}` is not an absolute path"))?;
+            let (mut pre, mut post, mut timeout_ms) = (None, None, DEFAULT_HOOK_TIMEOUT_MS);
+            if let Some(h) = f.get("hooks") {
+                let h = h.as_table().ok_or("`hooks` must be a table")?;
+                let text = |k: &str| -> Result<Option<String>, String> {
+                    match h.get(k) {
+                        None => Ok(None),
+                        Some(v) => v
+                            .as_str()
+                            .filter(|c| !c.trim().is_empty())
+                            .map(|c| Some(c.to_owned()))
+                            .ok_or_else(|| format!("hook `{k}` must be a command")),
+                    }
+                };
+                pre = text("pre")?;
+                post = text("post")?;
+                if let Some(t) = h.get("timeout") {
+                    timeout_ms = t
+                        .as_str()
+                        .and_then(duration_ms)
+                        .ok_or("hook timeout must look like 30s, 10m or 2h")?;
+                }
+            }
             folders.push(Folder {
                 path,
                 snapshot: snapshot_mode(f.get("snapshot"), default)?,
+                pre,
+                post,
+                timeout_ms,
             });
         }
     }

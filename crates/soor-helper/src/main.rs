@@ -3,11 +3,12 @@
 //! ```text
 //! soor-helper journal  --config FILE [--socket PATH] [--allow-user USER]
 //! soor-helper snapshot --config FILE [--socket PATH] [--allow-user USER] [--mount-dir DIR]
+//! soor-helper hook     --config FILE [--socket PATH] [--allow-user USER] [--run-dir DIR]
 //! ```
 //!
 //! Without `--socket` the listening socket comes from systemd (`journal`),
-//! or the connection is standard input and output (`snapshot`, one process
-//! per connection).
+//! or the connection is standard input and output (`snapshot`, `hook`: one
+//! process per connection).
 
 #[cfg(target_os = "linux")]
 mod linux;
