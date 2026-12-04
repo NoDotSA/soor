@@ -357,6 +357,28 @@ pub fn server_config_from(slot: Arc<CertSlot>) -> Result<rustls::ServerConfig, T
     Ok(cfg)
 }
 
+/// The data lane's server side: the same certificates, its own ALPN, no
+/// session tickets (nothing may follow the handshake before the switch to
+/// kernel TLS) and traffic keys that can be handed to the kernel.
+pub fn lane_server_config(slot: Arc<CertSlot>) -> Result<rustls::ServerConfig, TlsError> {
+    let mut cfg = server_builder()?.with_cert_resolver(slot);
+    cfg.alpn_protocols = vec![LANE_ALPN.to_vec()];
+    cfg.send_tls13_tickets = 0;
+    cfg.enable_secret_extraction = true;
+    Ok(cfg)
+}
+
+/// The data lane's client side, from a control-lane client configuration.
+pub fn lane_client_config(mut cfg: rustls::ClientConfig) -> rustls::ClientConfig {
+    cfg.alpn_protocols = vec![LANE_ALPN.to_vec()];
+    cfg.enable_secret_extraction = true;
+    cfg.resumption = rustls::client::Resumption::disabled();
+    cfg
+}
+
+/// ALPN of the data lane.
+pub const LANE_ALPN: &[u8] = b"soor-data/1";
+
 fn client_auth(
     key: &SigningKey,
     chain: Vec<Vec<u8>>,

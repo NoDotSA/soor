@@ -66,6 +66,7 @@ impl Run<'_> {
             session.clone(),
             &self.cfg.limits,
         );
+        up.lane = self.lane(dr).await;
         let mut builder = tree::TreeBuilder::new(self.ring);
         let mut reader = tar::Reader::new();
         let mut failed: Option<Error> = None;

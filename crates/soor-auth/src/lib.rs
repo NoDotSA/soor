@@ -4,6 +4,8 @@
 pub mod action;
 pub mod ca;
 pub mod keyfile;
+#[cfg(target_os = "linux")]
+pub mod ktls;
 pub mod licence;
 pub mod recovery;
 pub mod tls;

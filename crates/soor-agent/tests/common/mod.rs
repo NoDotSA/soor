@@ -91,9 +91,22 @@ impl TestDr {
                     .await
                     .unwrap();
                 addr_tx.send(l.local_addr().unwrap().to_string()).unwrap();
-                soor_dr::serve(dr, l, async {
-                    let _ = stop_rx.await;
-                })
+                // With a data lane: backups and restores in tests use it
+                // (falling back to gRPC as they would anywhere).
+                let data = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                soor_dr::serve_all(
+                    dr,
+                    soor_dr::Listeners {
+                        backup: l,
+                        agent_tls: false,
+                        data: Some(data),
+                        peers: None,
+                        admin: None,
+                    },
+                    async {
+                        let _ = stop_rx.await;
+                    },
+                )
                 .await
                 .unwrap();
             });

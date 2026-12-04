@@ -12,6 +12,7 @@ mod error;
 #[cfg(target_os = "linux")]
 pub mod helper;
 pub mod hooks;
+pub mod lane;
 pub mod limits;
 pub mod meta;
 pub mod pg;

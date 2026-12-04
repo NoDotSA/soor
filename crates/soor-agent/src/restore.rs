@@ -88,14 +88,16 @@ pub struct Report {
 pub struct Fetcher {
     pub rt: Handle,
     pub rpc: Backup,
+    /// The data lane, while it works (gRPC otherwise).
+    pub lane: std::sync::Mutex<Option<crate::lane::Lane>>,
 }
 
 impl Fetcher {
     /// Fetches exactly these copies, in request order; `None` for copies the
     /// DR lacks. A chunk whose bytes are not the copy asked for is an error.
     pub fn get(&self, ids: &[ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, Error> {
-        let mut out = Vec::with_capacity(ids.len());
-        for part in ids.chunks(MAX_HAVE_IDS) {
+        let mut out = self.get_lane(ids).unwrap_or_default();
+        for part in ids.get(out.len()..).unwrap_or(&[]).chunks(MAX_HAVE_IDS) {
             let mut rpc = self.rpc.clone();
             let req = GetChunksReq {
                 chunks: part.iter().map(|c| (*c).into()).collect(),
@@ -131,6 +133,21 @@ impl Fetcher {
             }
         }
         Ok(out)
+    }
+
+    /// Over the data lane; `None` when there is none or it failed (then it
+    /// is dropped and gRPC is used from here on).
+    fn get_lane(&self, ids: &[ChunkPtr]) -> Option<Vec<Option<Vec<u8>>>> {
+        let mut guard = self.lane.lock().ok()?;
+        let lane = guard.as_mut()?;
+        match self.rt.block_on(lane.get(ids)) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(error = %e, "data lane failed; continuing over gRPC");
+                *guard = None;
+                None
+            }
+        }
     }
 
     pub fn one(&self, id: &ChunkPtr) -> Result<Vec<u8>, soor_core::Error> {

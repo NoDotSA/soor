@@ -14,6 +14,7 @@ mod error;
 pub mod export;
 pub mod identity;
 pub mod join;
+pub mod lane;
 pub mod links;
 pub mod peer;
 pub mod replicate;
@@ -43,6 +44,8 @@ pub const SOFTWARE: &str = env!("CARGO_PKG_VERSION");
 
 /// Default control-lane address in development mode.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7443";
+/// Where the data lane listens by default.
+pub const DEFAULT_DATA_LISTEN: &str = "127.0.0.1:7444";
 /// How often open segments are checked for sealing.
 pub const SEAL_TICK: Duration = Duration::from_secs(1);
 /// How often expired sessions are dropped.
@@ -95,6 +98,7 @@ pub async fn serve(
         Listeners {
             backup: listener,
             agent_tls: false,
+            data: None,
             peers: None,
             admin: None,
         },
@@ -110,6 +114,8 @@ pub async fn serve(
 pub struct Listeners {
     pub backup: TcpListener,
     pub agent_tls: bool,
+    /// The data lane (TLS like the agent port, plaintext in development).
+    pub data: Option<TcpListener>,
     pub peers: Option<TcpListener>,
     pub admin: Option<(TcpListener, PathBuf)>,
 }
@@ -146,12 +152,31 @@ pub async fn serve_all(
         shutdown.await;
         let _ = stop_tx.send(true);
     };
-    let res = if l.agent_tls {
+    let slot = if l.agent_tls {
         let chain = dr.agent_chain().await.unwrap_or_default();
-        let slot = Arc::new(
+        Some(Arc::new(
             tls::CertSlot::new(&tls::signing_key(&dr.key), chain)
                 .map_err(|e| Error::Tls(e.to_string()))?,
-        );
+        ))
+    } else {
+        None
+    };
+    let lane = match l.data {
+        Some(data) => {
+            let port = data.local_addr().map(|a| a.port()).unwrap_or(0);
+            let sec = match &slot {
+                Some(slot) => lane::Security::Tls(Arc::new(
+                    soor_auth::tls::lane_server_config(Arc::clone(slot))
+                        .map_err(|e| Error::Tls(e.to_string()))?,
+                )),
+                None => lane::Security::InsecureDev,
+            };
+            let _ = dr.lane.set((port, soor_proto::lane::TRANSPORT_TCP));
+            Some(tokio::spawn(lane::serve(dr.clone(), data, sec)))
+        }
+        None => None,
+    };
+    let res = if let Some(slot) = slot {
         let _ = dr.agent_cert.set(Arc::clone(&slot));
         let cfg =
             soor_auth::tls::server_config_from(slot).map_err(|e| Error::Tls(e.to_string()))?;
@@ -172,6 +197,10 @@ pub async fn serve_all(
             .await
     };
     let _ = stop_tx.send(true);
+    if let Some(l) = lane {
+        l.abort();
+        let _ = l.await;
+    }
     for task in [peers, admin].into_iter().flatten() {
         match task.await {
             Ok(Err(e)) => tracing::error!(error = %e, "server stopped with an error"),
@@ -266,6 +295,10 @@ enum Cmd {
         /// Where peers connect (TLS, pinned to node keys).
         #[arg(long, default_value = peer::DEFAULT_PEER_LISTEN)]
         peer_listen: SocketAddr,
+        /// The data lane: bulk chunk transfer for agents (TLS, kernel TLS
+        /// where available).
+        #[arg(long, default_value = DEFAULT_DATA_LISTEN)]
+        data_listen: SocketAddr,
         /// The local admin service (loopback only).
         #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
         admin_listen: SocketAddr,
@@ -955,6 +988,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
             no_cleanup,
             cleanup_grace_hours,
             peer_listen,
+            data_listen,
             admin_listen,
             export_to,
         } => {
@@ -972,6 +1006,9 @@ fn exec(cli: Cli) -> Result<(), Error> {
                     .await
                     .map_err(|e| Error::Io(data.clone(), e))?;
                 let peers = TcpListener::bind(peer_listen)
+                    .await
+                    .map_err(|e| Error::Io(data.clone(), e))?;
+                let data_lane = TcpListener::bind(data_listen)
                     .await
                     .map_err(|e| Error::Io(data.clone(), e))?;
                 if !admin_listen.ip().is_loopback() {
@@ -992,6 +1029,7 @@ fn exec(cli: Cli) -> Result<(), Error> {
                     Listeners {
                         backup: listener,
                         agent_tls: !insecure_dev,
+                        data: Some(data_lane),
                         peers: Some(peers),
                         admin: Some((admin, data.clone())),
                     },

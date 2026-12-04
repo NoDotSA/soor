@@ -414,12 +414,34 @@ pub struct Config {
     pub snapshot_socket: Setting<PathBuf>,
     /// Socket of the hook helper (Linux).
     pub hook_socket: Setting<PathBuf>,
+    /// How chunks travel: the data lane where the DR offers it, or gRPC.
+    pub transport: Setting<Transport>,
+    /// Parallel data lane streams per DR.
+    pub lane_streams: usize,
     pub limits: Limits,
     pub default_exclusions: Setting<bool>,
     pub folders: Vec<Folder>,
     /// Databases whose log is streamed.
     pub databases: Vec<Database>,
 }
+
+/// How chunks travel to and from DRs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// The best the DR offers: QUIC or TLS/TCP data lane, else gRPC.
+    Auto,
+    /// The data lane over TLS on TCP (kernel TLS where available).
+    Tcp,
+    /// The data lane over QUIC.
+    Quic,
+    /// Only gRPC on the control connection.
+    Grpc,
+}
+
+/// Default and largest number of data lane streams.
+pub const DEFAULT_LANE_STREAMS: usize = 4;
+pub const MAX_LANE_STREAMS: usize = 16;
 
 /// A database whose transaction log is streamed continuously, with
 /// periodic base backups (`[[database]]`).
@@ -593,6 +615,8 @@ struct RawConfig {
     cluster_fingerprint: Option<Spanned<String>>,
     insecure_dev: Option<Spanned<bool>>,
     snapshot: Option<Spanned<String>>,
+    transport: Option<Spanned<String>>,
+    lane_streams: Option<Spanned<i64>>,
     #[serde(default)]
     dr: Vec<Spanned<RawDr>>,
     limits: Option<Spanned<RawLimits>>,
@@ -705,6 +729,8 @@ const TOP: &[(&str, Schema)] = &[
     ("cluster_fingerprint", Schema::Leaf),
     ("snapshot", Schema::Leaf),
     ("insecure_dev", Schema::Leaf),
+    ("transport", Schema::Leaf),
+    ("lane_streams", Schema::Leaf),
     ("dr", Schema::TableArray(&[("address", Schema::Leaf)])),
     (
         "limits",
@@ -1156,6 +1182,38 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
     }
 
     let databases = parse_databases(&raw.database, &mut d);
+    let transport = match &raw.transport {
+        None => Setting::new(None, Transport::Auto),
+        Some(t) => {
+            let v = match t.get_ref().as_str() {
+                "auto" => Some(Transport::Auto),
+                "tcp" => Some(Transport::Tcp),
+                "quic" => Some(Transport::Quic),
+                "grpc" => Some(Transport::Grpc),
+                other => {
+                    d.err(
+                        &t.span(),
+                        format!("transport must be auto, tcp, quic or grpc, not `{other}`"),
+                    );
+                    None
+                }
+            };
+            Setting::new(v, Transport::Auto)
+        }
+    };
+    let lane_streams = match &raw.lane_streams {
+        None => DEFAULT_LANE_STREAMS,
+        Some(n) => match usize::try_from(*n.get_ref()) {
+            Ok(v) if (1..=MAX_LANE_STREAMS).contains(&v) => v,
+            _ => {
+                d.err(
+                    &n.span(),
+                    format!("lane_streams must be 1 to {MAX_LANE_STREAMS}"),
+                );
+                DEFAULT_LANE_STREAMS
+            }
+        },
+    };
 
     report.diagnostics = d.list;
     report.diagnostics.sort_by_key(|x| x.line.unwrap_or(0));
@@ -1174,6 +1232,8 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             journal_socket,
             snapshot_socket,
             hook_socket,
+            transport,
+            lane_streams,
             limits,
             default_exclusions,
             folders: folders.into_iter().map(|(f, _)| f).collect(),

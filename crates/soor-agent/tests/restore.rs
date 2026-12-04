@@ -537,3 +537,33 @@ fn garbage_planted_under_real_chunk_ids_does_not_break_restores() {
         "restore is byte-identical"
     );
 }
+
+#[test]
+fn backups_and_restores_travel_on_the_data_lane_unless_grpc_is_asked() {
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    fill(&a);
+    a.backup();
+    let (put, _) = dr.dr.lane_chunks();
+    assert!(put > 0, "chunks went over the data lane");
+    let out_dir = tempfile::tempdir().unwrap();
+    let t = out_dir.path().to_str().unwrap();
+    let (code, out) = a.soor(&["restore", "--snapshot", "latest", "--target", t], "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(tree(&under(out_dir.path(), &a.data())), tree(&a.data()));
+    assert!(dr.dr.lane_chunks().1 > 0, "and came back over it");
+
+    // transport = "grpc": nothing more on the lane, and the result is the same.
+    let mut cfg = std::fs::read_to_string(&a.cfg).unwrap();
+    cfg = format!("transport = \"grpc\"\n{cfg}");
+    std::fs::write(&a.cfg, cfg).unwrap();
+    let before = dr.dr.lane_chunks();
+    a.write("new.bin", &noise(3_000_000, 9));
+    a.backup();
+    let out2 = tempfile::tempdir().unwrap();
+    let t2 = out2.path().to_str().unwrap();
+    let (code, out) = a.soor(&["restore", "--snapshot", "latest", "--target", t2], "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(tree(&under(out2.path(), &a.data())), tree(&a.data()));
+    assert_eq!(dr.dr.lane_chunks(), before);
+}

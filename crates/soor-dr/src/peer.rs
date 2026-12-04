@@ -156,6 +156,8 @@ impl Cluster for Dr {
             software: crate::SOFTWARE.to_owned(),
             // Peers read the log themselves.
             removed_drs: Vec::new(),
+            data_port: self.lane.get().map_or(0, |l| u32::from(l.0)),
+            data_transports: self.lane.get().map_or(0, |l| l.1),
         }))
     }
 

@@ -612,6 +612,22 @@ fn pick(list: &[SnapshotInfo], which: &str, priority: Option<u32>) -> Result<Sna
 }
 
 /// Returns `Ok(false)` when some files failed or the user declined.
+/// The data lane for a restore, when the DR offers one and the
+/// configuration allows it (a handshake tells its port).
+fn restore_lane(
+    rt: &tokio::runtime::Runtime,
+    dr: &mut Dr,
+    cfg: &config::Config,
+) -> Option<crate::lane::Lane> {
+    if cfg.transport.value == config::Transport::Grpc {
+        return None;
+    }
+    rt.block_on(async {
+        dr.handshake(crate::client::now_ms()).await.ok()?;
+        dr.open_lane(cfg.lane_streams).await
+    })
+}
+
 /// `soor restore --database`: a base backup plus the log to replay.
 fn restore_database(
     path: Option<&Path>,
@@ -649,6 +665,7 @@ fn restore_database(
     let fetch = restore::Fetcher {
         rt: rt.handle().clone(),
         rpc: dr.rpc.clone(),
+        lane: std::sync::Mutex::new(restore_lane(&rt, &mut dr, &m.cfg)),
     };
     let s =
         crate::pg::restore::restore(&ring, &fetch, &list, &database_id, stop, target, &wal_dir)?;
@@ -693,6 +710,7 @@ fn restore_cmd(
     let fetch = restore::Fetcher {
         rt: rt.handle().clone(),
         rpc: dr.rpc.clone(),
+        lane: std::sync::Mutex::new(restore_lane(&rt, &mut dr, &m.cfg)),
     };
     let stamp = jiff::Timestamp::now()
         .strftime("%Y%m%dT%H%M%SZ")

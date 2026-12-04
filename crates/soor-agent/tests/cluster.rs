@@ -61,6 +61,7 @@ impl Node {
                 Listeners {
                     backup,
                     agent_tls: false,
+                    data: None,
                     peers: Some(peers),
                     admin: Some((admin, path)),
                 },

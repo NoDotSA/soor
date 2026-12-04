@@ -73,6 +73,8 @@ struct Uploader {
     uploaded_catalogue: u64,
     throttle: crate::limits::Throttle,
     backoff: crate::limits::Backoff,
+    /// The data lane, while it works; gRPC otherwise.
+    lane: Option<crate::lane::Lane>,
 }
 
 impl Uploader {
@@ -101,6 +103,34 @@ impl Uploader {
             uploaded_chunks: 0,
             uploaded_bytes: 0,
             uploaded_catalogue: 0,
+            lane: None,
+        }
+    }
+
+    /// Sends chunks over the data lane. `Ok(false)`: the lane failed and is
+    /// dropped; the caller sends them over gRPC.
+    fn put_lane(&mut self, frames: &[Vec<u8>]) -> Result<bool, Error> {
+        let Some(lane) = self.lane.as_mut() else {
+            return Ok(false);
+        };
+        let Ok(session) = <[u8; 16]>::try_from(self.session.as_slice()) else {
+            return Ok(false);
+        };
+        self.backoff.pause_while_busy();
+        self.throttle
+            .wait(frames.iter().map(|f| f.len() as u64).sum());
+        match self.rt.block_on(lane.put(session, frames.to_vec())) {
+            Ok(o) if o.full => Err(self.status(full_status())),
+            Ok(o) if o.rejected > 0 => Err(Error::Rejected(o.rejected)),
+            Ok(_) => {
+                fault_after_put();
+                Ok(true)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "data lane failed; continuing over gRPC");
+                self.lane = None;
+                Ok(false)
+            }
         }
     }
 
@@ -140,6 +170,9 @@ impl Uploader {
     }
 
     fn put(&mut self, frames: Vec<Vec<u8>>) -> Result<(), Error> {
+        if self.put_lane(&frames)? {
+            return Ok(());
+        }
         let mut batch = Vec::new();
         let mut bytes = 0;
         let send = |batch: &mut Vec<PutChunk>, this: &mut Self| -> Result<(), Error> {
@@ -327,6 +360,15 @@ fn finish_hooks(
             .map(|e| (std::path::PathBuf::from("post hook"), e)),
     );
     Ok(r)
+}
+
+/// The error a DR gives when it is full (as the data lane reports it).
+fn full_status() -> tonic::Status {
+    let mut md = tonic::metadata::MetadataMap::new();
+    if let Ok(v) = soor_proto::errors::QUOTA_FULL.parse() {
+        md.insert(soor_proto::errors::METADATA_KEY, v);
+    }
+    tonic::Status::with_metadata(tonic::Code::ResourceExhausted, "the DR is full", md)
 }
 
 /// Takes the filesystem snapshots a group's folders ask for. Returns the
@@ -597,6 +639,15 @@ impl Run<'_> {
         }
     }
 
+    /// The data lane to `dr`, as the configuration asks.
+    pub(crate) async fn lane(&self, dr: &Dr) -> Option<crate::lane::Lane> {
+        use crate::config::Transport;
+        match self.cfg.transport.value {
+            Transport::Grpc => None,
+            _ => dr.open_lane(self.cfg.lane_streams).await,
+        }
+    }
+
     fn cache(&self) -> Result<crate::cache::Cache, Error> {
         crate::cache::Cache::open(&self.cfg.cache_dir.value, self.cfg.cache_max_bytes)
     }
@@ -632,8 +683,10 @@ impl Run<'_> {
             let rt = Handle::current();
             let sess = session.clone();
             let ids = all.clone();
+            let mut lane = self.lane(dr).await;
             let complete = tokio::task::block_in_place(|| {
                 let mut up = Uploader::limited(rt, rpc, addr, sess, &self.cfg.limits);
+                up.lane = lane.take();
                 let missing = up.missing(&ids)?;
                 let mut frames = Vec::new();
                 for i in missing {
@@ -1002,6 +1055,7 @@ impl Run<'_> {
         // At most two passes: the second without the cache if it turned out
         // to reference chunks the DR no longer has.
         let mut attempt = 0;
+        let mut lane = self.lane(dr).await;
         let (scanned, up) = loop {
             attempt += 1;
             let ring = self.ring;
@@ -1021,6 +1075,7 @@ impl Run<'_> {
             let rt = Handle::current();
             let result = tokio::task::block_in_place(|| {
                 let mut up = Uploader::limited(rt, rpc, addr, session, &limits);
+                up.lane = lane.take();
                 let refs: Vec<&Folder> = folders.iter().collect();
                 // The frozen view lives until the scan is done.
                 let (mut frozen, read_from) = snapshot(&refs, &snapshot_socket)?;

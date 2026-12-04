@@ -72,8 +72,9 @@ impl Cluster {
         let data = tempfile::tempdir().unwrap();
         let now = soor_dr::system_now();
         soor_dr::init(data.path(), now()).unwrap();
-        let (peers, backup, admin_l) = rt.block_on(async {
+        let (peers, backup, admin_l, data_l) = rt.block_on(async {
             (
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
                 tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
                 tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
                 tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
@@ -99,6 +100,7 @@ impl Cluster {
                 soor_dr::Listeners {
                     backup,
                     agent_tls: true,
+                    data: Some(data_l),
                     peers: Some(peers),
                     admin: Some((admin_l, path)),
                 },
@@ -269,6 +271,8 @@ fn an_agent_enrolls_with_its_code_backs_up_and_can_be_revoked() {
     assert!(out.contains("certificate stored"), "{out}");
     let (code, out) = a.run(&["backup"]);
     assert_eq!(code, 0, "{out}");
+    // The chunks went over the TLS data lane with the agent's certificate.
+    assert!(c.dr.lane_chunks().0 > 0);
     let (code, out) = a.run(&["snapshots"]);
     assert_eq!(code, 0, "{out}");
     assert!(!out.contains("no snapshots"), "{out}");

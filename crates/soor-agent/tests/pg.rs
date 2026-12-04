@@ -317,6 +317,7 @@ async fn restore_and_check(
     let fetch = soor_agent::restore::Fetcher {
         rt: tokio::runtime::Handle::current(),
         rpc: d.rpc.clone(),
+        lane: std::sync::Mutex::new(None),
     };
     let summary = tokio::task::block_in_place(|| {
         soor_agent::pg::restore::restore(

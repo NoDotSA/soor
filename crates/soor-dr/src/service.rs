@@ -93,6 +93,11 @@ pub struct Dr {
     pub(crate) enrollments: Arc<Mutex<crate::enroll::Enrollments>>,
     /// The chain the agent port presents (set when it serves TLS).
     pub(crate) agent_cert: Arc<std::sync::OnceLock<Arc<crate::tls::CertSlot>>>,
+    /// The data lane's port and transports, announced in handshakes.
+    pub(crate) lane: Arc<std::sync::OnceLock<(u16, u32)>>,
+    /// Chunks received and sent over the data lane.
+    pub(crate) lane_in: Arc<AtomicU64>,
+    pub(crate) lane_out: Arc<AtomicU64>,
 }
 
 /// Agents are refused while a DR lags this many entries behind its peers.
@@ -142,7 +147,18 @@ impl Dr {
             snapshot_at: Arc::new(AtomicU64::new(first_snapshot)),
             enrollments: Arc::new(Mutex::new(crate::enroll::Enrollments::default())),
             agent_cert: Arc::new(std::sync::OnceLock::new()),
+            lane: Arc::new(std::sync::OnceLock::new()),
+            lane_in: Arc::new(AtomicU64::new(0)),
+            lane_out: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Chunks received and sent over the data lane since start.
+    pub fn lane_chunks(&self) -> (u64, u64) {
+        (
+            self.lane_in.load(Ordering::Relaxed),
+            self.lane_out.load(Ordering::Relaxed),
+        )
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -636,6 +652,60 @@ fn store_batch(
     Ok((keep.len() as u64, rejected))
 }
 
+/// Stores chunks for a session, one status per frame (data lane `ACK`):
+/// stored (or already there), rejected, or the DR is full.
+pub(crate) fn store_statuses(
+    s: &mut Store,
+    agent: Agent,
+    session: &[u8; 16],
+    frames: &[Vec<u8>],
+    now: u64,
+) -> Result<Vec<u8>, Status> {
+    use soor_proto::lane::{FULL, REJECTED, STORED};
+    let info = s.touch_session(agent, session, now).map_err(store_status)?;
+    let mut out = vec![REJECTED; frames.len()];
+    let mut idx = Vec::new();
+    let mut refs: Vec<&[u8]> = Vec::with_capacity(frames.len());
+    for (i, f) in frames.iter().enumerate() {
+        if f.len() > MAX_FRAMED_ON_WIRE {
+            continue;
+        }
+        match format::parse_framed(f) {
+            Ok(h) if !matches!(h.kind, Kind::Data | Kind::Catalogue) => {}
+            _ => {
+                idx.push(i);
+                refs.push(f);
+            }
+        }
+    }
+    let results = match s.put_batch(&refs, info.priority, now) {
+        Ok(r) => r,
+        Err(e) => {
+            let st = store_status(e);
+            if st
+                .metadata()
+                .get(errors::METADATA_KEY)
+                .and_then(|v| v.to_str().ok())
+                == Some(errors::QUOTA_FULL)
+            {
+                return Ok(vec![FULL; frames.len()]);
+            }
+            return Err(st);
+        }
+    };
+    let mut keep = Vec::new();
+    for (r, i) in results.into_iter().zip(idx) {
+        if let PutResult::Stored(id) | PutResult::Duplicate(id) = r {
+            keep.push(id);
+            if let Some(o) = out.get_mut(i) {
+                *o = STORED;
+            }
+        }
+    }
+    s.pin(agent, session, &keep, now).map_err(store_status)?;
+    Ok(out)
+}
+
 #[tonic::async_trait]
 impl Backup for Dr {
     async fn handshake(&self, req: Request<Hello>) -> Result<Response<HelloReply>, Status> {
@@ -696,6 +766,8 @@ impl Backup for Dr {
             log_lag: self.lag.load(Ordering::Relaxed),
             software: crate::SOFTWARE.to_owned(),
             removed_drs,
+            data_port: self.lane.get().map_or(0, |l| u32::from(l.0)),
+            data_transports: self.lane.get().map_or(0, |l| l.1),
             ..HelloReply::default()
         }))
     }

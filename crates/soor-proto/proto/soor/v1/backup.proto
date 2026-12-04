@@ -43,6 +43,8 @@ message HelloReply {
   bytes removal = 10;              // DRs: the signed DrRemoved entry, when removed
   string software = 11;            // the responder's release, "x.y.z"
   repeated NodeId removed_drs = 12; // agents: DRs removed from the cluster; refuse them
+  uint32 data_port = 13;           // the data lane's port, 0 = none
+  uint32 data_transports = 14;     // bit 1 TCP (TLS, kernel TLS), bit 2 QUIC
 }
 
 // The highest entry of one DR's log held by the responder.

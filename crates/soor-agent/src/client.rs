@@ -187,6 +187,33 @@ pub struct Dr {
     pub enroll: EnrollmentClient<Channel>,
     seen: SeenDr,
     state: Option<std::path::PathBuf>,
+    /// How to secure data lane connections to this DR.
+    lane_sec: Option<crate::lane::Security>,
+    /// The DR's data lane port, from the handshake (`None`: it has none).
+    pub lane_port: Option<u16>,
+}
+
+/// The data lane's security for an identity: the same certificates as the
+/// control lane.
+fn lane_security(id: &Identity) -> Option<crate::lane::Security> {
+    match id.trust {
+        Trust::InsecureDev => Some(crate::lane::Security::InsecureDev(id.node)),
+        Trust::None => None,
+        Trust::Cluster(fingerprint) => {
+            let key = id.key.as_ref()?;
+            let cfg = soor_auth::tls::cluster_client_config(
+                key,
+                id.chain.clone(),
+                fingerprint,
+                None,
+                id.removed.clone(),
+            )
+            .ok()?;
+            Some(crate::lane::Security::Tls(Arc::new(
+                soor_auth::tls::lane_client_config(cfg),
+            )))
+        }
+    }
 }
 
 impl Dr {
@@ -210,6 +237,8 @@ impl Dr {
             enroll: EnrollmentClient::new(ch),
             seen,
             state: id.state.clone(),
+            lane_sec: lane_security(id),
+            lane_port: None,
         })
     }
 
@@ -256,6 +285,10 @@ impl Dr {
             Ok(r) => r.into_inner(),
             Err(s) => return Err(self.status(s)),
         };
+        self.lane_port = (r.data_transports & soor_proto::lane::TRANSPORT_TCP != 0)
+            .then(|| u16::try_from(r.data_port).ok())
+            .flatten()
+            .filter(|p| *p != 0);
         // Remember removed DRs, so they are refused from now on.
         let removed: Vec<[u8; 32]> = r
             .removed_drs
@@ -281,4 +314,30 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+impl Dr {
+    /// Opens the data lane to this DR with `streams` parallel streams, if
+    /// it has one; `None` (gRPC is used) when it cannot be reached.
+    pub async fn open_lane(&self, streams: usize) -> Option<crate::lane::Lane> {
+        let (Some(port), Some(sec)) = (self.lane_port, self.lane_sec.as_ref()) else {
+            return None;
+        };
+        let host = match self.address.rsplit_once(':') {
+            Some((h, _)) => h,
+            None => self.address.as_str(),
+        };
+        let addr = format!("{host}:{port}");
+        match crate::lane::Lane::connect(&addr, sec, streams).await {
+            Ok(l) => {
+                let (n, kernel) = l.streams();
+                tracing::debug!(%addr, streams = n, kernel_tls = kernel, "data lane open");
+                Some(l)
+            }
+            Err(e) => {
+                tracing::warn!(%addr, error = %e, "data lane unavailable; using gRPC");
+                None
+            }
+        }
+    }
 }
