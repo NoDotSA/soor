@@ -55,6 +55,8 @@ pub enum Error {
     Restore(String),
     #[error("protocol error: {0}")]
     Protocol(&'static str),
+    #[error("database: {0}")]
+    Database(String),
 }
 
 impl Error {

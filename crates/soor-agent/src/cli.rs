@@ -458,7 +458,7 @@ async fn list(dr: &mut Dr) -> Result<Vec<SnapshotInfo>, Error> {
 }
 
 /// Snapshots and database log segments.
-pub(crate) async fn list_all(dr: &mut Dr) -> Result<Vec<SnapshotInfo>, Error> {
+pub async fn list_all(dr: &mut Dr) -> Result<Vec<SnapshotInfo>, Error> {
     match dr
         .rpc
         .list_snapshots(ListSnapshotsReq { agent: None })

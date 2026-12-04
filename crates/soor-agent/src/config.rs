@@ -389,6 +389,7 @@ pub fn parse_duration_ms(s: &str) -> Option<u64> {
         "s" => 1_000,
         "m" => 60_000,
         "h" => 3_600_000,
+        "d" => 86_400_000,
         _ => return None,
     };
     n.checked_mul(mul).filter(|&v| v > 0)
@@ -416,7 +417,50 @@ pub struct Config {
     pub limits: Limits,
     pub default_exclusions: Setting<bool>,
     pub folders: Vec<Folder>,
+    /// Databases whose log is streamed.
+    pub databases: Vec<Database>,
 }
+
+/// A database whose transaction log is streamed continuously, with
+/// periodic base backups (`[[database]]`).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct Database {
+    /// `postgres` (the only engine so far).
+    pub engine: String,
+    /// libpq connection string; may hold a password, so never shown.
+    #[serde(serialize_with = "hidden")]
+    pub connection: String,
+    /// A file holding the password (instead of putting it in the config).
+    pub password_file: Option<PathBuf>,
+    /// The physical replication slot (also names the database here).
+    pub slot: String,
+    pub base_backup_every_ms: u64,
+    pub wal_flush_ms: u64,
+    pub slot_lag_alert_bytes: u64,
+    /// Drop the slot (and take a fresh base backup) when the server keeps
+    /// more WAL for it than this; off unless set.
+    pub slot_lag_drop_bytes: Option<u64>,
+    /// How long base backups are kept (the log follows them).
+    pub retention: Retention,
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Database")
+            .field("engine", &self.engine)
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
+    }
+}
+
+fn hidden<S: serde::Serializer>(_: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str("(not shown)")
+}
+
+/// Database defaults.
+pub const DEFAULT_BASE_BACKUP_EVERY_MS: u64 = 7 * 86_400_000;
+pub const DEFAULT_WAL_FLUSH_MS: u64 = 5_000;
+pub const DEFAULT_SLOT_LAG_ALERT: u64 = 20_000_000_000;
 
 /// Folders sharing a priority and a retention policy: each run of a group
 /// commits one snapshot.
@@ -556,6 +600,8 @@ struct RawConfig {
     helpers: Option<Spanned<RawHelpers>>,
     #[serde(default)]
     folder: Vec<Spanned<RawFolder>>,
+    #[serde(default)]
+    database: Vec<Spanned<RawDatabase>>,
 }
 
 #[derive(Deserialize)]
@@ -597,6 +643,19 @@ struct RawFolder {
     retention: Option<Spanned<toml::Value>>,
     hooks: Option<Spanned<toml::Value>>,
     snapshot: Option<Spanned<String>>,
+}
+
+#[derive(Deserialize)]
+struct RawDatabase {
+    engine: Option<Spanned<String>>,
+    connection: Option<Spanned<String>>,
+    password_file: Option<Spanned<String>>,
+    slot: Option<Spanned<String>>,
+    base_backup_every: Option<Spanned<String>>,
+    wal_flush_seconds: Option<Spanned<i64>>,
+    slot_lag_alert: Option<Spanned<String>>,
+    slot_lag_drop: Option<Spanned<String>>,
+    retention: Option<Spanned<toml::Value>>,
 }
 
 /// Known keys: name, and the schema of its value.
@@ -674,6 +733,20 @@ const TOP: &[(&str, Schema)] = &[
         ]),
     ),
     ("folder", Schema::TableArray(FOLDER)),
+    (
+        "database",
+        Schema::TableArray(&[
+            ("engine", Schema::Leaf),
+            ("connection", Schema::Leaf),
+            ("password_file", Schema::Leaf),
+            ("slot", Schema::Leaf),
+            ("base_backup_every", Schema::Leaf),
+            ("wal_flush_seconds", Schema::Leaf),
+            ("slot_lag_alert", Schema::Leaf),
+            ("slot_lag_drop", Schema::Leaf),
+            ("retention", Schema::Table(RETENTION)),
+        ]),
+    ),
 ];
 
 fn check_unknown(
@@ -1082,6 +1155,8 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
         }
     }
 
+    let databases = parse_databases(&raw.database, &mut d);
+
     report.diagnostics = d.list;
     report.diagnostics.sort_by_key(|x| x.line.unwrap_or(0));
     if let Some(config_version) = version
@@ -1102,9 +1177,106 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             limits,
             default_exclusions,
             folders: folders.into_iter().map(|(f, _)| f).collect(),
+            databases,
         });
     }
     report
+}
+
+fn parse_databases(raw: &[Spanned<RawDatabase>], d: &mut Diags<'_>) -> Vec<Database> {
+    let mut out: Vec<Database> = Vec::new();
+    for r in raw {
+        let span = r.span();
+        let r = r.get_ref();
+        let engine = r.engine.as_ref().map_or("", |e| e.get_ref().as_str());
+        if engine != "postgres" {
+            d.err(
+                &span,
+                "`engine` must be \"postgres\" (the only database supported so far)",
+            );
+            continue;
+        }
+        let Some(connection) = r.connection.as_ref() else {
+            d.err(&span, "a database needs a `connection` string");
+            continue;
+        };
+        if let Err(e) = crate::pg::conninfo::parse(connection.get_ref()) {
+            d.err(&connection.span(), format!("connection: {e}"));
+            continue;
+        }
+        let Some(slot) = r.slot.as_ref() else {
+            d.err(&span, "a database needs a replication `slot` name");
+            continue;
+        };
+        if !crate::pg::stream::valid_slot(slot.get_ref()) {
+            d.err(
+                &slot.span(),
+                "slot names use lowercase letters, digits and `_` (at most 63)",
+            );
+            continue;
+        }
+        if out.iter().any(|o| &o.slot == slot.get_ref()) {
+            d.err(&slot.span(), "two databases use the same slot");
+            continue;
+        }
+        let mut ok = true;
+        let base_backup_every_ms = match &r.base_backup_every {
+            None => DEFAULT_BASE_BACKUP_EVERY_MS,
+            Some(v) => parse_duration_ms(v.get_ref()).unwrap_or_else(|| {
+                d.err(&v.span(), "base_backup_every looks like 7d, 24h or 90m");
+                ok = false;
+                0
+            }),
+        };
+        let wal_flush_ms = match &r.wal_flush_seconds {
+            None => DEFAULT_WAL_FLUSH_MS,
+            Some(v) => match u64::try_from(*v.get_ref()) {
+                Ok(n) if (1..=3600).contains(&n) => n * 1000,
+                _ => {
+                    d.err(&v.span(), "wal_flush_seconds must be 1 to 3600");
+                    ok = false;
+                    0
+                }
+            },
+        };
+        let mut size = |v: &Option<Spanned<String>>, what: &str| match v {
+            None => None,
+            Some(v) => match parse_size(v.get_ref()) {
+                Some(n) if n > 0 => Some(n),
+                _ => {
+                    d.err(&v.span(), format!("{what} looks like 20GB"));
+                    ok = false;
+                    None
+                }
+            },
+        };
+        let slot_lag_alert_bytes =
+            size(&r.slot_lag_alert, "slot_lag_alert").unwrap_or(DEFAULT_SLOT_LAG_ALERT);
+        let slot_lag_drop_bytes = size(&r.slot_lag_drop, "slot_lag_drop");
+        let retention = match &r.retention {
+            None => Some(Retention::default_for(Priority::High)),
+            Some(v) => parse_retention(v, Retention::default_for(Priority::High), d),
+        };
+        let password_file = r
+            .password_file
+            .as_ref()
+            .and_then(|p| absolute(p, "password_file", d));
+        let (true, Some(retention)) = (ok, retention) else {
+            continue;
+        };
+        out.push(Database {
+            engine: engine.to_owned(),
+            connection: connection.get_ref().clone(),
+            password_file,
+            slot: slot.get_ref().clone(),
+            base_backup_every_ms,
+            wal_flush_ms,
+            slot_lag_alert_bytes,
+            slot_lag_drop_bytes,
+            retention,
+        });
+    }
+    out
 }
 
 /// A folder's `retention = { daily = 30, ... }`: fields replace the

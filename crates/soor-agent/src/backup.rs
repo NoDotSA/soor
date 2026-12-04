@@ -8,6 +8,8 @@
 
 use std::collections::HashSet;
 
+pub mod database;
+
 use soor_core::catalogue::pb::{NodeId as PbNodeId, SnapshotRecord};
 use soor_core::format::FORMAT_VERSION;
 use soor_core::{ChunkPtr, KeyRing, Sealed};

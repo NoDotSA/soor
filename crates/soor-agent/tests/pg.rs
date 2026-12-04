@@ -2,6 +2,8 @@
 //! of a PostgreSQL 15+ server whose user may replicate.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+mod common;
+
 use soor_agent::pg::conn::Conn;
 use soor_agent::pg::conninfo;
 
@@ -178,4 +180,118 @@ async fn wal_streams_from_a_slot_in_contiguous_segments() {
     let s2 = Streamer::start(&ci, &slot).await.unwrap();
     assert!(!s2.created_slot);
     assert_eq!(s2.confirmed(), b.end_lsn);
+}
+
+/// An agent with one database, backing up to a test DR.
+struct DbAgent {
+    _dir: tempfile::TempDir,
+    cfg: soor_agent::config::Config,
+    state: soor_agent::state::StateDir,
+    db: soor_agent::db::StateDb,
+    ring: soor_core::KeyRing,
+    node: [u8; 32],
+}
+
+impl DbAgent {
+    fn new(dr: &common::TestDr, slot: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = std::env::var("SOOR_TEST_PG").unwrap();
+        let cfg = common::write_config(
+            dir.path(),
+            &[&dr.addr],
+            &format!(
+                "[[database]]
+engine = \"postgres\"
+connection = {conn:?}
+slot = \"{slot}\"
+wal_flush_seconds = 1
+"
+            ),
+        );
+        let c = cfg.to_str().unwrap();
+        assert_eq!(common::soor(&["init", "--config", c, "--silent"], "").0, 0);
+        assert_eq!(common::soor(&["key", "init", "--config", c], "").0, 0);
+        let cfg = soor_agent::config::load(&cfg, soor_agent::config::Options::default())
+            .config
+            .unwrap();
+        let state = soor_agent::state::StateDir::open(&dir.path().join("state")).unwrap();
+        let ring = state.key_ring().unwrap();
+        let db = soor_agent::db::StateDb::open(state.path()).unwrap();
+        let node = state.node_key().unwrap().node_id();
+        Self {
+            _dir: dir,
+            cfg,
+            state,
+            db,
+            ring,
+            node,
+        }
+    }
+
+    fn run(&self) -> soor_agent::backup::Run<'_> {
+        soor_agent::backup::Run {
+            cfg: &self.cfg,
+            state: &self.state,
+            db: &self.db,
+            ring: &self.ring,
+            node: self.node,
+            only: vec![],
+        }
+    }
+}
+
+#[test]
+fn base_backups_and_log_segments_reach_the_dr() {
+    let Some(ci) = server() else { return };
+    let dr = common::TestDr::start(0);
+    let slot = format!("soor_test_e2e_{}", std::process::id());
+    let _guard = SlotGuard(ci.clone(), slot.clone());
+    let a = DbAgent::new(&dr, &slot);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(e2e(&ci, &dr, &a, &slot));
+}
+
+async fn e2e(ci: &conninfo::ConnInfo, dr: &common::TestDr, a: &DbAgent, slot: &str) {
+    use soor_agent::client::{Dr, Identity};
+    use soor_agent::pg::stream::Streamer;
+    use std::time::Duration;
+    let ci = ci.clone();
+    let run = a.run();
+    let db = &a.cfg.databases[0];
+    let mut d = Dr::connect(&dr.addr, &Identity::insecure_dev(a.node))
+        .await
+        .unwrap();
+    d.handshake(soor_agent::client::now_ms()).await.unwrap();
+
+    // Streaming first (the slot keeps WAL from here), then a base backup.
+    let mut s = Streamer::start(&ci, slot).await.unwrap();
+    let base = run.base_backup(&mut d, db).await.unwrap();
+    assert!(base.stats.files > 100);
+    let session = run.open_stream(&mut d, db).await.unwrap();
+    make_wal(&ci, "e2e").await;
+    let mut segs = 0;
+    while segs < 2 {
+        let seg = s.next(Duration::from_secs(1), 16 << 20).await.unwrap();
+        run.store_segment(&mut d, &session, db, s.system, &seg)
+            .await
+            .unwrap();
+        s.confirm(seg.end_lsn).await.unwrap();
+        segs += 1;
+    }
+    drop(s);
+
+    let list = soor_agent::cli::list_all(&mut d).await.unwrap();
+    let id = run.database_id(db).unwrap();
+    let bases: Vec<_> = list.iter().filter(|x| x.kind == 0).collect();
+    let logs: Vec<_> = list.iter().filter(|x| x.kind == 1).collect();
+    assert_eq!(bases.len(), 1);
+    assert_eq!(bases[0].series_id, id);
+    assert_eq!(logs.len(), 2);
+    assert!(
+        logs.iter()
+            .all(|l| l.database_id == id && l.series_id == id && l.root.is_none())
+    );
 }
