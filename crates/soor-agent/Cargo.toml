@@ -21,6 +21,9 @@ hex = "=0.4.3"
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 ignore = "=0.4.35"
 jiff = "=1.1.0"
+postgres-protocol = "=0.6.13"
+bytes = "=1.12.2"
+fallible-iterator = "=0.2.0"
 prost = "=0.14.6"
 redb = "=5.0.0"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
