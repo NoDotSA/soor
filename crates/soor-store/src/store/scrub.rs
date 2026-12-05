@@ -183,9 +183,11 @@ impl Store {
         let left_ms = deadline.saturating_sub(now_ms).max(1000);
         let left_bytes = st.pass_bytes.saturating_sub(st.done_bytes);
         // Bytes per second that finish the pass on time; segments sealed
-        // since the pass began are checked at the full rate.
+        // since the pass began are checked at the full rate. A late pass
+        // reads at the full rate too: its plan (bytes counted at its start)
+        // no longer says what is left once segments come and go.
         let needed = u128::from(left_bytes) * 1000 / u128::from(left_ms);
-        let rate = if left_bytes == 0 {
+        let rate = if left_bytes == 0 || now_ms >= deadline {
             cap
         } else {
             needed.min(cap)

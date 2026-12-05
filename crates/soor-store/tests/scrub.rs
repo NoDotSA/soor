@@ -123,7 +123,11 @@ fn a_late_pass_reads_at_the_rate_limit_even_when_its_plan_shrank() {
     // the big segments sealed afterwards must still be read once the pass
     // is late, not at the tiny plan's pace. One disk, as on a small DR.
     let rig = Rig::new(1);
-    let mut s = open_with(&rig, |c| c.scrub_interval_ms = 1_000);
+    let mut s = open_with(&rig, |c| {
+        c.scrub_interval_ms = 1_000;
+        // Room for one big segment.
+        c.segment_max_bytes = 4 << 20;
+    });
     let tiny = KeyRing::new(MasterKey::from_bytes([4; 32]))
         .seal(Kind::Data, b"tiny", CompressionMode::Never)
         .unwrap();
@@ -143,8 +147,8 @@ fn a_late_pass_reads_at_the_rate_limit_even_when_its_plan_shrank() {
         "the tiny one is gone"
     );
     fill(&mut s, 60);
-    let n = s.sealed_segments().unwrap().len();
-    assert!(n >= 3);
+    let big = s.sealed_segments().unwrap();
+    assert_eq!(big.len(), 1, "one segment of about 600 kB");
     let mut finished = None;
     for t in 1..=5u64 {
         if s.scrub(late + t * 1000).unwrap().pass_finished {
