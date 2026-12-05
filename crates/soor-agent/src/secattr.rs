@@ -114,33 +114,39 @@ pub fn set_xattrs(_path: &Path, attrs: &[Xattr]) -> Vec<String> {
 }
 
 /// The security descriptor of `path` (owner, group, DACL; self-relative).
+/// Read through a handle opened with backup semantics, so the backup right
+/// reads it where the file's permissions would not let the agent.
 #[cfg(windows)]
 pub fn security_descriptor(path: &Path) -> Vec<u8> {
     #![allow(unsafe_code)]
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetFileSecurityW,
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetKernelObjectSecurity,
         OWNER_SECURITY_INFORMATION,
     };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let Ok(f) = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .share_mode(7)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return Vec::new();
+    };
+    let h = f.as_raw_handle();
     let what = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut need = 0u32;
     // SAFETY: a null buffer of length 0 asks for the size needed.
-    unsafe { GetFileSecurityW(wide.as_ptr(), what, std::ptr::null_mut(), 0, &mut need) };
+    unsafe { GetKernelObjectSecurity(h, what, std::ptr::null_mut(), 0, &mut need) };
     if need == 0 || need as usize > MAX_BYTES {
         return Vec::new();
     }
     let mut buf = vec![0u8; need as usize];
-    // SAFETY: `buf` holds `need` writable bytes.
-    let ok = unsafe {
-        GetFileSecurityW(
-            wide.as_ptr(),
-            what,
-            buf.as_mut_ptr().cast(),
-            need,
-            &mut need,
-        )
-    };
+    // SAFETY: `buf` holds `need` writable bytes; the handle is open.
+    let ok = unsafe { GetKernelObjectSecurity(h, what, buf.as_mut_ptr().cast(), need, &mut need) };
     if ok == 0 {
         return Vec::new();
     }
