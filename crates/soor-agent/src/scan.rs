@@ -451,6 +451,8 @@ impl Walk<'_, '_> {
         }
         self.sink.reuse(&all)?;
         self.stats.files += rec.files;
+        // Its files are unchanged too (not even listed).
+        self.stats.unchanged += rec.files;
         self.stats.dirs += rec.dirs;
         self.stats.logical_bytes += rec.bytes;
         self.stats.reused_dirs += 1;
