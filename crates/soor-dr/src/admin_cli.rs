@@ -342,6 +342,46 @@ pub fn update_published(binary: &[u8], minisig: &str) -> Result<Vec<u8>, Error> 
     .encode_to_vec())
 }
 
+/// A webhook target: the secret sealed to each current DR (`members`:
+/// node ID and public key).
+pub fn alert_target(
+    id: &str,
+    url: &str,
+    secret: &[u8],
+    quiet_hours: &str,
+    min_severity: u32,
+    members: &[([u8; 32], [u8; 32])],
+) -> Result<Vec<u8>, Error> {
+    let mut secrets = Vec::new();
+    for (node, pk) in members {
+        secrets.push(pb::SealedKey {
+            node: Some(self::node(node)),
+            sealed: soor_auth::delivery::seal_for(pk, node, secret)
+                .map_err(|e| Error::Admin(e.to_string()))?,
+        });
+    }
+    Ok(pb::AlertTargetChanged {
+        target_id: id.to_owned(),
+        kind: "webhook".into(),
+        url: url.to_owned(),
+        secret_hash: blake3::hash(secret).as_bytes().to_vec(),
+        secrets,
+        quiet_hours: quiet_hours.to_owned(),
+        min_severity,
+        removed: false,
+    }
+    .encode_to_vec())
+}
+
+pub fn alert_target_removed(id: &str) -> Vec<u8> {
+    pb::AlertTargetChanged {
+        target_id: id.to_owned(),
+        removed: true,
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 /// Approves a management server by its Ed25519 public key.
 pub fn management_approved(public_key: &[u8; 32], name: &str) -> Vec<u8> {
     pb::ManagementApproved {
@@ -644,6 +684,16 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
         types::REQUEST_OBJECTED => pb::RequestObjected::decode(payload).map_or_else(
             |_| "malformed".into(),
             |r| format!("object to request {}: {}", hex::encode(&r.request_id), r.note),
+        ),
+        types::ALERT_TARGET_CHANGED => pb::AlertTargetChanged::decode(payload).map_or_else(
+            |_| "change an alert target (unreadable)".into(),
+            |t| {
+                if t.removed {
+                    format!("REMOVE alert target {}", t.target_id)
+                } else {
+                    format!("send alerts to {} ({})", t.target_id, t.url)
+                }
+            },
         ),
         types::MANAGEMENT_APPROVED => pb::ManagementApproved::decode(payload).map_or_else(
             |_| "approve a management server (unreadable)".into(),

@@ -113,6 +113,10 @@ pub struct Cluster {
     pub licence: Option<InstalledLicence>,
     /// The published key file (none until an admin publishes it).
     pub key_ring: Option<KeyRingState>,
+    /// Webhook targets, by ID.
+    pub alert_targets: BTreeMap<String, AlertTarget>,
+    /// The latest alerts, oldest first (at most `RECENT_ALERTS`).
+    pub alerts: std::collections::VecDeque<Alert>,
     /// Approved management servers.
     pub managements: BTreeMap<[u8; 32], Management>,
     /// Published release binaries, by (component, platform, version).
@@ -208,6 +212,39 @@ pub struct KeyRingState {
     /// Per added key: its reason and the copies sealed to each agent.
     pub added: BTreeMap<u32, (u32, SealedCopies)>,
 }
+
+/// A webhook alerts go to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertTarget {
+    pub id: String,
+    pub url: String,
+    pub secret_hash: [u8; 32],
+    /// The secret, sealed to each DR that holds it.
+    pub secrets: BTreeMap<[u8; 32], Vec<u8>>,
+    pub quiet_hours: String,
+    pub min_severity: u32,
+}
+
+/// An alert as the log has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alert {
+    pub event_id: [u8; 16],
+    pub kind: String,
+    pub severity: u32,
+    pub source: [u8; 32],
+    pub source_name: String,
+    pub summary: String,
+    pub details: String,
+    pub cluster_wide: bool,
+    /// Delivered before it reached the log (an agent's own webhook).
+    pub delivered: bool,
+    /// The DR that wrote it, and when.
+    pub writer: [u8; 32],
+    pub at: Hlc,
+}
+
+/// Alerts kept in the fold (older ones stay in the log).
+pub const RECENT_ALERTS: usize = 2000;
 
 /// A management server admins approved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1311,6 +1348,90 @@ impl Cluster {
                     if k.key_id > 1 {
                         st.added.insert(k.key_id, (k.reason, sealed));
                     }
+                }
+                Ok(())
+            }
+            types::ALERT_TARGET_CHANGED => {
+                let t = pb::AlertTargetChanged::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                if t.target_id.is_empty() || t.target_id.len() > 64 {
+                    return Err(Refused::Malformed);
+                }
+                if !t.removed
+                    && (t.kind != "webhook" || !t.url.starts_with("http") || t.min_severity > 2)
+                {
+                    return Err(Refused::Malformed);
+                }
+                let secret_hash = if t.removed {
+                    [0; 32]
+                } else {
+                    key32(&t.secret_hash)?
+                };
+                let mut secrets = BTreeMap::new();
+                for s in t.secrets {
+                    secrets.insert(node_of(s.node.as_ref())?, s.sealed);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                if t.removed {
+                    self.alert_targets.remove(&t.target_id);
+                } else {
+                    self.alert_targets.insert(
+                        t.target_id.clone(),
+                        AlertTarget {
+                            id: t.target_id,
+                            url: t.url,
+                            secret_hash,
+                            secrets,
+                            quiet_hours: t.quiet_hours,
+                            min_severity: t.min_severity,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            types::ALERT_SECRET_SHARED => {
+                if !self.is_member(&e.dr_id) {
+                    return Err(Refused::NotAMember);
+                }
+                let s = pb::AlertSecretShared::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let sealed = s.secret.ok_or(Refused::Malformed)?;
+                let node = node_of(sealed.node.as_ref())?;
+                let t = self
+                    .alert_targets
+                    .get_mut(&s.target_id)
+                    .ok_or(Refused::Malformed)?;
+                // Only for a DR that lacks it; the receiver checks the hash.
+                t.secrets.entry(node).or_insert(sealed.sealed);
+                Ok(())
+            }
+            types::ALERT_RAISED => {
+                if !self.is_member(&e.dr_id) {
+                    return Err(Refused::NotAMember);
+                }
+                let a = pb::AlertRaised::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let event_id: [u8; 16] = a
+                    .event_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refused::Malformed)?;
+                self.alerts.push_back(Alert {
+                    event_id,
+                    kind: a.r#type,
+                    severity: a.severity.min(2),
+                    source: node_of(a.source.as_ref())?,
+                    source_name: a.source_name,
+                    summary: a.summary,
+                    details: a.details,
+                    cluster_wide: a.cluster_wide,
+                    delivered: a.delivered,
+                    writer: e.dr_id,
+                    at: e.hlc,
+                });
+                while self.alerts.len() > RECENT_ALERTS {
+                    self.alerts.pop_front();
                 }
                 Ok(())
             }

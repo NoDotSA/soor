@@ -427,6 +427,16 @@ pub struct Config {
     pub databases: Vec<Database>,
     /// Scheduled restore tests.
     pub verify: Verify,
+    /// This machine's own webhook, used when no DR is reachable.
+    pub alerts: Option<AgentWebhook>,
+}
+
+/// `[alerts]`: a webhook the agent calls itself when it cannot reach a DR.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AgentWebhook {
+    pub url: String,
+    /// File holding the shared secret (never in this config).
+    pub secret_file: PathBuf,
 }
 
 /// Restore tests run on a schedule (`[verify]`).
@@ -647,6 +657,13 @@ struct RawConfig {
     #[serde(default)]
     database: Vec<Spanned<RawDatabase>>,
     verify: Option<Spanned<RawVerify>>,
+    alerts: Option<Spanned<RawAlerts>>,
+}
+
+#[derive(Deserialize)]
+struct RawAlerts {
+    webhook: Option<Spanned<String>>,
+    secret_file: Option<Spanned<String>>,
 }
 
 #[derive(Deserialize)]
@@ -789,6 +806,10 @@ const TOP: &[(&str, Schema)] = &[
         ]),
     ),
     ("folder", Schema::TableArray(FOLDER)),
+    (
+        "alerts",
+        Schema::Table(&[("webhook", Schema::Leaf), ("secret_file", Schema::Leaf)]),
+    ),
     (
         "verify",
         Schema::Table(&[
@@ -1260,6 +1281,25 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             verify.hook = Some(h.get_ref().clone());
         }
     }
+    let mut alerts = None;
+    if let Some(a) = &raw.alerts {
+        let a = a.get_ref();
+        match (&a.webhook, &a.secret_file) {
+            (Some(u), Some(f)) => {
+                if u.get_ref().starts_with("https://") || u.get_ref().starts_with("http://") {
+                    alerts = Some(AgentWebhook {
+                        url: u.get_ref().clone(),
+                        secret_file: PathBuf::from(f.get_ref()),
+                    });
+                } else {
+                    d.err(&u.span(), "alerts.webhook must be an https:// URL");
+                }
+            }
+            (Some(u), None) => d.err(&u.span(), "alerts.webhook needs alerts.secret_file"),
+            (None, Some(f)) => d.err(&f.span(), "alerts.secret_file needs alerts.webhook"),
+            (None, None) => {}
+        }
+    }
     let transport = match &raw.transport {
         None => Setting::new(None, Transport::Auto),
         Some(t) => {
@@ -1318,6 +1358,7 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             folders: folders.into_iter().map(|(f, _)| f).collect(),
             databases,
             verify,
+            alerts,
         });
     }
     report

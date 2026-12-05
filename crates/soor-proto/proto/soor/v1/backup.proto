@@ -89,6 +89,8 @@ service Backup {
   rpc RestorePrepare(RestorePrepareReq) returns (stream RestoreStatus);
   // A restore test's result, logged by the DR (RestoreVerified).
   rpc ReportVerified(VerifiedReport) returns (Ack);
+  // An alert the agent raised (the DR logs it; one DR delivers it).
+  rpc RaiseAlert(AgentAlert) returns (Ack);
   // The published key file and the keys sent to the caller after
   // `have_key_id`.
   rpc KeyRing(KeyRingReq) returns (KeyRingResp);
@@ -235,4 +237,13 @@ message GetUpdateReq { bytes blake3 = 1; }
 message UpdatePart {
   bytes publication = 1;
   bytes data = 2;
+}
+
+message AgentAlert {
+  string type = 1;
+  uint32 severity = 2;              // 0 info, 1 warning, 2 critical
+  string summary = 3;
+  string details = 4;               // JSON text
+  uint64 time_ms = 5;               // when the agent raised it
+  bool delivered = 6;               // the agent's own webhook already got it
 }

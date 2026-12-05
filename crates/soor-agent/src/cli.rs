@@ -1261,13 +1261,21 @@ fn restore_cmd(
 }
 
 fn run_daemon(path: Option<&Path>) -> Result<(), Error> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
     let m = machine(path)?;
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer().with_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            ),
+        )
+        .with(crate::alerts::Layer {
+            state: m.state.path().to_path_buf(),
+        })
+        .try_init();
     limit_process(&m.cfg);
     runtime()?.block_on(daemon::run(
         m.cfg,

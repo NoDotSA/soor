@@ -170,7 +170,16 @@ service Admin {
   rpc ImportSeed(ImportSeedReq) returns (ImportSeedResp);
   // Writes a snapshot's chunks to a portable disk (bulk restore).
   rpc SnapshotToDisk(SnapshotToDiskReq) returns (SnapshotToDiskResp);
+  // Sends a sample alert to each webhook target (or one) and reports.
+  rpc TestAlert(TestAlertReq) returns (TestAlertResp);
 }
+message TestAlertReq { string target_id = 1; }
+message TestAlertResult {
+  string target_id = 1;
+  bool ok = 2;
+  string detail = 3;
+}
+message TestAlertResp { repeated TestAlertResult results = 1; }
 message ImportSeedReq { string path = 1; }
 message ImportSeedResp {
   uint64 chunks_stored = 1;

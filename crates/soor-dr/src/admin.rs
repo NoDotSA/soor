@@ -249,6 +249,29 @@ impl Admin for AdminService {
         Ok(Response::new(self.dr.import_seed(&path).await?))
     }
 
+    async fn test_alert(
+        &self,
+        req: Request<soor_proto::v1::TestAlertReq>,
+    ) -> Result<Response<soor_proto::v1::TestAlertResp>, Status> {
+        self.check(&req)?;
+        let only = req.into_inner().target_id;
+        let results = self
+            .dr
+            .test_alert((!only.is_empty()).then_some(only.as_str()))
+            .await?
+            .into_iter()
+            .map(|(target_id, r)| soor_proto::v1::TestAlertResult {
+                target_id,
+                ok: r.is_ok(),
+                detail: match r {
+                    Ok(code) => format!("delivered ({code})"),
+                    Err(e) => e,
+                },
+            })
+            .collect();
+        Ok(Response::new(soor_proto::v1::TestAlertResp { results }))
+    }
+
     async fn snapshot_to_disk(
         &self,
         req: Request<soor_proto::v1::SnapshotToDiskReq>,
@@ -515,6 +538,21 @@ impl AdminConn {
         Ok(self
             .client
             .snapshot_to_disk(r)
+            .await
+            .map_err(status)?
+            .into_inner())
+    }
+
+    pub async fn test_alert(
+        &mut self,
+        target: &str,
+    ) -> Result<soor_proto::v1::TestAlertResp, Error> {
+        let r = self.req(soor_proto::v1::TestAlertReq {
+            target_id: target.to_owned(),
+        })?;
+        Ok(self
+            .client
+            .test_alert(r)
             .await
             .map_err(status)?
             .into_inner())

@@ -1162,3 +1162,192 @@ async fn the_ca_is_created_and_intermediates_are_issued_from_the_cli() {
     dr2.stop().await;
     dr1.stop().await;
 }
+
+/// A webhook receiver: each request's (body, signature) goes to the channel.
+async fn receiver() -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, String)>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", l.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            let sig = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("x-soor-signature:")
+                                        .map(|v| v.trim().to_owned())
+                                })
+                                .unwrap_or_default();
+                            let _ = tx.send((body.as_bytes().to_vec(), sig));
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (url, rx)
+}
+
+/// The next delivered alert with `summary` (others, such as fill alerts
+/// of the small test disks, are skipped); `None` after `wait_ms`.
+async fn next_alert(
+    got: &mut tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, String)>,
+    summary: &str,
+    wait_ms: u64,
+) -> Option<(Vec<u8>, String)> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    loop {
+        let (body, sig) = tokio::time::timeout_at(deadline, got.recv()).await.ok()??;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if v["summary"] == summary {
+            return Some((body, sig));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts_reach_webhooks_signed_and_new_drs_receive_the_secret() {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (dr1, dr2) = with_admin().await;
+    let k = admin_key(1);
+    let (url, mut got) = receiver().await;
+    let secret = b"a shared webhook secret";
+
+    // Sealed only to DR1, as if DR2 joined afterwards.
+    let m = control(&dr1).await.members().await.unwrap();
+    let id1 = node_id(dr1.data.path());
+    let first: Vec<([u8; 32], [u8; 32])> = m
+        .members
+        .iter()
+        .filter(|x| x.node.as_ref().unwrap().id == id1.to_vec())
+        .map(|x| {
+            (
+                x.node.as_ref().unwrap().id.as_slice().try_into().unwrap(),
+                x.public_key.as_slice().try_into().unwrap(),
+            )
+        })
+        .collect();
+    let p = cli::alert_target("ops", &url, secret, "", 1, &first).unwrap();
+    let sig = cli::sign(&k, types::ALERT_TARGET_CHANGED, vec![], &p).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::ALERT_TARGET_CHANGED, p, vec![sig], "", "")
+        .await
+        .unwrap();
+
+    // An info alert is below the target's minimum; a warning goes out.
+    dr1.dr
+        .raise_alert(
+            "dr.test",
+            0,
+            "just so you know",
+            serde_json::Value::Null,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    dr1.dr
+        .raise_alert(
+            "dr.test",
+            1,
+            "disk 2 is slow",
+            serde_json::json!({"disk": 2}),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    dr1.dr.deliver_alerts().await;
+    let (body, sig) = next_alert(&mut got, "disk 2 is slow", 10_000)
+        .await
+        .unwrap();
+    assert!(
+        soor_auth::webhook::verify(secret, &body, &sig),
+        "signed with the secret"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["summary"], "disk 2 is slow");
+    assert_eq!(v["severity"], "warning");
+    assert_eq!(v["details"]["disk"], 2);
+    assert_eq!(v["source"]["node"], hex::encode(id1));
+    // Delivered once: a second round sends nothing new.
+    dr1.dr.deliver_alerts().await;
+    assert!(next_alert(&mut got, "disk 2 is slow", 500).await.is_none());
+    assert!(next_alert(&mut got, "just so you know", 1).await.is_none());
+
+    // DR1 hands the secret to DR2; DR2's own alert then goes out from DR2.
+    let id2 = node_id(dr2.data.path());
+    for _ in 0..100 {
+        dr2.dr.pull_all().await;
+        let has = dr2
+            .dr
+            .with_store(move |s, _| {
+                Ok(s.cluster().unwrap().alert_targets["ops"]
+                    .secrets
+                    .contains_key(&id2))
+            })
+            .await
+            .unwrap();
+        if has {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    dr2.dr
+        .raise_alert(
+            "dr.test",
+            2,
+            "DR2 lost a disk",
+            serde_json::Value::Null,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    dr2.dr.deliver_alerts().await;
+    let (body, sig) = next_alert(&mut got, "DR2 lost a disk", 10_000)
+        .await
+        .unwrap();
+    assert!(soor_auth::webhook::verify(secret, &body, &sig));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["summary"], "DR2 lost a disk");
+    assert_eq!(v["source"]["node"], hex::encode(id2));
+
+    // Test alerts through the admin service report delivery.
+    let r = dr1.admin().await.test_alert("").await.unwrap();
+    assert!(r.results.iter().all(|t| t.ok), "{:?}", r.results);
+    dr2.stop().await;
+    dr1.stop().await;
+}

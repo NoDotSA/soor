@@ -25,6 +25,7 @@ quinn = { version = "=0.11.12", default-features = false, features = ["runtime-t
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
 soor-auth = { version = "0.1.0", path = "../soor-auth" }
 soor-core = { version = "0.1.0", path = "../soor-core" }
 soor-log = { version = "0.1.0", path = "../soor-log" }

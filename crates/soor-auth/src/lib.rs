@@ -14,6 +14,7 @@ pub mod ringfile;
 pub mod tls;
 pub mod token;
 pub mod webauthn;
+pub mod webhook;
 
 /// Admin action records (`proto/soor/v1/auth.proto`).
 #[allow(

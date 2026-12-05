@@ -51,6 +51,9 @@ pub mod types {
     pub const UPDATE_PUBLISHED: &str = "UpdatePublished";
     pub const MANAGEMENT_APPROVED: &str = "ManagementApproved";
     pub const MANAGEMENT_REVOKED: &str = "ManagementRevoked";
+    pub const ALERT_TARGET_CHANGED: &str = "AlertTargetChanged";
+    pub const ALERT_SECRET_SHARED: &str = "AlertSecretShared";
+    pub const ALERT_RAISED: &str = "AlertRaised";
 
     /// Setting keys (unknown keys are kept and ignored).
     pub mod settings {
@@ -118,6 +121,9 @@ pub mod types {
                 | UPDATE_PUBLISHED
                 | MANAGEMENT_APPROVED
                 | MANAGEMENT_REVOKED
+                | ALERT_TARGET_CHANGED
+                | ALERT_SECRET_SHARED
+                | ALERT_RAISED
         )
     }
 }

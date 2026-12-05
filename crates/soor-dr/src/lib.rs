@@ -5,6 +5,7 @@
 
 pub mod admin;
 pub mod admin_cli;
+pub mod alerts;
 mod ca_cli;
 pub mod cluster;
 pub mod control;
@@ -140,6 +141,7 @@ pub async fn serve_all(
         .is_some()
         .then(|| tokio::spawn(replicate::replication(dr.clone())));
     let export = tokio::spawn(daily_export(dr.clone()));
+    let alerting = tokio::spawn(alerts::delivery(dr.clone()));
     let peers = l.peers.map(|p| {
         let (dr, rx) = (dr.clone(), stop_rx.clone());
         tokio::spawn(async move { peer::serve_peers(dr, p, stopped(rx)).await })
@@ -235,8 +237,10 @@ pub async fn serve_all(
         }
     }
     maint.abort();
+    alerting.abort();
     // Wait until the task is gone so it no longer holds the store.
     let _ = maint.await;
+    let _ = alerting.await;
     if let Some(p) = pull {
         p.abort();
         let _ = p.await;
@@ -261,7 +265,18 @@ async fn daily_export(dr: Dr) {
                 entries_added = r.log_entries_added,
                 "cold export completed"
             ),
-            Err(e) => tracing::error!(error = %e, "alert: cold export failed"),
+            Err(e) => {
+                let _ = dr
+                    .raise_alert(
+                        "dr.export_failed",
+                        alerts::CRITICAL,
+                        "the daily cold export failed",
+                        serde_json::json!({ "error": e.to_string() }),
+                        false,
+                        None,
+                    )
+                    .await;
+            }
         }
     }
 }
@@ -384,6 +399,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ca_cli::AgentCmd,
     },
+    /// Alerts: send a sample to the webhook targets now.
+    Alert {
+        #[command(subcommand)]
+        cmd: AlertCmd,
+    },
     /// Seeding: an agent's first backup brought on a portable disk.
     Seed {
         #[command(subcommand)]
@@ -400,6 +420,19 @@ enum Cmd {
         /// The disk's directory (on this DR).
         #[arg(long)]
         to_disk: PathBuf,
+        #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
+        admin: SocketAddr,
+    },
+}
+
+#[derive(Subcommand)]
+enum AlertCmd {
+    /// Send a test alert to every target (or one) from this DR.
+    Test {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
         admin: SocketAddr,
     },
@@ -629,6 +662,38 @@ enum AdminCmd {
         /// Its minisign signature by the release key (default: <file>.minisig).
         #[arg(long)]
         sig: Option<PathBuf>,
+    },
+    /// Send alerts to a webhook. The shared secret signing each body comes
+    /// from the environment variable `--secret-env`, or is generated and
+    /// printed once; DRs receive it encrypted to their node keys.
+    AlertTargetAdd {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// A name for the target.
+        #[arg(long)]
+        id: String,
+        /// https:// URL (http:// only to a loopback address).
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        secret_env: Option<String>,
+        /// Hold non-critical alerts, e.g. "22:00-07:00" (cluster time zone).
+        #[arg(long, default_value = "")]
+        quiet: String,
+        /// info, warning or critical.
+        #[arg(long, default_value = "warning")]
+        min_severity: String,
+    },
+    /// Stop sending alerts to a webhook.
+    AlertTargetRemove {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        id: String,
     },
     /// Approve a management server (`soor-mgmt init` prints its public key):
     /// it may then read the cluster's state and forward signed requests.
@@ -1135,6 +1200,23 @@ fn exec(cli: Cli) -> Result<(), Error> {
                 .await?;
             println!("removed {node}");
             Ok(())
+        }),
+        Cmd::Alert {
+            cmd: AlertCmd::Test { data, target, admin },
+        } => runtime(&data)?.block_on(async {
+            let r = admin::AdminConn::connect(&data, admin)
+                .await?
+                .test_alert(target.as_deref().unwrap_or(""))
+                .await?;
+            if r.results.is_empty() {
+                println!("no alert targets");
+            }
+            let mut ok = true;
+            for t in &r.results {
+                println!("{}: {}", t.target_id, t.detail);
+                ok &= t.ok;
+            }
+            if ok { Ok(()) } else { Err(Error::Cluster("a test alert was not delivered")) }
         }),
         Cmd::Seed {
             cmd: SeedCmd::Import { data, from, admin },
@@ -1752,6 +1834,61 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
                     key_file.display()
                 );
             }
+            Ok(())
+        }),
+        AdminCmd::AlertTargetAdd {
+            to,
+            key,
+            id,
+            url,
+            secret_env,
+            quiet,
+            min_severity,
+        } => rt.block_on(async {
+            let min = match min_severity.as_str() {
+                "info" => alerts::INFO,
+                "warning" => alerts::WARNING,
+                "critical" => alerts::CRITICAL,
+                _ => return Err(Error::Admin("--min-severity: info, warning or critical".into())),
+            };
+            if !alerts::valid_quiet(&quiet) {
+                return Err(Error::Admin("--quiet: HH:MM-HH:MM".into()));
+            }
+            let secret = match secret_env {
+                Some(v) => std::env::var(&v)
+                    .map_err(|_| Error::Admin(format!("{v} is not set")))?
+                    .into_bytes(),
+                None => {
+                    let mut b = [0u8; 32];
+                    getrandom::fill(&mut b).map_err(|_| Error::Cluster("random source failed"))?;
+                    let s = hex::encode(b);
+                    println!("webhook secret (shown once; configure the receiver with it): {s}");
+                    s.into_bytes()
+                }
+            };
+            let members: Vec<([u8; 32], [u8; 32])> = conn(&to)
+                .await?
+                .members()
+                .await?
+                .members
+                .iter()
+                .filter_map(|m| {
+                    Some((
+                        m.node.as_ref()?.id.as_slice().try_into().ok()?,
+                        m.public_key.as_slice().try_into().ok()?,
+                    ))
+                })
+                .collect();
+            let p = admin_cli::alert_target(&id, &url, &secret, &quiet, min, &members)?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(&to, &k, types::ALERT_TARGET_CHANGED, p, "", "").await?;
+            println!("alerts go to {id}; check with `soor-dr alert test`");
+            Ok(())
+        }),
+        AdminCmd::AlertTargetRemove { to, key, id } => rt.block_on(async {
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(&to, &k, types::ALERT_TARGET_CHANGED, admin_cli::alert_target_removed(&id), "", "").await?;
+            println!("alert target {id} removed");
             Ok(())
         }),
         AdminCmd::ManagementApprove {

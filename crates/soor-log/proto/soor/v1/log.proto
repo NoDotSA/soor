@@ -304,3 +304,38 @@ message ManagementRevoked {
   NodeId node = 1;
   string reason = 2;
 }
+
+// A webhook alerts go to (admin-signed). The shared secret signing the
+// bodies never appears in plain: its BLAKE3 hash, and copies sealed to each
+// current DR's node key. `removed` deletes the target.
+message AlertTargetChanged {
+  string target_id = 1;
+  string kind = 2;                  // "webhook"
+  string url = 3;
+  bytes secret_hash = 4;            // BLAKE3 of the secret
+  repeated SealedKey secrets = 5;   // the secret, sealed to each DR
+  string quiet_hours = 6;           // "HH:MM-HH:MM" in the cluster time zone, or empty
+  uint32 min_severity = 7;          // 0 info, 1 warning, 2 critical
+  bool removed = 8;
+}
+
+// A DR hands a target's secret to a DR that joined after it was set
+// (written by a member DR that holds it; checked against secret_hash).
+message AlertSecretShared {
+  string target_id = 1;
+  SealedKey secret = 2;
+}
+
+// An alert (written by the DR that raised it, or for an agent by the DR it
+// reported to). Every alert is kept in the log, delivered or not.
+message AlertRaised {
+  bytes event_id = 1;               // 16 random bytes
+  string type = 2;
+  uint32 severity = 3;              // 0 info, 1 warning, 2 critical
+  NodeId source = 4;                // the DR or agent it is about
+  string source_name = 5;
+  string summary = 6;
+  string details = 7;               // JSON text; never file names from DRs
+  bool cluster_wide = 8;            // sent once, by the lowest healthy DR
+  bool delivered = 9;               // already delivered (by an agent offline): kept, not sent
+}

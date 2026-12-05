@@ -76,6 +76,7 @@ pub async fn run(
     for (priority, schedules) in groups {
         tasks.spawn(group_loop(Arc::clone(&shared), priority, schedules));
     }
+    tasks.spawn(alert_loop(Arc::clone(&shared)));
     if shared.cfg.verify.every_ms.is_some() {
         tasks.spawn(verify_loop(Arc::clone(&shared)));
     }
@@ -96,6 +97,30 @@ pub async fn run(
     }
     tasks.abort_all();
     Ok(())
+}
+
+/// Sends queued alerts every minute: to a DR, or the agent's own webhook
+/// when none answers.
+async fn alert_loop(sh: Arc<Shared>) -> Result<(), Error> {
+    loop {
+        if !crate::alerts::pending(sh.state.path()).is_empty() {
+            let r = async {
+                let mut dr = sh.dr().await?;
+                crate::alerts::flush(&mut dr, sh.state.path()).await
+            }
+            .await;
+            if let Err(e) = r {
+                tracing::warn!(error = %e, "alerts not sent to a DR");
+                if let Some(hook) = &sh.cfg.alerts
+                    && let Err(e) =
+                        crate::alerts::deliver_offline(hook, sh.state.path(), &sh.node).await
+                {
+                    tracing::warn!(error = %e, "alerts not sent to this machine's webhook");
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
 }
 
 async fn sleep_until(ms: u64) {

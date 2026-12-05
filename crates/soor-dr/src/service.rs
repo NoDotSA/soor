@@ -102,6 +102,8 @@ pub struct Dr {
     pub(crate) lane_out: Arc<AtomicU64>,
     /// The data directory (release binaries live under it).
     pub(crate) data: Arc<std::sync::OnceLock<std::path::PathBuf>>,
+    /// When each peer last answered a pull.
+    pub(crate) reached: Arc<Mutex<HashMap<[u8; 32], u64>>>,
 }
 
 /// How long a restore hold lasts; agents renew it while they restore.
@@ -163,6 +165,7 @@ impl Dr {
             ingest: Arc::new(std::sync::OnceLock::new()),
             lane_out: Arc::new(AtomicU64::new(0)),
             data: Arc::new(std::sync::OnceLock::new()),
+            reached: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -377,7 +380,24 @@ impl Dr {
                 let level = fill.alert();
                 let before = fill_alert.swap(level, Ordering::Relaxed);
                 if level > before {
-                    tracing::warn!(percent = fill.percent, "alert: the DR is {level} % full");
+                    let p = crate::alerts::payload(
+                        "dr.fill",
+                        if level >= 85 {
+                            crate::alerts::CRITICAL
+                        } else {
+                            crate::alerts::WARNING
+                        },
+                        &format!("the DR is {level} % full"),
+                        &serde_json::json!({ "percent": fill.percent }),
+                        false,
+                        key.node_id(),
+                        "DR".into(),
+                    );
+                    if s.append_log(soor_log::entry::types::ALERT_RAISED, p, now)
+                        .is_err()
+                    {
+                        tracing::warn!(percent = fill.percent, "alert: the DR is {level} % full");
+                    }
                 } else if level < before {
                     tracing::info!(percent = fill.percent, "DR fill back below {before} %");
                 }
@@ -1264,6 +1284,52 @@ impl Backup for Dr {
         self.enrolled(Caller::of(&req)).await?;
         let bytes = self.update_binary(&req.into_inner().blake3).await?;
         Ok(Response::new(crate::update::stream(bytes)))
+    }
+
+    async fn raise_alert(
+        &self,
+        req: Request<soor_proto::v1::AgentAlert>,
+    ) -> Result<Response<Ack>, Status> {
+        let agent = self.enrolled(Caller::of(&req)).await?;
+        let r = req.into_inner();
+        if r.r#type.len() > 64 || r.summary.len() > 1024 || r.details.len() > 16 * 1024 {
+            return Err(Status::invalid_argument("alert too large"));
+        }
+        let name = self
+            .with_store(move |s, _| {
+                Ok(s.cluster()
+                    .map_err(store_status)?
+                    .agents
+                    .get(&agent)
+                    .map(|a| a.hostname.clone())
+                    .unwrap_or_else(|| "agent".into()))
+            })
+            .await?;
+        let details = serde_json::from_str(&r.details).unwrap_or(serde_json::Value::Null);
+        let details = serde_json::json!({ "raised_ms": r.time_ms, "details": details });
+        let mut p = <soor_log::pb::AlertRaised as prost::Message>::decode(
+            crate::alerts::payload(
+                &format!("agent.{}", r.r#type),
+                r.severity,
+                &r.summary,
+                &details,
+                true,
+                agent,
+                name,
+            )
+            .as_slice(),
+        )
+        .map_err(|_| Status::internal("alert payload"))?;
+        p.delivered = r.delivered;
+        let p = prost::Message::encode_to_vec(&p);
+        self.with_store(move |s, now| {
+            s.append_log(soor_log::entry::types::ALERT_RAISED, p, now)
+                .map(drop)
+                .map_err(store_status)
+        })
+        .await?;
+        self.announce();
+        Ok(Response::new(Ack {}))
     }
 
     async fn report_verified(

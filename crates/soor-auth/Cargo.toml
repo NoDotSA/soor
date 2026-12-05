@@ -18,18 +18,26 @@ blake2 = "=0.11.0"
 blake3 = "=1.8.9"
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 curve25519-dalek = "=5.1.0"
+bytes = "=1.12.2"
 data-encoding = "=2.11.1"
+hmac = "=0.13.0"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.0", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
 ed25519-dalek = "=3.0.0"
 getrandom = "=0.4.3"
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
 prost = "=0.14.6"
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring", "x509-parser"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "=0.8.5"
 rustls-pki-types = "=1.16.0"
 serde_json = "=1.0.154"
 sha2 = "=0.11.1"
 soor-core = { version = "0.1.0", path = "../soor-core" }
 thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["net", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 time = { version = "=0.3.55", default-features = false }
 unicode-normalization = "=0.1.25"
 x509-parser = { version = "=0.18.1", default-features = false }

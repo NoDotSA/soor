@@ -156,7 +156,16 @@ impl Dr {
                             break;
                         }
                         PeerEntry::Conflict | PeerEntry::Backdated => {
-                            tracing::error!(owner = %hex::encode(owner), "alert: two different entries under one sequence number");
+                            let _ = self
+                                .raise_alert(
+                                    "dr.log_conflict",
+                                    crate::alerts::CRITICAL,
+                                    "a peer holds two different log entries under one sequence number",
+                                    serde_json::json!({ "log_owner": hex::encode(owner) }),
+                                    false,
+                                    None,
+                                )
+                                .await;
                             sync.conflicts.push(owner);
                             stop = true;
                             break;
@@ -362,7 +371,16 @@ impl Dr {
         if keys.len() as u64 != a.manifest_chunks
             || soor_log::entry::manifest_hash(&keys) != a.manifest_hash
         {
-            tracing::error!(snapshot = %hex::encode(id), "alert: a peer sent a manifest that does not match its log entry");
+            let _ = self
+                .raise_alert(
+                    "dr.bad_manifest",
+                    crate::alerts::CRITICAL,
+                    "a peer sent a snapshot manifest that does not match its log entry",
+                    serde_json::json!({ "snapshot": hex::encode(id) }),
+                    false,
+                    None,
+                )
+                .await;
             sync.rejected += 1;
             return Ok(Pulled::NotThere);
         }
@@ -412,7 +430,16 @@ impl Dr {
                     return Ok(Pulled::NotThere);
                 }
                 if asked.is_none() || soor_core::ChunkPtr::of_framed(&got.framed).ok() != asked {
-                    tracing::error!("alert: a peer sent a chunk copy other than the one asked for");
+                    let _ = self
+                        .raise_alert(
+                            "dr.bad_chunk",
+                            crate::alerts::CRITICAL,
+                            "a peer sent a chunk copy other than the one asked for",
+                            serde_json::Value::Null,
+                            false,
+                            None,
+                        )
+                        .await;
                     sync.rejected += 1;
                     return Ok(Pulled::NotThere);
                 }
@@ -464,6 +491,7 @@ impl Dr {
             match self.pull_from(&m.address, m.node, cluster_id).await {
                 Ok((logs, snaps)) => {
                     reached = true;
+                    self.peer_reached(m.node);
                     lag = lag.max(logs.remaining);
                     if logs.stored > 0 || snaps.snapshots > 0 {
                         tracing::info!(

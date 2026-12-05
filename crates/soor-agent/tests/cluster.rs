@@ -933,3 +933,136 @@ async fn a_pushed_update_reaches_the_agent_after_every_dr_and_rolls_back() {
     assert_eq!(std::fs::read(&exe).unwrap(), b"old binary");
     dr1.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_alerts_reach_the_cluster_log_or_the_agents_own_webhook() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let a = Agent::new(&[dr1.agent_addr]);
+    let state = a.dir.path().join("state");
+
+    // `alert:` log events become queued alerts.
+    let sub = tracing_subscriber::registry().with(soor_agent::alerts::Layer {
+        state: state.clone(),
+    });
+    tracing::subscriber::with_default(sub, || {
+        tracing::error!(
+            kind = "backup_failed",
+            folder_count = 2,
+            "alert: the backup failed"
+        );
+        tracing::info!("not an alert");
+    });
+    let q = soor_agent::alerts::pending(&state);
+    assert_eq!(q.len(), 1);
+    assert_eq!((q[0].kind.as_str(), q[0].severity), ("backup_failed", 2));
+    assert_eq!(q[0].summary, "the backup failed");
+
+    // No DR reachable: the agent's own webhook gets it, signed.
+    let (url, mut got) = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let mut n = 0;
+                loop {
+                    let r = s.read(&mut buf[n..]).await.unwrap_or(0);
+                    if r == 0 {
+                        break;
+                    }
+                    n += r;
+                    let t = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some((head, body)) = t.split_once("\r\n\r\n") {
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            let sig = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("x-soor-signature:")
+                                        .map(|v| v.trim().to_owned())
+                                })
+                                .unwrap_or_default();
+                            let _ = tx.send((body.to_owned(), sig));
+                            let _ = s
+                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (url, rx)
+    };
+    let secret_file = a.dir.path().join("hook.secret");
+    std::fs::write(&secret_file, "agent hook secret\n").unwrap();
+    let hook = soor_agent::config::AgentWebhook { url, secret_file };
+    let node = soor_agent::state::StateDir::open(&state)
+        .unwrap()
+        .node_key()
+        .unwrap()
+        .node_id();
+    assert_eq!(
+        soor_agent::alerts::deliver_offline(&hook, &state, &node)
+            .await
+            .unwrap(),
+        1
+    );
+    let (body, sig) = got.recv().await.unwrap();
+    assert!(soor_auth::webhook::verify(
+        b"agent hook secret",
+        body.as_bytes(),
+        &sig
+    ));
+    assert!(body.contains("agent.backup_failed"), "{body}");
+    // Not sent twice.
+    assert_eq!(
+        soor_agent::alerts::deliver_offline(&hook, &state, &node)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Back in touch: the DR logs it, marked as delivered (no second webhook).
+    let c = soor_agent::config::load(Path::new(&a.cfg(0)), soor_agent::config::Options::default())
+        .config
+        .unwrap();
+    let sd = soor_agent::state::StateDir::open(&state).unwrap();
+    let id = soor_agent::client::Identity::load(&c, &sd).unwrap();
+    let mut dr = soor_agent::client::Dr::connect(&dr1.agent_addr.to_string(), &id)
+        .await
+        .unwrap();
+    assert_eq!(soor_agent::alerts::flush(&mut dr, &state).await.unwrap(), 1);
+    assert!(soor_agent::alerts::pending(&state).is_empty());
+    let alerts = dr1
+        .dr
+        .with_store(|s, _| Ok(s.cluster().unwrap().alerts))
+        .await
+        .unwrap();
+    let got_it = alerts
+        .iter()
+        .find(|x| x.summary == "the backup failed")
+        .unwrap();
+    assert_eq!(got_it.kind, "agent.backup_failed");
+    assert_eq!(got_it.source, node);
+    assert!(got_it.cluster_wide && got_it.delivered);
+    dr1.stop().await;
+}
