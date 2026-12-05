@@ -86,6 +86,7 @@ pub fn sc_commands(exe: &Path, config: &Path, dirs: &[PathBuf]) -> String {
          sc.exe privs {NAME} {}\n\
          rem add {ACCOUNT} to the local Backup Operators group (S-1-5-32-551)\n\
          net localgroup \"Backup Operators\" \"{ACCOUNT}\" /add\n\
+         rem grant {ACCOUNT} \"Log on as a service\" (SeServiceLogonRight) in secpol.msc where the system does not\n\
          {grants}\
          icacls \"{}\" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F \"{ACCOUNT}:R\"\n\
          sc.exe create {restore_name} binPath= \"{restore}\" start= demand DisplayName= \"{RESTORE_DISPLAY}\"\n\
@@ -423,6 +424,66 @@ mod imp {
         Ok(())
     }
 
+    /// Grants "Log on as a service" to `sid`. Windows normally gives it
+    /// to every virtual service account (through `NT SERVICE\ALL
+    /// SERVICES`), but not every system does.
+    fn grant_service_logon(sid: &str) -> Result<(), String> {
+        use windows_sys::Win32::Security::Authentication::Identity::{
+            LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, LsaAddAccountRights, LsaClose,
+            LsaNtStatusToWinError, LsaOpenPolicy, POLICY_CREATE_ACCOUNT, POLICY_LOOKUP_NAMES,
+        };
+        let sid_w = wide(sid);
+        let mut psid: PSID = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated SID string; `psid` is freed below.
+        if unsafe { ConvertStringSidToSidW(sid_w.as_ptr(), &raw mut psid) } == 0 {
+            return Err(format!("bad SID {sid}"));
+        }
+        // SAFETY: an all-zero LSA_OBJECT_ATTRIBUTES is what the call wants.
+        let oa: LSA_OBJECT_ATTRIBUTES = unsafe { std::mem::zeroed() };
+        let mut policy: isize = 0;
+        // SAFETY: local system (null name); `policy` receives a handle
+        // closed below.
+        let st = unsafe {
+            LsaOpenPolicy(
+                std::ptr::null(),
+                &raw const oa,
+                u32::try_from(POLICY_CREATE_ACCOUNT | POLICY_LOOKUP_NAMES).unwrap_or(0),
+                &raw mut policy,
+            )
+        };
+        let r = if st < 0 {
+            // SAFETY: a plain conversion of a status code.
+            Err(format!(
+                "cannot open the security policy (error {})",
+                unsafe { LsaNtStatusToWinError(st) }
+            ))
+        } else {
+            let mut right: Vec<u16> = "SeServiceLogonRight".encode_utf16().collect();
+            let bytes = u16::try_from(right.len() * 2).unwrap_or(0);
+            let us = LSA_UNICODE_STRING {
+                Length: bytes,
+                MaximumLength: bytes,
+                Buffer: right.as_mut_ptr(),
+            };
+            // SAFETY: an open policy, a valid SID and one right.
+            let st = unsafe { LsaAddAccountRights(policy, psid, &raw const us, 1) };
+            // SAFETY: opened above.
+            unsafe { LsaClose(policy) };
+            if st < 0 {
+                // SAFETY: a plain conversion of a status code.
+                Err(format!(
+                    "cannot grant \"Log on as a service\" (error {})",
+                    unsafe { LsaNtStatusToWinError(st) }
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        // SAFETY: allocated by ConvertStringSidToSidW.
+        unsafe { LocalFree(psid.cast()) };
+        r
+    }
+
     fn icacls(args: &[&std::ffi::OsStr]) -> Result<(), String> {
         let st = std::process::Command::new("icacls")
             .args(args)
@@ -473,6 +534,7 @@ mod imp {
         let sid = crate::winrestore::sid_of(super::ACCOUNT)
             .map_err(|e| format!("{}: {e}", super::ACCOUNT))?;
         add_to_backup_operators(&sid)?;
+        grant_service_logon(&sid)?;
         let grant = format!("{}:(OI)(CI)M", super::ACCOUNT);
         for d in dirs {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
