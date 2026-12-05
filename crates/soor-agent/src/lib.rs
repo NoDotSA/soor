@@ -24,6 +24,7 @@ pub mod remote;
 pub mod restore;
 pub mod scan;
 pub mod schedule;
+pub mod secattr;
 pub mod setup;
 pub mod state;
 pub mod ui;

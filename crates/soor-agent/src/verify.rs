@@ -122,6 +122,7 @@ pub fn run(
         source_os,
         numeric_ids: true,
         meta_dir: None,
+        security: false,
     }
     .run(&items);
     restoring.finish(&rt);

@@ -88,6 +88,9 @@ pub struct Report {
     /// system's security descriptors, owners or attributes); their
     /// originals are in `.soor-meta/`.
     pub untranslated: Vec<PathBuf>,
+    /// Entries whose security attributes could not be applied here (kept
+    /// in `.soor-meta/` too).
+    pub meta_failed: Vec<PathBuf>,
     /// Owners as mapped: "ali (1001) -> ali (1004)".
     pub owners: std::collections::BTreeSet<String>,
     /// Of the failures, those of this machine (writing, disk space) rather
@@ -538,6 +541,9 @@ pub struct Restorer<'a> {
     /// Where permissions that cannot be applied are kept
     /// (`<dir>/.soor-meta/<path>.json`).
     pub meta_dir: Option<PathBuf>,
+    /// Apply extended attributes and security descriptors (off for scratch
+    /// restores this process reads back: tests and downloads).
+    pub security: bool,
 }
 
 /// What to do with one entry's ownership and permissions here.
@@ -550,6 +556,9 @@ struct Applied {
     readonly: bool,
     /// Something could not be applied: keep the originals aside.
     untranslated: bool,
+    /// Apply the entry's extended attributes / security descriptor.
+    xattrs: bool,
+    sd: bool,
 }
 
 impl Restorer<'_> {
@@ -581,14 +590,16 @@ impl Restorer<'_> {
             for (p, e) in dirs.iter().rev() {
                 let _ = set_mtime(p, e.mtime_ns);
                 let a = self.translate(e, false, &mut r);
-                apply_meta(p, &a, false);
+                if !apply_meta(p, &a, false, e) {
+                    r.meta_failed.push(p.clone());
+                }
             }
         }
         // What could not be applied, kept next to the restore.
         for it in items {
             let ty = Type::try_from(it.entry.r#type).unwrap_or(Type::Socket);
             let a = self.translate(&it.entry, ty == Type::File, &mut Report::default());
-            if a.untranslated {
+            if a.untranslated || r.meta_failed.contains(&it.dest) {
                 r.untranslated.push(it.dest.clone());
                 if !self.dry_run {
                     self.sidecar(it);
@@ -616,14 +627,19 @@ impl Restorer<'_> {
                     owner: Some((uid, gid)),
                     mode: Some(mode),
                     readonly: false,
-                    untranslated: !e.xattrs.is_empty(),
+                    // Applied; whatever fails is kept aside then.
+                    untranslated: false,
+                    xattrs: self.security && !e.xattrs.is_empty(),
+                    sd: false,
                 }
             }
             (meta::SourceOs::Windows, meta::SourceOs::Windows) => Applied {
                 owner: None,
                 mode: None,
                 readonly: is_file && e.windows_attrs & READONLY != 0,
-                untranslated: !e.windows_sd.is_empty() || !e.ads.is_empty(),
+                untranslated: !e.ads.is_empty(),
+                xattrs: false,
+                sd: self.security && !e.windows_sd.is_empty(),
             },
             (meta::SourceOs::Windows, meta::SourceOs::Unix) => {
                 let ro = e.windows_attrs & READONLY != 0;
@@ -636,6 +652,8 @@ impl Restorer<'_> {
                     }),
                     readonly: false,
                     untranslated: has_extra || e.windows_attrs & !PLAIN_ATTRS != 0,
+                    xattrs: false,
+                    sd: false,
                 }
             }
             (meta::SourceOs::Unix, meta::SourceOs::Windows) => Applied {
@@ -644,6 +662,8 @@ impl Restorer<'_> {
                 readonly: is_file && e.mode & 0o222 == 0,
                 // Owner and mode bits have no place here.
                 untranslated: true,
+                xattrs: false,
+                sd: false,
             },
         }
     }
@@ -780,7 +800,20 @@ impl Restorer<'_> {
             return Err(Error::Io(tmp, e));
         }
         let a = self.translate(&it.entry, true, r);
-        apply_meta(&tmp, &a, true);
+        // The security descriptor goes on after the rename: it may take
+        // away this process's right to rename the file.
+        let late_sd = Applied {
+            owner: None,
+            mode: None,
+            readonly: false,
+            untranslated: false,
+            xattrs: false,
+            sd: a.sd,
+        };
+        let a = Applied { sd: false, ..a };
+        if !apply_meta(&tmp, &a, true, &it.entry) {
+            r.meta_failed.push(it.dest.clone());
+        }
         if replaces && cfg!(windows) {
             // rename does not replace a read-only file on Windows.
             if let Ok(m) = fs::metadata(&dest) {
@@ -794,6 +827,9 @@ impl Restorer<'_> {
             let _ = fs::remove_file(&tmp);
             Error::Io(dest.clone(), e)
         })?;
+        if late_sd.sd && !apply_meta(&dest, &late_sd, true, &it.entry) {
+            r.meta_failed.push(it.dest.clone());
+        }
         r.restored += 1;
         r.verified += 1;
         if it.entry.possibly_inconsistent {
@@ -907,7 +943,26 @@ fn set_mtime(path: &Path, ns: i64) -> std::io::Result<()> {
 }
 
 /// Permissions (and ownership when running as root). Best effort.
-fn apply_meta(path: &Path, a: &Applied, is_file: bool) {
+/// Applies ownership, permissions and security attributes; false when
+/// some security attribute could not be set (it is then kept aside).
+fn apply_meta(path: &Path, a: &Applied, is_file: bool, e: &Entry) -> bool {
+    // Mode first: POSIX ACLs (set as attributes) then keep their mask.
+    apply_basic(path, a, is_file);
+    let mut ok = true;
+    if a.xattrs {
+        let failed = crate::secattr::set_xattrs(path, &e.xattrs);
+        if !failed.is_empty() {
+            tracing::debug!(path = %path.display(), ?failed, "extended attributes not set");
+            ok = false;
+        }
+    }
+    if a.sd && !crate::secattr::set_security_descriptor(path, &e.windows_sd) {
+        ok = false;
+    }
+    ok
+}
+
+fn apply_basic(path: &Path, a: &Applied, is_file: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

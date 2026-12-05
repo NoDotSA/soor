@@ -1412,6 +1412,7 @@ fn restore_on(
         source_os,
         numeric_ids: a.numeric_ids,
         meta_dir: meta_dir.clone(),
+        security: true,
     };
     let risky = a.target == restore::Target::Original
         && matches!(

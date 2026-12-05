@@ -212,6 +212,7 @@ pub fn restore(
         source_os: crate::meta::SourceOs::local(),
         numeric_ids: false,
         meta_dir: None,
+        security: true,
     };
     let r = restorer.run(&data_items);
     if let Some((p, why)) = r.failed.first() {

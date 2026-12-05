@@ -316,6 +316,7 @@ pub fn restore_into(
     path: &[Vec<u8>],
     os: SourceOs,
     target: &Path,
+    security: bool,
 ) -> Result<(restore::Report, Vec<restore::Item>), Error> {
     let mut scope = Vec::new();
     let mut source: Option<PathBuf> = None;
@@ -342,6 +343,7 @@ pub fn restore_into(
         source_os: os,
         numeric_ids: true,
         meta_dir: None,
+        security,
     }
     .run(&items);
     Ok((r, items))
@@ -590,7 +592,7 @@ async fn route(
                     (Method::GET, Some("get")) => {
                         let tmp = std::env::temp_dir().join(format!("soor-ui-{}", hex::encode(p.concat()).get(..16).unwrap_or("x")));
                         let _ = std::fs::remove_dir_all(&tmp);
-                        let (r, items) = restore_into(&v2.ring, &fetch, &root, &p, os, &tmp)?;
+                        let (r, items) = restore_into(&v2.ring, &fetch, &root, &p, os, &tmp, false)?;
                         let item = items.iter().find(|i| i.entry.r#type == Type::File as i32);
                         let out = item.and_then(|i| std::fs::read(&i.dest).ok());
                         let _ = std::fs::remove_dir_all(&tmp);
@@ -609,7 +611,7 @@ async fn route(
                         if !target.is_absolute() {
                             return Err(Error::Usage("the target must be an absolute path".into()));
                         }
-                        let (r, _) = restore_into(&v2.ring, &fetch, &root, &p, os, &target)?;
+                        let (r, _) = restore_into(&v2.ring, &fetch, &root, &p, os, &target, true)?;
                         let failed: String = r.failed.iter().take(20).map(|(p, e)| format!("<li>{}: {}</li>", esc(&p.display().to_string()), esc(&e.to_string()))).collect();
                         Ok(reply(StatusCode::OK, html, page("Restored", &format!(
                             "<p>{} files restored into {} ({} verified, {} failed).</p><ul>{failed}</ul><p><a href=\"/m/{agent}/{snap}\">Back</a></p>",

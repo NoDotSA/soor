@@ -380,5 +380,9 @@ pub fn entry(name: Vec<u8>, path: &Path, m: &Metadata, ty: Type, names: &mut Nam
     {
         e.link_target = name_bytes(t.as_os_str());
     }
+    e.xattrs = crate::secattr::xattrs(path);
+    if ty != Type::Symlink {
+        e.windows_sd = crate::secattr::security_descriptor(path);
+    }
     e
 }

@@ -1153,9 +1153,16 @@ async fn an_admin_browses_and_restores_another_machine_under_a_read_grant() {
         assert_eq!(inside.len(), 2, "report.txt and sub/");
         assert!(src.unwrap().ends_with("docs"));
         let out = tempfile::tempdir().unwrap();
-        let (r, _) =
-            soor_agent::ui::restore_into(&v2.ring, &fetch, &root, &[first, docs], os, out.path())
-                .unwrap();
+        let (r, _) = soor_agent::ui::restore_into(
+            &v2.ring,
+            &fetch,
+            &root,
+            &[first, docs],
+            os,
+            out.path(),
+            true,
+        )
+        .unwrap();
         assert!(r.failed.is_empty(), "{:?}", r.failed);
         assert_eq!(r.restored, 2);
         (out, data)

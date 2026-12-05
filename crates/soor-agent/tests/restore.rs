@@ -869,3 +869,75 @@ fn a_restore_test_checks_a_sample_and_wipes_it() {
     assert_ne!(code, 0, "{out}");
     assert!(out.contains("problem: app check"), "{out}");
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_permissions_come_back() {
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    a.write("acl.txt", b"guarded");
+    let p = a.data().join("acl.txt");
+    // An extra entry no default inheritance would give: read for Everyone
+    // (well-known SID, so it works in any language).
+    let st = std::process::Command::new("icacls")
+        .arg(&p)
+        .args(["/grant", "*S-1-1-0:(R)"])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "{st:?}");
+    a.backup();
+    let out_dir = tempfile::tempdir().unwrap();
+    let t = out_dir.path().to_str().unwrap();
+    let (code, out) = a.soor(&["restore", "--snapshot", "latest", "--target", t], "");
+    assert_eq!(code, 0, "{out}");
+    let r = under(out_dir.path(), &p);
+    assert_eq!(std::fs::read(&r).unwrap(), b"guarded");
+    let acl = |f: &std::path::Path| {
+        String::from_utf8_lossy(
+            &std::process::Command::new("icacls")
+                .arg(f)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .to_string()
+    };
+    let (before, after) = (acl(&p), acl(&r));
+    // "Everyone" in whatever language: the line for S-1-1-0 is the one
+    // icacls prints the same way on both.
+    let everyone = |s: &str| {
+        s.lines()
+            .filter(|l| l.contains(":(R)") && !l.contains("(I)"))
+            .count()
+    };
+    assert!(everyone(&before) >= 1, "{before}");
+    assert_eq!(everyone(&after), everyone(&before), "{after}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn extended_attributes_come_back() {
+    use soor_core::catalogue::pb::Xattr;
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    a.write("tagged.txt", b"x");
+    let p = a.data().join("tagged.txt");
+    let attr = Xattr {
+        name: b"user.soor.test".to_vec(),
+        value: b"kept".to_vec(),
+    };
+    if !soor_agent::secattr::set_xattrs(&p, std::slice::from_ref(&attr)).is_empty() {
+        eprintln!("skipped: this filesystem has no user extended attributes");
+        return;
+    }
+    a.backup();
+    let out_dir = tempfile::tempdir().unwrap();
+    let t = out_dir.path().to_str().unwrap();
+    let (code, out) = a.soor(&["restore", "--snapshot", "latest", "--target", t], "");
+    assert_eq!(code, 0, "{out}");
+    let r = under(out_dir.path(), &p);
+    let got = soor_agent::secattr::xattrs(&r);
+    assert!(got.contains(&attr), "{got:?}");
+    // Nothing kept aside: it was applied.
+    assert!(!out_dir.path().join(".soor-meta").exists());
+}
