@@ -790,8 +790,9 @@ fn setuid_is_dropped_when_the_owner_changes() {
     let a = Agent::new(&dr);
     let p = a.data().join("tool");
     std::fs::write(&p, b"#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o4755)).unwrap();
+    // Owner first: Linux clears setuid on every chown, root's too.
     std::os::unix::fs::chown(&p, Some(54_321), Some(54_321)).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o4755)).unwrap();
     a.backup();
     let out_dir = tempfile::tempdir().unwrap();
     let t = out_dir.path().to_str().unwrap();

@@ -77,8 +77,26 @@ impl Rig {
     /// Destroys a disk: everything on it, label included, is gone.
     pub fn destroy(&self, id: &DiskId) {
         let p = self.path_of(id);
+        // Sealed shards are immutable where the system allows it (root on
+        // Linux): released first, as a disk swap would not care.
+        unlock_all(p);
         std::fs::remove_dir_all(p).unwrap();
         std::fs::create_dir(p).unwrap();
+    }
+}
+
+/// Clears the immutable flag of every file under `dir`.
+pub fn unlock_all(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            unlock_all(&p);
+        } else {
+            let _ = soor_store::disk::set_immutable(&p, false);
+        }
     }
 }
 

@@ -172,8 +172,25 @@ impl Dr11 {
 
     fn destroy(&self, i: usize) {
         let p = self.disks[i].path();
+        // Sealed shards are immutable where the system allows it (root on
+        // Linux): released first.
+        unlock_all(p);
         let _ = std::fs::remove_dir_all(p);
         std::fs::create_dir(p).unwrap();
+    }
+}
+
+fn unlock_all(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            unlock_all(&p);
+        } else {
+            let _ = soor_store::disk::set_immutable(&p, false);
+        }
     }
 }
 
