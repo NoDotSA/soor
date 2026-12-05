@@ -229,6 +229,9 @@ impl Scanner<'_> {
     /// Scans `folders` (one snapshot group) and seals their trees. The root
     /// tree has one directory entry per folder, named by its full path.
     pub fn scan(&self, folders: &[&Folder], sink: &mut dyn Sink) -> Result<Scanned, Error> {
+        // The service account reads every file through its backup right.
+        #[cfg(windows)]
+        crate::winrestore::enable_privileges(&["SeBackupPrivilege"]);
         let mut root_entries = Vec::new();
         let mut stats = Stats::default();
         let mut cache = FileCache::new();
@@ -306,6 +309,24 @@ impl Scanner<'_> {
 }
 
 type ChunkItem = Result<(Cut, Vec<u8>), soor_core::Error>;
+
+/// Opens a file to read it. On Windows with backup semantics: with the
+/// backup right enabled the file's permissions do not stop the read.
+fn open_for_backup(p: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000)
+            .open(p)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(p)
+    }
+}
 
 /// The exact copies cached streams name, if every reference names one.
 fn stream_ptrs(streams: &[AltStream]) -> Option<Vec<ChunkPtr>> {
@@ -694,7 +715,7 @@ impl Walk<'_, '_> {
 
     /// Chunks the file at `src` into the sink (see [`Self::chunk_file`]).
     fn chunk_source(&mut self, src: &Path) -> Result<std::io::Result<Vec<ChunkRef>>, Error> {
-        let f = match File::open(src) {
+        let f = match open_for_backup(src) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };

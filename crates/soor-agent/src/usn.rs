@@ -9,8 +9,10 @@
 //! was recreated, or whose old records were already discarded, cannot
 //! answer: the caller scans in full.
 //!
-//! Reading the journal needs a handle on the volume (administrators or
-//! Backup Operators). The OS calls are this module's only `unsafe` code.
+//! Reading the journal needs a handle on the volume (administrators). The
+//! agent's service account has none: it opens the volume's root folder and
+//! reads with `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` (Windows 8 and later).
+//! The OS calls are this module's only `unsafe` code.
 #![allow(unsafe_code)]
 
 use std::collections::HashSet;
@@ -27,7 +29,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
-    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
+    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
+    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
 };
 use windows_core::PCWSTR;
 
@@ -64,24 +67,42 @@ pub fn volume_name(root: &Path) -> Result<String, String> {
     Ok(String::from_utf16_lossy(buf.get(..end).unwrap_or(&[])))
 }
 
-fn open_volume(volume: &str) -> Result<Handle, String> {
+/// A handle for reading the journal: the volume itself, or (without
+/// administrator rights) its root folder, read with the unprivileged call.
+fn open_volume(volume: &str) -> Result<(Handle, u32), String> {
+    let open = |path: &str, flags: FILE_FLAGS_AND_ATTRIBUTES| {
+        let w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `w` is NUL-terminated and outlives the call.
+        unsafe {
+            CreateFileW(
+                PCWSTR(w.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            )
+        }
+        .map(Handle)
+    };
     // The device, without the trailing backslash.
     let dev = volume.trim_end_matches('\\');
-    let w: Vec<u16> = dev.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `w` is NUL-terminated and outlives the call.
-    let h = unsafe {
-        CreateFileW(
-            PCWSTR(w.as_ptr()),
-            GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        )
+    match open(dev, FILE_FLAGS_AND_ATTRIBUTES(0)) {
+        Ok(h) => Ok((h, FSCTL_READ_USN_JOURNAL)),
+        Err(e) => {
+            let root = format!("{dev}\\");
+            open(&root, FILE_FLAG_BACKUP_SEMANTICS)
+                .map(|h| (h, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL))
+                .map_err(|e2| {
+                    format!(
+                        "open {dev}: {}; its root folder: {}",
+                        e.message(),
+                        e2.message()
+                    )
+                })
+        }
     }
-    .map_err(|e| format!("open {dev} (needs administrator rights): {}", e.message()))?;
-    Ok(Handle(h))
 }
 
 fn query(h: &Handle) -> Result<USN_JOURNAL_DATA_V0, String> {
@@ -107,7 +128,7 @@ fn query(h: &Handle) -> Result<USN_JOURNAL_DATA_V0, String> {
 /// The journal's current position on the volume of `root`.
 pub fn position(root: &Path) -> Result<Position, String> {
     let volume = volume_name(root)?;
-    let h = open_volume(&volume)?;
+    let (h, _) = open_volume(&volume)?;
     let d = query(&h)?;
     Ok(Position {
         volume,
@@ -226,7 +247,7 @@ pub fn changed_dirs(
     since: &Position,
     until: i64,
 ) -> Result<Option<Vec<PathBuf>>, String> {
-    let h = open_volume(&since.volume)?;
+    let (h, read) = open_volume(&since.volume)?;
     let d = query(&h)?;
     if d.UsnJournalID != since.journal_id || since.next_usn < d.FirstUsn {
         return Ok(None);
@@ -249,7 +270,7 @@ pub fn changed_dirs(
         unsafe {
             DeviceIoControl(
                 h.0,
-                FSCTL_READ_USN_JOURNAL,
+                read,
                 Some((&raw const req).cast()),
                 u32::try_from(size_of::<READ_USN_JOURNAL_DATA_V0>()).unwrap_or(0),
                 Some(buf.as_mut_ptr().cast()),

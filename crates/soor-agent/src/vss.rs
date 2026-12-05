@@ -21,7 +21,10 @@ use windows::Win32::Storage::Vss::{
     IVssAsync, VSS_BT_COPY, VSS_CTX_BACKUP, VSS_OBJECT_SNAPSHOT_SET, VSS_S_ASYNC_FINISHED,
     VSS_SNAPSHOT_PROP,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, EOAC_DYNAMIC_CLOAKING,
+    RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IDENTIFY,
+};
 use windows_core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR};
 
 /// A placeholder slot: never called.
@@ -99,10 +102,36 @@ unsafe extern "system" {
 }
 
 fn err(what: &str, hr: HRESULT) -> String {
+    // VSS's own codes have no system message: the number says which.
     format!(
-        "VSS {what}: {}",
-        windows_core::Error::from_hresult(hr).message()
+        "VSS {what}: {} (0x{:08x})",
+        windows_core::Error::from_hresult(hr).message(),
+        hr.0
     )
+}
+
+/// The process's COM security, as a VSS requester needs it (VSS and its
+/// writers call back into the requester); set once, before any other COM
+/// call of the process. Too late (already set) is fine.
+fn com_security() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: default descriptor and services; identify-level
+        // impersonation; no reserved arguments.
+        let _ = unsafe {
+            CoInitializeSecurity(
+                None,
+                -1,
+                None,
+                None,
+                RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                RPC_C_IMP_LEVEL_IDENTIFY,
+                None,
+                EOAC_DYNAMIC_CLOAKING,
+                None,
+            )
+        };
+    });
 }
 
 /// Waits for a VSS asynchronous operation and checks its outcome.
@@ -157,6 +186,8 @@ impl Shadows {
         // already initialised another way returns an error we ignore, since
         // VSS works in either apartment from a requestor.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        com_security();
+        crate::winrestore::enable_privileges(&["SeBackupPrivilege"]);
         let mut raw = std::ptr::null_mut();
         // SAFETY: writes one IVssBackupComponents reference on success.
         let hr = unsafe { CreateVssBackupComponentsInternal(&mut raw) };

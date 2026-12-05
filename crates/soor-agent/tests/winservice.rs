@@ -98,6 +98,23 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
     std::fs::create_dir_all(&restore).unwrap();
     std::fs::write(data.join("docs").join("a.txt"), b"alpha").unwrap();
     std::fs::write(data.join("big.bin"), vec![7u8; 3 << 20]).unwrap();
+    // Readable by Administrators and SYSTEM only: the service account
+    // reads it through its backup right.
+    std::fs::create_dir_all(data.join("private")).unwrap();
+    std::fs::write(data.join("private").join("secret.txt"), b"secret").unwrap();
+    std::fs::write(data.join("protected.txt"), b"protected").unwrap();
+    for p in [data.join("private"), data.join("protected.txt")] {
+        run(
+            "icacls",
+            &[
+                p.to_str().unwrap(),
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+            ],
+        );
+    }
     std::fs::write(
         format!(r"{}\docs\a.txt:Zone.Identifier", data.display()),
         b"[ZoneTransfer]",
@@ -268,12 +285,51 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
         b"[ZoneTransfer]"
     );
     run("icacls", &[a.to_str().unwrap()]);
+    let find = |end: &Path| {
+        restored
+            .iter()
+            .find(|p| p.ends_with(end))
+            .unwrap_or_else(|| panic!("{} not restored", end.display()))
+            .clone()
+    };
+    let protected = find(Path::new("protected.txt"));
+    assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
+    let secret = find(&Path::new("private").join("secret.txt"));
+    assert_eq!(std::fs::read(&secret).unwrap(), b"secret");
+    let acl = run("icacls", &[protected.to_str().unwrap()]);
+    assert!(
+        !acl.contains("Users") && !acl.contains("NT SERVICE"),
+        "the protected file's permissions came back"
+    );
     run("sc.exe", &["query", "soor-restore"]);
+
+    step("a second backup reads the change journal");
+    run("sc.exe", &["stop", "soor"]);
+    std::thread::sleep(Duration::from_secs(5));
+    std::fs::write(data.join("docs").join("new.txt"), b"new").unwrap();
+    run("sc.exe", &["start", "soor"]);
+    wait("a second snapshot", Duration::from_secs(300), || {
+        snaps().len() >= 2
+    });
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    println!("--- service log ---\n{text}\n--- end ---");
+    let last_run = text.rsplit("agent running").next().unwrap_or_default();
+    let vss_ok = !text.contains("no VSS snapshot");
+    let journal_ok = !last_run.contains("no change journal");
 
     step("clean up");
     uninstall();
     let _ = std::fs::remove_dir_all(&base);
-    println!("\nALL CHECKS PASSED");
+    println!(
+        "\nVSS as the service account: {}",
+        if vss_ok { "ok" } else { "FAILED" }
+    );
+    println!(
+        "change journal on the second run: {}",
+        if journal_ok { "ok" } else { "FAILED" }
+    );
+    assert!(vss_ok && journal_ok, "see the service log above");
+    println!("ALL CHECKS PASSED");
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {

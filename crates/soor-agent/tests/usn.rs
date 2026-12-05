@@ -1,5 +1,6 @@
 //! The NTFS change journal: record parsing, and with
-//! `SOOR_TEST_PRIVILEGED=1` (an elevated shell) the real journal.
+//! `SOOR_TEST_PRIVILEGED=1` the real journal (an NTFS volume that keeps
+//! one; administrators read the volume, others its root folder).
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -47,7 +48,7 @@ fn parent_references_are_read_from_v2_and_v3_records() {
 #[test]
 fn the_journal_names_the_directory_a_file_changed_in() {
     if std::env::var_os("SOOR_TEST_PRIVILEGED").is_none_or(|v| v != "1") {
-        eprintln!("skipped: set SOOR_TEST_PRIVILEGED=1 in an elevated shell");
+        eprintln!("skipped: set SOOR_TEST_PRIVILEGED=1 (an NTFS volume with a change journal)");
         return;
     }
     let dir = tempfile::tempdir().unwrap();

@@ -47,8 +47,6 @@ pub const PIPE: &str = r"\\.\pipe\soor-restore";
 pub const SERVICE: &str = crate::winsvc::SERVICE_RESTORE;
 /// The agent service's account.
 pub use crate::winsvc::ACCOUNT;
-/// LocalSystem.
-const SYSTEM_SID: &str = "S-1-5-18";
 /// Idle time after which the service stops.
 pub const IDLE: Duration = Duration::from_secs(60);
 
@@ -212,8 +210,8 @@ fn start_service(name: &str) {
 }
 
 /// Connects to the helper's pipe, starting its service when the pipe is
-/// not there yet. The server must be LocalSystem (or this process's own
-/// user, which can give it nothing it does not have).
+/// not there yet. The server must be the helper's service process (or
+/// this process, in tests).
 pub fn connect(at: &Path) -> io::Result<File> {
     let name: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -270,9 +268,10 @@ fn check_server(f: &File) -> io::Result<()> {
     if unsafe { GetNamedPipeServerProcessId(f.as_raw_handle(), &raw mut pid) } == 0 {
         return Err(last());
     }
-    let user = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)
-        .and_then(|p| process_user(p.as_raw_handle()))?;
-    if user == SYSTEM_SID || my_sid().is_ok_and(|me| me == user) {
+    // The helper's service process (an unprivileged agent cannot read a
+    // SYSTEM process's token, but may ask the service manager), or this
+    // process itself (tests).
+    if pid == std::process::id() || service_pid(SERVICE) == Some(pid) {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -280,6 +279,47 @@ fn check_server(f: &File) -> io::Result<()> {
             "the restore pipe is not served by the restore helper",
         ))
     }
+}
+
+/// The process ID of a running service.
+fn service_pid(name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
+    };
+    // SAFETY: null machine and database: the local service manager.
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        return None;
+    }
+    let n = wide(name);
+    // SAFETY: an open manager and a NUL-terminated name.
+    let svc = unsafe { OpenServiceW(scm, n.as_ptr(), SERVICE_QUERY_STATUS) };
+    let mut pid = None;
+    if !svc.is_null() {
+        // SAFETY: zeroed is a valid value of this plain structure.
+        let mut st: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+        let mut need = 0u32;
+        // SAFETY: `st` is writable for the size given.
+        if unsafe {
+            QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                (&raw mut st).cast(),
+                u32::try_from(size_of::<SERVICE_STATUS_PROCESS>()).unwrap_or(0),
+                &raw mut need,
+            )
+        } != 0
+            && st.dwProcessId != 0
+        {
+            pid = Some(st.dwProcessId);
+        }
+        // SAFETY: opened above.
+        unsafe { CloseServiceHandle(svc) };
+    }
+    // SAFETY: opened above.
+    unsafe { CloseServiceHandle(scm) };
+    pid
 }
 
 fn open_process(pid: u32, access: u32) -> io::Result<OwnedHandle> {
@@ -294,7 +334,7 @@ fn open_process(pid: u32, access: u32) -> io::Result<OwnedHandle> {
 
 /// Enables privileges this process holds (the helper's restore and backup
 /// rights); missing ones are skipped.
-fn enable_privileges(names: &[&str]) {
+pub(crate) fn enable_privileges(names: &[&str]) {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `token` receives a new handle owned below.
     if unsafe {
