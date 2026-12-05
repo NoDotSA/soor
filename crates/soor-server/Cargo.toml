@@ -13,3 +13,8 @@ workspace = true
 
 [dependencies]
 soor-dr = { path = "../soor-dr" }
+soor-mgmt = { path = "../soor-mgmt" }
+hex = "=0.4.3"
+
+[dev-dependencies]
+tempfile = "=3.27.0"

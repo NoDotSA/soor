@@ -8,6 +8,7 @@
 //!
 //! ```text
 //! GET  /api/v1/clusters                       names and whether a DR answers
+//! GET  /metrics                               Prometheus gauges per cluster and machine
 //! GET  /api/v1/clusters/{name}                status, agents, snapshots
 //! GET  /api/v1/clusters/{name}/requests       pending and past requests
 //! POST /api/v1/clusters/{name}/submit         {entry_type, payload, admin_sigs[], setup_code?, join_code?}
@@ -30,6 +31,7 @@ use soor_core::NodeKey;
 
 mod dash;
 mod html;
+pub mod metrics;
 
 pub use dash::Session;
 
@@ -349,6 +351,19 @@ impl Mgmt {
             }
         }
         Err(Error(format!("no DR reachable ({})", errs.join("; "))))
+    }
+
+    /// Prometheus metrics for the clusters `may_see` allows.
+    pub async fn metrics(&self, may_see: impl Fn(&str) -> bool) -> String {
+        let mut views = Vec::new();
+        for c in self.clusters.iter().filter(|c| may_see(&c.name)) {
+            let v = match self.conn(&c.name).await {
+                Ok(mut conn) => conn.view().await.ok(),
+                Err(_) => None,
+            };
+            views.push((c.name.clone(), v));
+        }
+        metrics::render(&views, now_ms())
     }
 
     /// One cluster's state, as JSON.
@@ -866,6 +881,10 @@ pub async fn handle(m: Arc<Mgmt>, req: Request<Incoming>) -> Response<Body> {
         }
     };
     match (method, parts.as_slice()) {
+        (Method::GET, ["metrics"]) => {
+            let text = m.metrics(|c| caller.may_see(c)).await;
+            reply(StatusCode::OK, "text/plain; version=0.0.4", text)
+        }
         (Method::GET, ["api", "v1", "clusters"]) => json_reply(StatusCode::OK, &m.clusters().await),
         (Method::GET, ["api", "v1", "clusters", name]) => match m.view(name).await {
             Ok(v) => json_reply(StatusCode::OK, &v),
@@ -1101,6 +1120,15 @@ enum TokenCmd {
 
 /// Runs the command line; returns the exit code.
 pub fn run() -> i32 {
+    run_with(std::env::args_os())
+}
+
+/// Runs the command line with `args` (the first is the program name).
+pub fn run_with<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     use clap::Parser;
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -1109,7 +1137,14 @@ pub fn run() -> i32 {
         )
         .with_writer(std::io::stderr)
         .try_init();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse_from(args) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = e.exit_code();
+            let _ = e.print();
+            return code;
+        }
+    };
     match command(cli.cmd) {
         Ok(()) => 0,
         Err(e) => {

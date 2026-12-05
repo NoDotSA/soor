@@ -165,6 +165,19 @@ async fn an_approved_management_shows_the_cluster_and_forwards_signed_actions() 
     // A viewer sees the cluster but cannot forward actions or read requests.
     let (code, _) = http(addr, "GET", "/api/v1/clusters/main", Some(&viewer), "").await;
     assert_eq!(code, 200);
+    // Metrics for a scraper with a viewer token; none without one.
+    let (code, body) = http(addr, "GET", "/metrics", Some(&viewer), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body.contains(
+            "soor_up{cluster=\"main\"} 1
+"
+        ),
+        "{body}"
+    );
+    assert!(body.contains("# TYPE soor_agent_snapshots gauge"), "{body}");
+    let (code, _) = http(addr, "GET", "/metrics", None, "").await;
+    assert_eq!(code, 303, "no token: off to sign in");
     let (code, _) = http(
         addr,
         "POST",

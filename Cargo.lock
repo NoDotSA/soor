@@ -2419,7 +2419,10 @@ dependencies = [
 name = "soor-server"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "soor-dr",
+ "soor-mgmt",
+ "tempfile",
 ]
 
 [[package]]
