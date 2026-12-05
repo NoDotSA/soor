@@ -470,7 +470,7 @@ fn open_process(pid: u32, access: u32) -> io::Result<OwnedHandle> {
 
 /// Enables privileges this process holds (the helper's restore and backup
 /// rights); missing ones are skipped.
-pub(crate) fn enable_privileges(names: &[&str]) {
+pub fn enable_privileges(names: &[&str]) {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `token` receives a new handle owned below.
     if unsafe {

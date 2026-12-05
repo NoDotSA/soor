@@ -318,14 +318,16 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
             .clone()
     };
     let protected = find(Path::new("protected.txt"));
-    assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
     let secret = find(&Path::new("private").join("secret.txt"));
-    assert_eq!(std::fs::read(&secret).unwrap(), b"secret");
     let acl = run("icacls", &[protected.to_str().unwrap()]);
+    run("icacls", &[secret.parent().unwrap().to_str().unwrap()]);
     assert!(
         !acl.contains("Users") && !acl.contains("NT SERVICE"),
         "the protected file's permissions came back"
     );
+    // Closed again as the originals were: read as a backup program does.
+    assert_eq!(read_for_backup(&protected), b"protected");
+    assert_eq!(read_for_backup(&secret), b"secret");
     run("sc.exe", &["query", "soor-restore"]);
 
     step("a second backup reads the change journal");
@@ -362,6 +364,22 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
         "see the service log above"
     );
     println!("ALL CHECKS PASSED");
+}
+
+/// A file's bytes read with the backup right (the test runs as an
+/// administrator).
+fn read_for_backup(p: &Path) -> Vec<u8> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    soor_agent::winrestore::enable_privileges(&["SeBackupPrivilege"]);
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+        .open(p)
+        .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let mut v = Vec::new();
+    f.read_to_end(&mut v).unwrap();
+    v
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {
