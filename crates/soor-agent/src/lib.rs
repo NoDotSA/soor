@@ -41,6 +41,8 @@ pub mod verify;
 pub mod vss;
 #[cfg(windows)]
 pub mod winbeneath;
+#[cfg(windows)]
+pub mod winrestore;
 pub mod winsvc;
 
 pub use error::Error;

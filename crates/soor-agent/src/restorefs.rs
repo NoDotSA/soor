@@ -1,12 +1,11 @@
 //! Where a restore changes files: directly, or through the restore helper
-//! (Linux) when the agent runs without the rights to write the target and
-//! set owners.
+//! when the agent runs without the rights to write the target and set
+//! owners (Linux: a Unix socket, files passed with `SCM_RIGHTS`; Windows: a
+//! named pipe, files passed with `DuplicateHandle`).
 
 use std::fs::File;
 use std::io;
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use soor_core::catalogue::pb::Xattr;
 
@@ -35,6 +34,21 @@ pub trait Fs: Sync {
         {
             false
         }
+    }
+    /// Read-only or not (Windows).
+    fn set_readonly(&self, p: &Path, readonly: bool) -> io::Result<()> {
+        let mut perm = std::fs::metadata(p)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(readonly);
+        std::fs::set_permissions(p, perm)
+    }
+    /// A security descriptor (Windows); false when it could not be set.
+    fn set_sd(&self, p: &Path, sd: &[u8]) -> bool {
+        crate::secattr::set_security_descriptor(p, sd)
+    }
+    /// A named data stream of a file (Windows).
+    fn write_stream(&self, p: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
+        std::fs::write(crate::ads::stream_path(p, name), bytes)
     }
     /// A whole small file (the kept-aside permissions).
     fn write(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -133,54 +147,58 @@ impl Fs for Direct {
     }
 }
 
+/// A connection to the restore helper: request lines out, reply lines in
+/// (with the file a reply hands over).
+trait Link: Send {
+    fn send(&mut self, line: &str) -> io::Result<()>;
+    /// `file`: the request was one that hands a file over.
+    fn recv(&mut self, file: bool) -> io::Result<(String, Option<File>)>;
+}
+
 /// The restore helper: one connection per target directory, each opened
 /// on first use.
-#[cfg(target_os = "linux")]
 pub struct Helper {
-    socket: PathBuf,
+    /// Socket (Linux) or pipe name (Windows).
+    at: PathBuf,
     /// Target directories, longest first.
     roots: Vec<PathBuf>,
-    conns: std::sync::Mutex<std::collections::HashMap<PathBuf, Conn>>,
+    conns: std::sync::Mutex<std::collections::HashMap<PathBuf, Box<dyn Link>>>,
 }
 
-#[cfg(target_os = "linux")]
-struct Conn {
-    w: std::os::unix::net::UnixStream,
-}
-
-#[cfg(target_os = "linux")]
 fn hexp(p: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    hex::encode(p.as_os_str().as_bytes())
+    soor_helper::proto::path_hex(p)
 }
 
-#[cfg(target_os = "linux")]
 impl Helper {
-    /// A helper at `socket` restoring into `roots` (each a target the
-    /// helper must accept).
-    pub fn new(socket: PathBuf, mut roots: Vec<PathBuf>) -> Self {
+    /// A helper at `at` (its socket, or on Windows its pipe) restoring into
+    /// `roots` (each a target the helper must accept).
+    pub fn new(at: PathBuf, mut roots: Vec<PathBuf>) -> Self {
         roots.sort_by_key(|r| std::cmp::Reverse(r.as_os_str().len()));
         Self {
-            socket,
+            at,
             roots,
             conns: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    /// Asks the helper for `words` on the target holding `p` (named in the
-    /// request at `{}`), with a file when it hands one over.
-    fn ask(&self, p: &Path, req: impl FnOnce(&str) -> String) -> io::Result<Option<File>> {
-        use std::io::Write;
-        let root = self
-            .roots
-            .iter()
-            .find(|r| p.starts_with(r))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("{} is outside the restore target", p.display()),
-                )
-            })?;
+    fn root_of(&self, p: &Path) -> io::Result<&PathBuf> {
+        self.roots.iter().find(|r| p.starts_with(r)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is outside the restore target", p.display()),
+            )
+        })
+    }
+
+    /// Asks the helper, on the target holding `p` (its relative path is
+    /// given to `req`); the file when the request hands one over.
+    fn ask(
+        &self,
+        p: &Path,
+        file: bool,
+        req: impl FnOnce(&str) -> String,
+    ) -> io::Result<Option<File>> {
+        let root = self.root_of(p)?;
         let rel = p.strip_prefix(root).unwrap_or(Path::new(""));
         let rel = if rel.as_os_str().is_empty() {
             Path::new(".")
@@ -192,18 +210,9 @@ impl Helper {
             .lock()
             .map_err(|_| io::Error::other("helper connection lock poisoned"))?;
         if !conns.contains_key(root) {
-            let w = std::os::unix::net::UnixStream::connect(&self.socket).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "restore helper at {}: {e} (`soor install` sets it up)",
-                        self.socket.display()
-                    ),
-                )
-            })?;
-            let mut c = Conn { w };
-            writeln!(c.w, "begin {}", hexp(root))?;
-            let (line, _) = recv(&mut c)?;
+            let mut c = connect(&self.at)?;
+            c.send(&format!("begin {}", hexp(root)))?;
+            let (line, _) = c.recv(false)?;
             if let Some(why) = line.strip_prefix("no ") {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -215,81 +224,75 @@ impl Helper {
         let c = conns
             .get_mut(root)
             .ok_or_else(|| io::Error::other("no helper connection"))?;
-        writeln!(c.w, "{}", req(&hexp(rel)))?;
-        let (line, file) = recv(c)?;
-        match line.strip_prefix("err ") {
-            Some(why) => Err(io::Error::other(why.to_owned())),
-            None if line == "ok" => Ok(file),
-            None => Err(io::Error::other(format!("restore helper: {line}"))),
+        c.send(&req(&hexp(rel)))?;
+        let (line, got) = c.recv(file)?;
+        if let Some(why) = line.strip_prefix("err ") {
+            return Err(io::Error::other(why.to_owned()));
         }
+        if line != "ok" {
+            return Err(io::Error::other(format!("restore helper: {line}")));
+        }
+        if file && got.is_none() {
+            return Err(io::Error::other("the restore helper sent no file"));
+        }
+        Ok(got)
+    }
+
+    fn rel_in_root_of(&self, p: &Path, of: &Path) -> io::Result<String> {
+        let root = self.root_of(of)?;
+        p.strip_prefix(root)
+            .map(hexp)
+            .map_err(|_| io::Error::other("a rename or link across restore targets"))
     }
 }
 
-/// One reply line, and the file sent with it. One request is answered at
-/// a time, so nothing follows the line.
-#[cfg(target_os = "linux")]
-fn recv(c: &mut Conn) -> io::Result<(String, Option<File>)> {
-    use std::os::fd::AsRawFd;
-    let (line, fd) = crate::fdpass::recv_line(c.w.as_raw_fd())?;
-    Ok((line, fd.map(File::from)))
-}
-
-#[cfg(target_os = "linux")]
 impl Fs for Helper {
     fn may_chown(&self) -> bool {
         true
     }
 
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
-        self.ask(p, |r| format!("mkdir {r}")).map(drop)
+        self.ask(p, false, |r| format!("mkdir {r}")).map(drop)
     }
 
     fn open_rw(&self, p: &Path) -> io::Result<File> {
-        self.ask(p, |r| format!("open {r}"))?
+        self.ask(p, true, |r| format!("open {r}"))?
             .ok_or_else(|| io::Error::other("the restore helper sent no file"))
     }
 
     fn remove_file(&self, p: &Path) -> io::Result<()> {
-        self.ask(p, |r| format!("remove {r}")).map(drop)
+        self.ask(p, false, |r| format!("remove {r}")).map(drop)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let to_root = self.roots.iter().find(|r| to.starts_with(r));
-        let from_root = self.roots.iter().find(|r| from.starts_with(r));
-        if to_root != from_root {
-            return Err(io::Error::other("rename across restore targets"));
-        }
-        let to_rel = to
-            .strip_prefix(to_root.map_or(Path::new("/"), PathBuf::as_path))
-            .unwrap_or(to);
-        let t = hexp(to_rel);
-        self.ask(from, |r| format!("rename {r} {t}")).map(drop)
+        let t = self.rel_in_root_of(to, from)?;
+        self.ask(from, false, |r| format!("rename {r} {t}"))
+            .map(drop)
     }
 
     fn symlink(&self, target: &Path, at: &Path) -> io::Result<()> {
         let t = hexp(target);
-        self.ask(at, |r| format!("symlink {t} {r}")).map(drop)
+        self.ask(at, false, |r| format!("symlink {t} {r}"))
+            .map(drop)
     }
 
     fn hard_link(&self, existing: &Path, new: &Path) -> io::Result<()> {
-        let root = self.roots.iter().find(|r| new.starts_with(r));
-        let e = existing
-            .strip_prefix(root.map_or(Path::new("/"), PathBuf::as_path))
-            .map_err(|_| io::Error::other("a link across restore targets"))?;
-        let e = hexp(e);
-        self.ask(new, |r| format!("link {e} {r}")).map(drop)
+        let e = self.rel_in_root_of(existing, new)?;
+        self.ask(new, false, |r| format!("link {e} {r}")).map(drop)
     }
 
     fn set_mtime(&self, p: &Path, ns: i64) -> io::Result<()> {
-        self.ask(p, |r| format!("mtime {r} {ns}")).map(drop)
+        self.ask(p, false, |r| format!("mtime {r} {ns}")).map(drop)
     }
 
     fn chown(&self, p: &Path, uid: u32, gid: u32) -> io::Result<()> {
-        self.ask(p, |r| format!("own {r} {uid} {gid}")).map(drop)
+        self.ask(p, false, |r| format!("own {r} {uid} {gid}"))
+            .map(drop)
     }
 
     fn chmod(&self, p: &Path, mode: u32) -> io::Result<()> {
-        self.ask(p, |r| format!("mode {r} {mode:o}")).map(drop)
+        self.ask(p, false, |r| format!("mode {r} {mode:o}"))
+            .map(drop)
     }
 
     fn set_xattrs(&self, p: &Path, attrs: &[Xattr]) -> Vec<String> {
@@ -297,9 +300,114 @@ impl Fs for Helper {
             .iter()
             .filter(|a| {
                 let (n, v) = (hex::encode(&a.name), hex::encode(&a.value));
-                self.ask(p, |r| format!("xattr {r} {n} {v}")).is_err()
+                self.ask(p, false, |r| format!("xattr {r} {n} {v}"))
+                    .is_err()
             })
             .map(|a| String::from_utf8_lossy(&a.name).into_owned())
             .collect()
     }
+
+    fn set_readonly(&self, p: &Path, readonly: bool) -> io::Result<()> {
+        // FILE_ATTRIBUTE_READONLY, or FILE_ATTRIBUTE_NORMAL.
+        let a = if readonly { 0x1 } else { 0x80 };
+        self.ask(p, false, |r| format!("attrs {r} {a}")).map(drop)
+    }
+
+    fn set_sd(&self, p: &Path, sd: &[u8]) -> bool {
+        let sd = hex::encode(sd);
+        self.ask(p, false, |r| format!("sd {r} {sd}")).is_ok()
+    }
+
+    fn write_stream(&self, p: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let n = hex::encode(name.to_string_lossy().as_bytes());
+        let mut f = self
+            .ask(p, true, |r| format!("stream {r} {n}"))?
+            .ok_or_else(|| io::Error::other("the restore helper sent no file"))?;
+        f.set_len(0)?;
+        f.write_all(bytes)
+    }
+}
+
+/// A Unix socket; files arrive with `SCM_RIGHTS`.
+#[cfg(target_os = "linux")]
+struct Socket(std::os::unix::net::UnixStream);
+
+#[cfg(target_os = "linux")]
+impl Link for Socket {
+    fn send(&mut self, line: &str) -> io::Result<()> {
+        use std::io::Write;
+        writeln!(self.0, "{line}")
+    }
+
+    fn recv(&mut self, _file: bool) -> io::Result<(String, Option<File>)> {
+        use std::os::fd::AsRawFd;
+        // One request is answered at a time: nothing follows the line.
+        let (line, fd) = crate::fdpass::recv_line(self.0.as_raw_fd())?;
+        Ok((line, fd.map(File::from)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn connect(at: &Path) -> io::Result<Box<dyn Link>> {
+    let s = std::os::unix::net::UnixStream::connect(at).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "restore helper at {}: {e} (`soor install` sets it up)",
+                at.display()
+            ),
+        )
+    })?;
+    Ok(Box::new(Socket(s)))
+}
+
+/// A named pipe; a reply that hands a file over is `ok <handle>`, the
+/// handle already duplicated into this process.
+#[cfg(windows)]
+struct Pipe(File);
+
+#[cfg(windows)]
+impl Link for Pipe {
+    fn send(&mut self, line: &str) -> io::Result<()> {
+        use std::io::Write;
+        self.0.write_all(format!("{line}\n").as_bytes())
+    }
+
+    fn recv(&mut self, file: bool) -> io::Result<(String, Option<File>)> {
+        use std::io::Read;
+        let mut line = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            if self.0.read(&mut b)? == 0 {
+                return Err(io::Error::other("the restore helper closed the connection"));
+            }
+            if b[0] == b'\n' {
+                break;
+            }
+            line.push(b[0]);
+            if line.len() > soor_helper::proto::MAX_LINE {
+                return Err(io::Error::other("the restore helper's reply is too long"));
+            }
+        }
+        let line = String::from_utf8(line)
+            .map_err(|_| io::Error::other("the restore helper's reply is not UTF-8"))?;
+        if file && let Some(h) = line.strip_prefix("ok ") {
+            let h: usize = h
+                .parse()
+                .map_err(|_| io::Error::other("the restore helper sent a bad handle"))?;
+            return Ok(("ok".into(), Some(crate::winrestore::adopt(h))));
+        }
+        Ok((line, None))
+    }
+}
+
+#[cfg(windows)]
+fn connect(at: &Path) -> io::Result<Box<dyn Link>> {
+    Ok(Box::new(Pipe(crate::winrestore::connect(at)?)))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn connect(_at: &Path) -> io::Result<Box<dyn Link>> {
+    Err(io::Error::other("no restore helper on this system"))
 }

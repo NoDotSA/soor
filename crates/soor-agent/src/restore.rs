@@ -799,8 +799,9 @@ impl Restorer<'_> {
                 .ok_or_else(|| Error::Restore("bad data stream name".into()))
                 .and_then(|n| {
                     let bytes = self.stream_bytes(a)?;
-                    let sp = crate::ads::stream_path(path, &n);
-                    fs::write(&sp, bytes).map_err(|e| Error::Io(sp, e))
+                    self.fs
+                        .write_stream(path, &n, &bytes)
+                        .map_err(|e| Error::Io(crate::ads::stream_path(path, &n), e))
                 });
             if let Err(err) = res {
                 tracing::debug!(path = %path.display(), error = %err, "data stream not written");
@@ -943,11 +944,8 @@ impl Restorer<'_> {
         }
         if replaces && cfg!(windows) {
             // rename does not replace a read-only file on Windows.
-            if let Ok(m) = fs::metadata(&dest) {
-                let mut p = m.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                p.set_readonly(false);
-                let _ = fs::set_permissions(&dest, p);
+            if fs::metadata(&dest).is_ok_and(|m| m.permissions().readonly()) {
+                let _ = self.fs.set_readonly(&dest, false);
             }
         }
         self.fs.rename(&tmp, &dest).map_err(|e| {
@@ -1157,7 +1155,7 @@ fn apply_meta(
             ok = false;
         }
     }
-    if a.sd && !crate::secattr::set_security_descriptor(path, &e.windows_sd) {
+    if a.sd && !fs.set_sd(path, &e.windows_sd) {
         ok = false;
     }
     ok
@@ -1178,14 +1176,8 @@ fn apply_basic(fs: &dyn crate::restorefs::Fs, path: &Path, a: &Applied, is_file:
     }
     #[cfg(windows)]
     {
-        let _ = fs;
-        if is_file
-            && a.readonly
-            && let Ok(m) = fs::metadata(path)
-        {
-            let mut p = m.permissions();
-            p.set_readonly(true);
-            let _ = fs::set_permissions(path, p);
+        if is_file && a.readonly {
+            let _ = fs.set_readonly(path, true);
         }
     }
     #[cfg(not(any(unix, windows)))]

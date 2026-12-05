@@ -166,6 +166,18 @@ enum Cmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// The Windows restore helper (the `soor-restore` service; `--pipe`
+    /// serves in a console, for tests).
+    #[command(hide = true)]
+    RestoreHelper {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        pipe: Option<String>,
+        /// The client account's SID (default: the agent service's).
+        #[arg(long)]
+        allow_sid: Option<String>,
+    },
     /// Install the agent as a system service (systemd, or a Windows
     /// service).
     Install {
@@ -622,6 +634,11 @@ where
             r => finish(r),
         },
         Cmd::Service { config } => service(config),
+        Cmd::RestoreHelper {
+            config,
+            pipe,
+            allow_sid,
+        } => restore_helper(config, pipe.as_deref(), allow_sid.as_deref()),
         Cmd::Install { config, print } => finish(install(config.as_deref(), print, out)),
         Cmd::Restore {
             config,
@@ -1491,26 +1508,46 @@ pub(crate) fn remote_restore(
     ))
 }
 
-/// Where a remote restore changes files: through the restore helper on
-/// Linux when the agent is not root (it runs as its own user there), else
+/// Where a remote restore changes files: through the restore helper when
+/// the agent runs as its own unprivileged service account (Linux: not
+/// root, with the helper installed; Windows: `NT SERVICE\soor`), else
 /// directly.
 fn remote_restore_fs(
     cfg: &Config,
     target: &restore::Target,
 ) -> Result<Box<dyn crate::restorefs::Fs>, Error> {
+    let roots = || match target {
+        restore::Target::Into(t) => vec![t.clone()],
+        restore::Target::Original => cfg.folders.iter().map(|f| f.path.clone()).collect(),
+    };
     #[cfg(target_os = "linux")]
-    if !nix::unistd::geteuid().is_root() {
-        let roots = match target {
-            restore::Target::Into(t) => vec![t.clone()],
-            restore::Target::Original => cfg.folders.iter().map(|f| f.path.clone()).collect(),
-        };
+    if !nix::unistd::geteuid().is_root() && cfg.restore_socket.value.exists() {
         return Ok(Box::new(crate::restorefs::Helper::new(
             cfg.restore_socket.value.clone(),
-            roots,
+            roots(),
         )));
     }
-    let _ = (cfg, target);
+    #[cfg(windows)]
+    if crate::winrestore::is_service_account() {
+        return Ok(Box::new(crate::restorefs::Helper::new(
+            PathBuf::from(crate::winrestore::PIPE),
+            roots(),
+        )));
+    }
+    let _ = roots;
     Ok(Box::new(crate::restorefs::Direct))
+}
+
+#[cfg(windows)]
+fn restore_helper(config: Option<PathBuf>, pipe: Option<&str>, allow: Option<&str>) -> i32 {
+    let config = config.unwrap_or_else(config::default_config_path);
+    crate::winrestore::run(&config, pipe, allow)
+}
+
+#[cfg(not(windows))]
+fn restore_helper(_config: Option<PathBuf>, _pipe: Option<&str>, _allow: Option<&str>) -> i32 {
+    eprintln!("soor: the restore helper is `soor-helper restore` on Linux");
+    2
 }
 
 fn restore_on(
@@ -1887,6 +1924,12 @@ fn command(program: &str, args: &[&str]) -> Result<bool, Error> {
         .map_err(|e| Error::Io(PathBuf::from(program), e))
 }
 
+/// The directories the agent service writes (Windows grants them to its
+/// account).
+fn service_dirs(cfg: &Config) -> Vec<PathBuf> {
+    vec![cfg.state_dir.value.clone(), cfg.cache_dir.value.clone()]
+}
+
 fn install(path: Option<&Path>, print: bool, out: &mut dyn Write) -> Result<(), Error> {
     let config = path.map_or_else(config::default_config_path, Path::to_path_buf);
     let cfg = load_config(Some(&config))?;
@@ -1895,12 +1938,16 @@ fn install(path: Option<&Path>, print: bool, out: &mut dyn Write) -> Result<(), 
     let helper = exe.with_file_name("soor-helper");
     if cfg!(windows) {
         if print {
-            let _ = write!(out, "{}", crate::winsvc::sc_commands(&exe, &config));
+            let _ = write!(
+                out,
+                "{}",
+                crate::winsvc::sc_commands(&exe, &config, &service_dirs(&cfg))
+            );
             return Ok(());
         }
         #[cfg(windows)]
         {
-            crate::winsvc::install(&exe, &config).map_err(Error::Usage)?;
+            crate::winsvc::install(&exe, &config, &service_dirs(&cfg)).map_err(Error::Usage)?;
             let _ = writeln!(
                 out,
                 "installed and started the {} service; it starts with Windows and restarts after failures and updates; logs in {}",

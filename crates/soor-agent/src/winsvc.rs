@@ -17,6 +17,38 @@ pub const DESCRIPTION: &str = "Backs this machine up to its SOOR cluster.";
 pub const RESTART_DELAYS_MS: [u32; 3] = [5_000, 5_000, 60_000];
 /// Failures are forgotten after a day without one.
 pub const RESET_SECS: u32 = 86_400;
+/// The agent service's account (a virtual account; Backup Operators).
+pub const ACCOUNT: &str = r"NT SERVICE\soor";
+/// All the agent service's process may hold: reading every file, not
+/// writing them.
+pub const AGENT_PRIVILEGES: [&str; 2] = ["SeBackupPrivilege", "SeChangeNotifyPrivilege"];
+/// The restore helper's service.
+pub const SERVICE_RESTORE: &str = "soor-restore";
+pub const RESTORE_DISPLAY: &str = "SOOR restore helper";
+pub const RESTORE_PRIVILEGES: [&str; 3] = [
+    "SeRestorePrivilege",
+    "SeBackupPrivilege",
+    "SeChangeNotifyPrivilege",
+];
+
+/// The restore helper's command line.
+pub fn restore_command_line(exe: &Path, config: &Path) -> String {
+    format!(
+        "\"{}\" restore-helper --config \"{}\"",
+        exe.display(),
+        config.display()
+    )
+}
+
+/// Who may do what with the restore helper's service: SYSTEM and
+/// administrators as usual, interactive and service users may look, and
+/// the agent's account `sid` may also start it.
+pub fn restore_service_sddl(sid: &str) -> String {
+    format!(
+        "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;CCLCSWRPLOCRRC;;;{sid})"
+    )
+}
+
 /// `ERROR_SERVICE_SPECIFIC_ERROR`: the service-specific code says why.
 const SERVICE_SPECIFIC: u32 = 1066;
 
@@ -30,19 +62,43 @@ pub fn command_line(exe: &Path, config: &Path) -> String {
 }
 
 /// The same registration as `sc.exe` commands (`soor install --print`).
-pub fn sc_commands(exe: &Path, config: &Path) -> String {
+pub fn sc_commands(exe: &Path, config: &Path, dirs: &[PathBuf]) -> String {
     let bin = command_line(exe, config).replace('"', "\\\"");
+    let restore = restore_command_line(exe, config).replace('"', "\\\"");
+    let grants: String = dirs
+        .iter()
+        .map(|d| {
+            format!(
+                "icacls \"{}\" /grant \"{ACCOUNT}:(OI)(CI)M\" /T\n",
+                d.display()
+            )
+        })
+        .collect();
     let actions: Vec<String> = RESTART_DELAYS_MS
         .iter()
         .map(|d| format!("restart/{d}"))
         .collect();
     format!(
-        "sc.exe create {NAME} binPath= \"{bin}\" start= auto DisplayName= \"{DISPLAY}\"\n\
+        "sc.exe create {NAME} binPath= \"{bin}\" start= auto obj= \"{ACCOUNT}\" DisplayName= \"{DISPLAY}\"\n\
          sc.exe description {NAME} \"{DESCRIPTION}\"\n\
          sc.exe failure {NAME} reset= {RESET_SECS} actions= {}\n\
          sc.exe failureflag {NAME} 1\n\
+         sc.exe privs {NAME} {}\n\
+         rem add {ACCOUNT} to the local Backup Operators group (S-1-5-32-551)\n\
+         net localgroup \"Backup Operators\" \"{ACCOUNT}\" /add\n\
+         {grants}\
+         icacls \"{}\" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F \"{ACCOUNT}:R\"\n\
+         sc.exe create {restore_name} binPath= \"{restore}\" start= demand DisplayName= \"{RESTORE_DISPLAY}\"\n\
+         sc.exe privs {restore_name} {}\n\
+         rem SID: the line `sc.exe showsid {NAME}` prints\n\
+         sc.exe sdset {restore_name} \"{}\"\n\
          sc.exe start {NAME}\n",
-        actions.join("/")
+        actions.join("/"),
+        AGENT_PRIVILEGES.join("/"),
+        config.display(),
+        RESTORE_PRIVILEGES.join("/"),
+        restore_service_sddl(r"<SID of NT SERVICE\soor>"),
+        restore_name = SERVICE_RESTORE,
     )
 }
 
@@ -151,19 +207,29 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{
         ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS,
-        GetLastError, NO_ERROR,
+        GetLastError, LocalFree, NO_ERROR,
     };
+    use windows_sys::Win32::NetworkManagement::NetManagement::{
+        LOCALGROUP_MEMBERS_INFO_0, NetLocalGroupAddMembers,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, CreateServiceW,
         OpenSCManagerW, OpenServiceW, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART,
         SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
         SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
         SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-        SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
-        SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
-        SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-        SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+        SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW,
+        SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
+        SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_RUNNING, SERVICE_STATUS,
+        SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceObjectSecurity,
+        SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
 
     use super::{DESCRIPTION, DISPLAY, NAME, RESET_SECS, RESTART_DELAYS_MS};
@@ -189,9 +255,198 @@ mod imp {
         unsafe { GetLastError() }
     }
 
-    /// Registers (or updates) the service, sets it to restart after
-    /// failures, and starts it. Needs an administrator.
-    pub fn install(exe: &Path, config: &Path) -> Result<(), String> {
+    /// Creates a service, or updates one that exists: its command line,
+    /// start type and account (`None`: LocalSystem).
+    fn register(
+        scm: &Handle,
+        name: &str,
+        display: &str,
+        cmd: &str,
+        start: u32,
+        account: Option<&str>,
+    ) -> Result<Handle, String> {
+        let (name_w, display_w, cmd_w) = (wide(name), wide(display), wide(cmd));
+        let account_w = account.map(wide);
+        let acc = account_w.as_ref().map_or(std::ptr::null(), |a| a.as_ptr());
+        // SAFETY: valid NUL-terminated strings; nulls where optional (no
+        // group, tag, dependencies; no password: virtual accounts and
+        // LocalSystem have none).
+        let svc = Handle(unsafe {
+            CreateServiceW(
+                scm.0,
+                name_w.as_ptr(),
+                display_w.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                start,
+                SERVICE_ERROR_NORMAL,
+                cmd_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                acc,
+                std::ptr::null(),
+            )
+        });
+        if !svc.0.is_null() {
+            return Ok(svc);
+        }
+        let e = last_error();
+        if e != ERROR_SERVICE_EXISTS {
+            return Err(format!("cannot create the {name} service (error {e})"));
+        }
+        // SAFETY: as above.
+        let svc = Handle(unsafe { OpenServiceW(scm.0, name_w.as_ptr(), SERVICE_ALL_ACCESS) });
+        if svc.0.is_null() {
+            return Err(format!(
+                "cannot open the {name} service (error {})",
+                last_error()
+            ));
+        }
+        // An existing LocalSystem service moves to the account given.
+        let local_system = wide("LocalSystem");
+        let acc = account_w
+            .as_ref()
+            .map_or(local_system.as_ptr(), |a| a.as_ptr());
+        // SAFETY: as above; nulls keep the other settings.
+        let ok = unsafe {
+            ChangeServiceConfigW(
+                svc.0,
+                SERVICE_WIN32_OWN_PROCESS,
+                start,
+                SERVICE_ERROR_NORMAL,
+                cmd_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                acc,
+                std::ptr::null(),
+                display_w.as_ptr(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "cannot update the {name} service (error {})",
+                last_error()
+            ));
+        }
+        Ok(svc)
+    }
+
+    /// The only privileges the service's process may hold.
+    fn require_privileges(svc: &Handle, privileges: &[&str]) -> Result<(), String> {
+        let mut multi: Vec<u16> = privileges
+            .iter()
+            .flat_map(|p| p.encode_utf16().chain([0]))
+            .chain([0])
+            .collect();
+        let info = SERVICE_REQUIRED_PRIVILEGES_INFOW {
+            pmszRequiredPrivileges: multi.as_mut_ptr(),
+        };
+        // SAFETY: a double-NUL-terminated list that outlives the call.
+        if unsafe {
+            ChangeServiceConfig2W(
+                svc.0,
+                SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
+                (&raw const info).cast(),
+            )
+        } == 0
+        {
+            return Err(format!(
+                "cannot limit the service's privileges (error {})",
+                last_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lets `sid` start (and query) the restore helper's service.
+    fn allow_start(svc: &Handle, sid: &str) -> Result<(), String> {
+        let sddl = wide(&super::restore_service_sddl(sid));
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated SDDL string; `sd` is freed below.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut sd,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(format!("service security (error {})", last_error()));
+        }
+        // SAFETY: a valid descriptor from the call above.
+        let ok = unsafe { SetServiceObjectSecurity(svc.0, DACL_SECURITY_INFORMATION, sd) };
+        // SAFETY: allocated by the conversion above.
+        unsafe { LocalFree(sd.cast()) };
+        if ok == 0 {
+            return Err(format!(
+                "cannot set who may start the restore helper (error {})",
+                last_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds `sid` to the local Backup Operators group (S-1-5-32-551; its
+    /// name depends on the system language).
+    fn add_to_backup_operators(sid: &str) -> Result<(), String> {
+        let group = crate::winrestore::account_of("S-1-5-32-551")
+            .map_err(|e| format!("Backup Operators: {e}"))?;
+        let sid_w = wide(sid);
+        let mut psid: PSID = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated SID string; `psid` is freed below.
+        if unsafe { ConvertStringSidToSidW(sid_w.as_ptr(), &raw mut psid) } == 0 {
+            return Err(format!("bad SID {sid}"));
+        }
+        let member = LOCALGROUP_MEMBERS_INFO_0 { lgrmi0_sid: psid };
+        let group_w = wide(&group);
+        // SAFETY: one member entry pointing at a valid SID.
+        let r = unsafe {
+            NetLocalGroupAddMembers(
+                std::ptr::null(),
+                group_w.as_ptr(),
+                0,
+                (&raw const member).cast(),
+                1,
+            )
+        };
+        // SAFETY: allocated by ConvertStringSidToSidW.
+        unsafe { LocalFree(psid.cast()) };
+        // ERROR_MEMBER_IN_ALIAS: already a member.
+        if r != 0 && r != 1378 {
+            return Err(format!(
+                "cannot add the service account to {group} (error {r})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn icacls(args: &[&std::ffi::OsStr]) -> Result<(), String> {
+        let st = std::process::Command::new("icacls")
+            .args(args)
+            .output()
+            .map_err(|e| format!("icacls: {e}"))?;
+        if !st.status.success() {
+            return Err(format!(
+                "icacls {}: {}",
+                args.iter()
+                    .map(|a| a.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                String::from_utf8_lossy(&st.stdout).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers (or updates) the agent service, running as
+    /// `NT SERVICE\soor` in Backup Operators without the restore privilege,
+    /// and the restore helper's service (started on demand); gives the
+    /// account its directories and a read-only configuration; starts the
+    /// agent. Needs an administrator.
+    pub fn install(exe: &Path, config: &Path, dirs: &[PathBuf]) -> Result<(), String> {
         // SAFETY: null machine and database: the local service manager.
         let scm = Handle(unsafe {
             OpenSCManagerW(
@@ -206,61 +461,50 @@ mod imp {
                 last_error()
             ));
         }
-        let name = wide(NAME);
-        let display = wide(DISPLAY);
-        let cmd = wide(&super::command_line(exe, config));
-        // SAFETY: valid NUL-terminated strings; nulls where optional (no
-        // group, tag, dependencies; LocalSystem, no password).
-        let mut svc = Handle(unsafe {
-            CreateServiceW(
-                scm.0,
-                name.as_ptr(),
-                display.as_ptr(),
-                SERVICE_ALL_ACCESS,
-                SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START,
-                SERVICE_ERROR_NORMAL,
-                cmd.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        });
-        if svc.0.is_null() {
-            let e = last_error();
-            if e != ERROR_SERVICE_EXISTS {
-                return Err(format!("cannot create the service (error {e})"));
-            }
-            // SAFETY: as above.
-            svc = Handle(unsafe { OpenServiceW(scm.0, name.as_ptr(), SERVICE_ALL_ACCESS) });
-            if svc.0.is_null() {
-                return Err(format!("cannot open the service (error {})", last_error()));
-            }
-            // SAFETY: as above; nulls keep the other settings.
-            let ok = unsafe {
-                ChangeServiceConfigW(
-                    svc.0,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    cmd.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    display.as_ptr(),
-                )
-            };
-            if ok == 0 {
-                return Err(format!(
-                    "cannot update the service (error {})",
-                    last_error()
-                ));
-            }
+        let svc = register(
+            &scm,
+            NAME,
+            DISPLAY,
+            &super::command_line(exe, config),
+            SERVICE_AUTO_START,
+            Some(super::ACCOUNT),
+        )?;
+        require_privileges(&svc, &super::AGENT_PRIVILEGES)?;
+        let sid = crate::winrestore::sid_of(super::ACCOUNT)
+            .map_err(|e| format!("{}: {e}", super::ACCOUNT))?;
+        add_to_backup_operators(&sid)?;
+        let grant = format!("{}:(OI)(CI)M", super::ACCOUNT);
+        for d in dirs {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            icacls(&[
+                d.as_os_str(),
+                "/grant".as_ref(),
+                grant.as_ref(),
+                "/T".as_ref(),
+                "/Q".as_ref(),
+            ])?;
         }
+        // The account reads its configuration and cannot change it (the
+        // restore helper trusts what it says).
+        let read = format!("{}:R", super::ACCOUNT);
+        icacls(&[
+            config.as_os_str(),
+            "/inheritance:r".as_ref(),
+            "/grant:r".as_ref(),
+            "*S-1-5-18:F".as_ref(),
+            "*S-1-5-32-544:F".as_ref(),
+            read.as_ref(),
+        ])?;
+        let helper = register(
+            &scm,
+            crate::winrestore::SERVICE,
+            super::RESTORE_DISPLAY,
+            &super::restore_command_line(exe, config),
+            SERVICE_DEMAND_START,
+            None,
+        )?;
+        require_privileges(&helper, &super::RESTORE_PRIVILEGES)?;
+        allow_start(&helper, &sid)?;
         let mut text = wide(DESCRIPTION);
         let d = SERVICE_DESCRIPTIONW {
             lpDescription: text.as_mut_ptr(),
@@ -438,6 +682,7 @@ mod tests {
         let s = sc_commands(
             Path::new(r"C:\Program Files\SOOR\soor.exe"),
             Path::new(r"C:\ProgramData\SOOR\soor.toml"),
+            &[PathBuf::from(r"C:\ProgramData\SOOR\state")],
         );
         assert!(
             s.contains(r#"binPath= "\"C:\Program Files\SOOR\soor.exe\" service --config \"C:\ProgramData\SOOR\soor.toml\"""#),
@@ -448,6 +693,27 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("failureflag soor 1"), "{s}");
+        // A virtual account that reads everything and writes nothing more;
+        // restores through the on-demand helper.
+        assert!(s.contains(r#"obj= "NT SERVICE\soor""#), "{s}");
+        assert!(
+            s.contains("sc.exe privs soor SeBackupPrivilege/SeChangeNotifyPrivilege"),
+            "{s}"
+        );
+        assert!(
+            s.contains(
+                r#"icacls "C:\ProgramData\SOOR\state" /grant "NT SERVICE\soor:(OI)(CI)M" /T"#
+            ),
+            "{s}"
+        );
+        assert!(
+            s.contains(r#"sc.exe create soor-restore binPath= "\"C:\Program Files\SOOR\soor.exe\" restore-helper --config \"C:\ProgramData\SOOR\soor.toml\"" start= demand"#),
+            "{s}"
+        );
+        assert!(
+            s.contains("sc.exe privs soor-restore SeRestorePrivilege/SeBackupPrivilege/SeChangeNotifyPrivilege"),
+            "{s}"
+        );
     }
 
     #[test]
