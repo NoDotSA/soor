@@ -214,6 +214,13 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
     rt.block_on(control().submit(types::AGENT_APPROVED, p, vec![sig], "", ""))
         .unwrap();
 
+    step("VSS as an administrator (is it there at all?)");
+    match soor_agent::vss::Shadows::create(&[PathBuf::from(r"C:\")]) {
+        Ok(_) => println!("VSS as an administrator: ok"),
+        Err(e) => println!("VSS as an administrator: {e}"),
+    }
+    run("vssadmin", &["list", "writers"]);
+
     step("soor install");
     let out = run(exe.to_str().unwrap(), &["install", "--config", cfg]);
     assert!(out.contains("installed and started"), "{out}");
@@ -270,6 +277,18 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
     });
     let st = state().unwrap();
     println!("restore: {st}");
+    println!(
+        "--- restore helper log ---\n{}--- end ---",
+        std::fs::read_to_string(base.join("restore-helper.log")).unwrap_or_default()
+    );
+    run(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-Command",
+            "Get-WinEvent -LogName Application -MaxEvents 40 | Where-Object { $_.ProviderName -match 'VSS|soor|Application Error' } | Format-List TimeCreated,ProviderName,Id,Message",
+        ],
+    );
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     println!("--- service log ---\n{text}\n--- end ---");
     assert!(st.contains("ok: true"), "{st}");

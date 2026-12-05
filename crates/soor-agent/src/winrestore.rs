@@ -41,6 +41,28 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+/// Where the helper service writes what goes wrong (it has no console):
+/// `restore-helper.log` next to the configuration.
+static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn log(msg: &str) {
+    match LOG.get() {
+        Some(p) => {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+            {
+                let _ = writeln!(f, "{t} {msg}");
+            }
+        }
+        None => eprintln!("{msg}"),
+    }
+}
+
 /// The helper's pipe.
 pub const PIPE: &str = r"\\.\pipe\soor-restore";
 /// The helper's service.
@@ -516,8 +538,9 @@ pub fn serve(
         }
         let (scope, allow, activity) = (Arc::clone(&scope), allow.clone(), Arc::clone(&activity));
         std::thread::spawn(move || {
-            if let Err(e) = connection(pipe_file, &scope, &allow) {
-                eprintln!("restore helper: {e}");
+            match connection(pipe_file, &scope, &allow) {
+                Ok(()) => log("a restore connection ended"),
+                Err(e) => log(&format!("restore helper: {e}")),
             }
             if let Ok(mut a) = activity.lock() {
                 a.active -= 1;
@@ -572,7 +595,12 @@ pub fn run(config: &Path, pipe: Option<&str>, allow: Option<&str>) -> i32 {
                 1
             }
         },
-        None => service::run(config.to_path_buf(), allow),
+        None => {
+            let _ = LOG.set(config.with_file_name("restore-helper.log"));
+            std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+            log("starting");
+            service::run(config.to_path_buf(), allow)
+        }
     }
 }
 
@@ -617,6 +645,7 @@ mod service {
     /// Reports the service stopped and ends the process (a restore in
     /// progress is ended too; the agent reports it failed).
     fn stop_now() -> ! {
+        super::log("stopping");
         report(SERVICE_STOPPED);
         std::process::exit(0);
     }
@@ -648,7 +677,7 @@ mod service {
         if let Some((config, allow)) = ARGS.get()
             && let Err(e) = super::serve(config, super::PIPE, allow, super::IDLE, || stop_now())
         {
-            eprintln!("soor restore helper: {e}");
+            super::log(&format!("soor restore helper: {e}"));
         }
         stop_now();
     }
