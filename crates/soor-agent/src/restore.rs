@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -788,12 +788,10 @@ impl Restorer<'_> {
             .parent()
             .ok_or_else(|| Error::Restore("target has no parent directory".into()))?;
         fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_path_buf(), e))?;
-        let tmp = temp_name(&dest)?;
-        let written = self.write_file(&tmp, &refs, it.entry.size);
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+        // Named after the content, so an interrupted restore resumes it.
+        let tmp = part_name(&dest, &refs);
+        // On failure the part stays for the next run to resume.
+        self.write_file(&tmp, &refs, it.entry.size)?;
         // Time first: a read-only file cannot be opened to set it.
         if let Err(e) = set_mtime(&tmp, it.entry.mtime_ns) {
             let _ = fs::remove_file(&tmp);
@@ -839,14 +837,48 @@ impl Restorer<'_> {
         Ok(())
     }
 
+    /// How much of a part file left by an interrupted restore is right:
+    /// the number of leading refs whose bytes there match their chunk IDs,
+    /// and the offset after them.
+    fn resume_point(&self, tmp: &Path, refs: &[ChunkRef]) -> (usize, u64) {
+        let Ok(mut f) = std::fs::File::open(tmp) else {
+            return (0, 0);
+        };
+        let mut pos = 0u64;
+        let mut buf = Vec::new();
+        for (i, c) in refs.iter().enumerate() {
+            buf.resize(c.plain_len as usize, 0);
+            if f.read_exact(&mut buf).is_err() {
+                return (i, pos);
+            }
+            let ok = if c.hole {
+                buf.iter().all(|b| *b == 0)
+            } else {
+                matches!(c.ptr(), Ok(Some(p)) if self.ring.chunk_id(&buf) == p.id)
+            };
+            if !ok {
+                return (i, pos);
+            }
+            pos += u64::from(c.plain_len);
+        }
+        (refs.len(), pos)
+    }
+
     fn write_file(&self, tmp: &Path, refs: &[ChunkRef], size: u64) -> Result<(), Error> {
         let io = |e| Error::Io(tmp.to_path_buf(), e);
+        let (done, mut pos) = self.resume_point(tmp, refs);
+        if done > 0 {
+            tracing::info!(file = %tmp.display(), bytes = pos, "resuming a partly restored file");
+        }
         let mut f = OpenOptions::new()
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(tmp)
             .map_err(io)?;
-        let mut pos = 0u64;
+        f.set_len(pos).map_err(io)?;
+        f.seek(SeekFrom::Start(pos)).map_err(io)?;
+        let refs = refs.get(done..).unwrap_or_default();
         for part in refs.chunks(MAX_HAVE_IDS) {
             let ids: Vec<ChunkPtr> = part
                 .iter()
@@ -921,13 +953,19 @@ impl Restorer<'_> {
     }
 }
 
-fn temp_name(dest: &Path) -> Result<PathBuf, Error> {
-    let mut b = [0u8; 6];
-    getrandom::fill(&mut b).map_err(|_| Error::Core(soor_core::Error::Random))?;
+/// The part file a restore writes before renaming it into place: named
+/// after the file's content (its chunk list), so a rerun finds it.
+fn part_name(dest: &Path, refs: &[ChunkRef]) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    for c in refs {
+        h.update(&c.offset.to_le_bytes());
+        h.update(&c.plain_len.to_le_bytes());
+        h.update(&c.hash);
+    }
     let mut name = std::ffi::OsString::from(".");
     name.push(dest.file_name().unwrap_or_default());
-    name.push(format!(".soor-tmp-{}", hex::encode(b)));
-    Ok(dest.with_file_name(name))
+    name.push(format!(".soor-part-{}", &h.finalize().to_hex()[..16]));
+    dest.with_file_name(name)
 }
 
 fn set_mtime(path: &Path, ns: i64) -> std::io::Result<()> {
@@ -1006,4 +1044,76 @@ fn make_symlink(target: &Path, at: &Path) -> std::io::Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn make_symlink(_target: &Path, _at: &Path) -> std::io::Result<()> {
     Err(std::io::Error::other("symlinks are not supported here"))
+}
+
+#[cfg(test)]
+mod resume_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    #[test]
+    fn a_part_file_resumes_after_its_last_good_chunk() {
+        let ring = KeyRing::new(soor_core::MasterKey::from_bytes([1; 32]));
+        let chunks: Vec<Vec<u8>> = (0..3u8)
+            .map(|i| vec![i + 1; 1000 + usize::from(i)])
+            .collect();
+        let mut refs = Vec::new();
+        let mut off = 0u64;
+        for c in &chunks {
+            refs.push(ChunkRef {
+                id: Some(ring.chunk_id(c).into()),
+                plain_len: u32::try_from(c.len()).unwrap(),
+                offset: off,
+                hole: false,
+                hash: vec![9; 32],
+            });
+            off += c.len() as u64;
+        }
+        // A hole between: zeros.
+        refs.insert(
+            1,
+            ChunkRef {
+                id: None,
+                plain_len: 500,
+                offset: 0,
+                hole: true,
+                hash: Vec::new(),
+            },
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let fetch = Fetcher {
+            rt: rt.handle().clone(),
+            sources: Vec::new(),
+        };
+        let r = Restorer {
+            ring: &ring,
+            fetch: &fetch,
+            existing: Existing::Skip,
+            dry_run: false,
+            stamp: String::new(),
+            source_os: meta::SourceOs::local(),
+            numeric_ids: true,
+            meta_dir: None,
+            security: false,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("p");
+        // Chunk 0, the hole, chunk 1, then a damaged start of chunk 2.
+        let mut bytes = chunks[0].clone();
+        bytes.extend([0u8; 500]);
+        bytes.extend(&chunks[1]);
+        bytes.extend([7u8; 300]);
+        std::fs::write(&part, &bytes).unwrap();
+        assert_eq!(r.resume_point(&part, &refs), (3, 1000 + 500 + 1001));
+        // Damage in chunk 1: resume from there.
+        bytes[1500 + 10] ^= 1;
+        std::fs::write(&part, &bytes).unwrap();
+        assert_eq!(r.resume_point(&part, &refs), (2, 1500));
+        // No part file: from the start.
+        assert_eq!(r.resume_point(&dir.path().join("none"), &refs), (0, 0));
+        // The name follows the content.
+        let dest = dir.path().join("f");
+        assert_eq!(part_name(&dest, &refs), part_name(&dest, &refs));
+        assert_ne!(part_name(&dest, &refs), part_name(&dest, &refs[..2]));
+    }
 }

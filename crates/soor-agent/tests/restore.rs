@@ -941,3 +941,35 @@ fn extended_attributes_come_back() {
     // Nothing kept aside: it was applied.
     assert!(!out_dir.path().join(".soor-meta").exists());
 }
+
+#[test]
+fn backups_snapshots_and_restores_report_as_json() {
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    a.write("j.txt", b"json");
+    let (code, out) = a.soor(&["backup", "--json"], "");
+    assert_eq!(code, 0, "{out}");
+    let b: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(b[0]["files"], 1);
+    let id = b[0]["snapshot_id"].as_str().unwrap().to_owned();
+    let (code, out) = a.soor(&["snapshots", "--json"], "");
+    assert_eq!(code, 0, "{out}");
+    let s: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(s[0]["snapshot_id"], id);
+    let out_dir = tempfile::tempdir().unwrap();
+    let t = out_dir.path().to_str().unwrap();
+    let (code, out) = a.soor(&["restore", "--snapshot", &id, "--target", t, "--json"], "");
+    assert_eq!(code, 0, "{out}");
+    let r: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        (r["ok"].as_bool(), r["restored"].as_u64()),
+        (Some(true), Some(1))
+    );
+    let (code, out) = a.soor(
+        &["restore", "--snapshot", "nope", "--target", t, "--json"],
+        "",
+    );
+    assert_eq!(code, 1);
+    let r: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(r["error"].as_str().is_some(), "{r}");
+}

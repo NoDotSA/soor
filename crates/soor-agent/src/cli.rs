@@ -79,11 +79,16 @@ enum Cmd {
         /// Only these priority groups (high, normal, low).
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
     /// List this machine's snapshots on the home DR.
     Snapshots {
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Restore a snapshot, a folder or single files.
     Restore {
@@ -146,6 +151,9 @@ enum Cmd {
         /// --to-disk`) instead of from a DR.
         #[arg(long, conflicts_with = "database")]
         from_disk: Option<PathBuf>,
+        /// The report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Run the agent: back up on schedule until stopped.
     Run {
@@ -231,6 +239,8 @@ enum Cmd {
         /// query it.
         #[arg(long, requires = "full")]
         hook: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Seeding: write the first backup to a portable disk to carry to a DR.
     Seed {
@@ -499,6 +509,7 @@ where
             sample,
             full,
             hook,
+            json,
         } => {
             let r = (|| {
                 let m = machine(config.as_deref())?;
@@ -511,6 +522,19 @@ where
                 crate::verify::run(&m.cfg, &m.state, &o, out)
             })();
             match r {
+                Ok(v) if json => {
+                    let j = serde_json::json!({
+                        "level": v.level,
+                        "snapshot_id": hex::encode(&v.snapshot_id),
+                        "ok": v.ok,
+                        "files_checked": v.files_checked,
+                        "failures": v.failures,
+                        "problem": v.problem,
+                        "details": v.details,
+                    });
+                    let _ = writeln!(out, "{j}");
+                    i32::from(!v.ok)
+                }
                 Ok(v) => {
                     let _ = writeln!(
                         out,
@@ -555,8 +579,8 @@ where
             Ok(())
         })()),
         Cmd::HookWatchdog { state } => crate::hooks::watchdog(&state, input),
-        Cmd::Backup { config, only } => finish(backup(config.as_deref(), &only, out)),
-        Cmd::Snapshots { config } => finish(snapshots(config.as_deref(), out)),
+        Cmd::Backup { config, only, json } => finish(backup(config.as_deref(), &only, json, out)),
+        Cmd::Snapshots { config, json } => finish(snapshots(config.as_deref(), json, out)),
         Cmd::Run { config } => match run_daemon(config.as_deref()) {
             Err(Error::Updated(v)) => {
                 eprintln!("soor: updated to {v}; restarting");
@@ -622,6 +646,7 @@ where
             yes,
             numeric_ids,
             from_disk,
+            json,
             ..
         } => {
             let args = RestoreArgs {
@@ -638,6 +663,21 @@ where
                 numeric_ids,
                 from_disk,
             };
+            if json {
+                // The report as one object; the text log inside it.
+                let mut text = Vec::new();
+                let r = machine(config.as_deref())
+                    .and_then(|m| restore_on(&m, &args, input, &mut text));
+                let log = String::from_utf8_lossy(&text).into_owned();
+                let v = match &r {
+                    Ok((ok, restored, failed)) => {
+                        serde_json::json!({"ok": ok, "restored": restored, "failed": failed, "log": log})
+                    }
+                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string(), "log": log}),
+                };
+                let _ = writeln!(out, "{v}");
+                return i32::from(!matches!(r, Ok((true, _, _))));
+            }
             match restore_cmd(config.as_deref(), &args, input, out) {
                 Ok(true) => 0,
                 Ok(false) => 1,
@@ -870,7 +910,12 @@ fn seed_export(path: Option<&Path>, to: &Path, out: &mut dyn Write) -> Result<()
     Ok(())
 }
 
-fn backup(path: Option<&Path>, only: &[String], out: &mut dyn Write) -> Result<(), Error> {
+fn backup(
+    path: Option<&Path>,
+    only: &[String],
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
     let cfg = load_config(path)?;
     let mut groups = Vec::new();
     for o in only {
@@ -897,6 +942,33 @@ fn backup(path: Option<&Path>, only: &[String], out: &mut dyn Write) -> Result<(
         only: groups,
     };
     let reports = rt.block_on(run.run())?;
+    if json {
+        let v: Vec<serde_json::Value> = reports
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "priority": r.priority.name(),
+                    "snapshot_id": hex::encode(r.snapshot_id),
+                    "partial": r.partial,
+                    "cached": r.cached,
+                    "files": r.stats.files,
+                    "bytes": r.stats.logical_bytes,
+                    "unchanged": r.stats.unchanged,
+                    "uploaded_chunks": r.uploaded_chunks,
+                    "uploaded_bytes": r.uploaded_bytes,
+                    "uploaded_catalogue_chunks": r.uploaded_catalogue,
+                    "inconsistent": r.stats.inconsistent,
+                    "skipped": r.problems.iter().map(|(p, why)| serde_json::json!({"path": p.display().to_string(), "why": why})).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&v).unwrap_or_default()
+        );
+        return Ok(());
+    }
     for r in &reports {
         let _ = writeln!(
             out,
@@ -975,12 +1047,32 @@ fn priority_name(p: u32) -> &'static str {
     }
 }
 
-fn snapshots(path: Option<&Path>, out: &mut dyn Write) -> Result<(), Error> {
+fn snapshots(path: Option<&Path>, json: bool, out: &mut dyn Write) -> Result<(), Error> {
     let m = machine(path)?;
     let list = runtime()?.block_on(async {
         let mut dr = Dr::connect_first(&m.cfg.drs, &m.id).await?;
         list(&mut dr).await
     })?;
+    if json {
+        let v: Vec<serde_json::Value> = list
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "snapshot_id": hex::encode(&s.snapshot_id),
+                    "priority": priority_name(s.priority),
+                    "committed_ms": s.committed_at.as_ref().map_or(0, |h| h.wall_ms),
+                    "bytes": s.logical_bytes,
+                    "partial": s.partial,
+                })
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&v).unwrap_or_default()
+        );
+        return Ok(());
+    }
     if list.is_empty() {
         let _ = writeln!(out, "no snapshots");
     }
