@@ -103,18 +103,22 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
     std::fs::create_dir_all(data.join("private")).unwrap();
     std::fs::write(data.join("private").join("secret.txt"), b"secret").unwrap();
     std::fs::write(data.join("protected.txt"), b"protected").unwrap();
-    for p in [data.join("private"), data.join("protected.txt")] {
+    for (p, how) in [
+        (data.join("private"), "(OI)(CI)F"),
+        (data.join("protected.txt"), "F"),
+    ] {
+        let (sy, ba) = (format!("*S-1-5-18:{how}"), format!("*S-1-5-32-544:{how}"));
         run(
             "icacls",
-            &[
-                p.to_str().unwrap(),
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-544:(OI)(CI)F",
-            ],
+            &[p.to_str().unwrap(), "/inheritance:r", "/grant:r", &sy, &ba],
         );
+        run("icacls", &[p.to_str().unwrap()]);
     }
+    // The originals' permissions, read with the backup right, to compare.
+    soor_agent::winrestore::enable_privileges(&["SeBackupPrivilege"]);
+    let sd_file = soor_agent::secattr::security_descriptor(&data.join("protected.txt"));
+    let sd_dir = soor_agent::secattr::security_descriptor(&data.join("private"));
+    assert!(!sd_file.is_empty() && !sd_dir.is_empty());
     std::fs::write(
         format!(r"{}\docs\a.txt:Zone.Identifier", data.display()),
         b"[ZoneTransfer]",
@@ -189,7 +193,7 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
     std::fs::write(
         &cfg_path,
         format!(
-            "config_version = 1\nstate_dir = {}\ninsecure_dev = true\nsnapshot = \"auto\"\nremote_restore_targets = [{}]\n[[dr]]\naddress = \"{agent_addr}\"\n[[folder]]\npath = {}\n",
+            "config_version = 1\nstate_dir = {}\ninsecure_dev = true\nsnapshot = \"auto\"\nremote_restore_targets = [{}]\n[[dr]]\naddress = \"{agent_addr}\"\n[[folder]]\npath = {}\nschedule = \"every 1m\"\n",
             common::lit(&base.join("state")),
             common::lit(&restore),
             common::lit(&data)
@@ -321,28 +325,36 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
     let secret = find(&Path::new("private").join("secret.txt"));
     let acl = run("icacls", &[protected.to_str().unwrap()]);
     run("icacls", &[secret.parent().unwrap().to_str().unwrap()]);
-    assert!(
-        !acl.contains("Users") && !acl.contains("NT SERVICE"),
-        "the protected file's permissions came back"
-    );
+    let _ = acl;
+    // Owner, group and DACL exactly as they were.
+    for (restored, original) in [
+        (protected.clone(), &sd_file),
+        (secret.parent().unwrap().to_path_buf(), &sd_dir),
+    ] {
+        let got = soor_agent::secattr::security_descriptor(&restored);
+        assert_eq!(
+            hex::encode(&got),
+            hex::encode(original),
+            "{}: permissions as they were",
+            restored.display()
+        );
+    }
     // Closed again as the originals were: read as a backup program does.
     assert_eq!(read_for_backup(&protected), b"protected");
     assert_eq!(read_for_backup(&secret), b"secret");
     run("sc.exe", &["query", "soor-restore"]);
 
     step("a second backup reads the change journal");
-    run("sc.exe", &["stop", "soor"]);
-    std::thread::sleep(Duration::from_secs(5));
+    // The folder's schedule is every minute.
+    let before = snaps().len();
     std::fs::write(data.join("docs").join("new.txt"), b"new").unwrap();
-    run("sc.exe", &["start", "soor"]);
-    wait("a second snapshot", Duration::from_secs(300), || {
-        snaps().len() >= 2
+    wait("another snapshot", Duration::from_secs(180), || {
+        snaps().len() > before
     });
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     println!("--- service log ---\n{text}\n--- end ---");
-    let last_run = text.rsplit("agent running").next().unwrap_or_default();
     let vss_ok = !text.contains("no VSS snapshot");
-    let journal_ok = !last_run.contains("no change journal");
+    let journal_ok = !text.contains("no change journal");
 
     step("clean up");
     uninstall();
