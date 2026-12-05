@@ -104,6 +104,8 @@ pub struct Dr {
     pub(crate) data: Arc<std::sync::OnceLock<std::path::PathBuf>>,
     /// When each peer last answered a pull.
     pub(crate) reached: Arc<Mutex<HashMap<[u8; 32], u64>>>,
+    /// Open admin read grants.
+    pub(crate) grants: crate::read::Grants,
 }
 
 /// How long a restore hold lasts; agents renew it while they restore.
@@ -166,6 +168,7 @@ impl Dr {
             lane_out: Arc::new(AtomicU64::new(0)),
             data: Arc::new(std::sync::OnceLock::new()),
             reached: Arc::new(Mutex::new(HashMap::new())),
+            grants: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

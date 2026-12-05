@@ -78,6 +78,26 @@ service Control {
   // admin signed in at the calling management; the export itself is
   // logged as a read event.
   rpc Audit(AuditReq) returns (AuditResp);
+  // An admin's read grant for one machine's backups (`soor ui`): an admin
+  // assertion of action type "CatalogueRead" over a CatalogueRead payload,
+  // valid at most 10 minutes; logged as CatalogueBrowsed.
+  rpc OpenRead(OpenReadReq) returns (OpenReadResp);
+  // Chunks of that machine's snapshots, under a grant.
+  rpc ReadChunks(ReadChunksReq) returns (stream GotChunk);
+}
+message CatalogueRead { NodeId agent = 1; }
+message OpenReadReq {
+  bytes grant = 1;                  // encoded AdminAssertion
+  bytes payload = 2;                // encoded CatalogueRead
+}
+message OpenReadResp {
+  bytes grant_id = 1;               // 16
+  uint64 expires_ms = 2;
+  repeated SnapshotInfo snapshots = 3;
+}
+message ReadChunksReq {
+  bytes grant_id = 1;
+  repeated ChunkPtr chunks = 2;
 }
 // A dashboard sign-in, re-checked by DRs (see the sign-in challenge).
 message SessionProof {

@@ -18,6 +18,8 @@ croner = { version = "=5.0.1", default-features = false, features = ["std", "jif
 ed25519-dalek = "=3.0.0"
 getrandom = "=0.4.3"
 hex = "=0.4.3"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 ignore = "=0.4.35"
 jiff = "=1.1.0"

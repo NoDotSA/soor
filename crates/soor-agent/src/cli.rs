@@ -165,6 +165,28 @@ enum Cmd {
         #[command(subcommand)]
         cmd: KeyCmd,
     },
+    /// Browse and restore any machine's backups on this computer: a local
+    /// viewer (loopback only) reading from a DR under read grants signed
+    /// with your admin key file, decrypting here with the key file.
+    Ui {
+        /// A DR's peer address (host:port).
+        #[arg(long)]
+        dr: String,
+        /// Its node ID (64 hex).
+        #[arg(long)]
+        dr_id: String,
+        /// Your admin key file (passphrase: `SOOR_ADMIN_PASSPHRASE` or asked).
+        #[arg(long)]
+        admin_key: PathBuf,
+        /// The cluster's key file (passphrase: `SOOR_KEY_PASSPHRASE` or asked).
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Unlock the key file with its recovery code instead.
+        #[arg(long)]
+        recovery: bool,
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: std::net::SocketAddr,
+    },
     /// This program's own binary: pushed updates and rollback.
     #[command(name = "self")]
     Binary {
@@ -391,6 +413,16 @@ where
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
         Cmd::Key { cmd } => finish(key(cmd, input, out)),
         Cmd::Binary { cmd } => finish(self_cmd(cmd, out)),
+        Cmd::Ui {
+            dr,
+            dr_id,
+            admin_key,
+            key_file,
+            recovery,
+            listen,
+        } => finish(ui(
+            &dr, &dr_id, &admin_key, &key_file, recovery, listen, input, out,
+        )),
         Cmd::Verify {
             config,
             snapshot,
@@ -547,6 +579,58 @@ where
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ui(
+    dr: &str,
+    dr_id: &str,
+    admin_key: &Path,
+    key_file: &Path,
+    recovery: bool,
+    listen: std::net::SocketAddr,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    if !listen.ip().is_loopback() {
+        return Err(Error::Usage("the viewer listens on loopback only".into()));
+    }
+    let mut id = [0u8; 32];
+    hex::decode_to_slice(dr_id.trim(), &mut id)
+        .map_err(|_| Error::Usage("--dr-id must be 64 hex characters".into()))?;
+    let pass = secret_line("SOOR_ADMIN_PASSPHRASE", "admin key passphrase", input)?;
+    let adm = std::fs::read(admin_key).map_err(|e| Error::Io(admin_key.to_path_buf(), e))?;
+    let admin = soor_auth::keyfile::unlock(&adm, &pass).map_err(|e| Error::Key(e.to_string()))?;
+    let file = std::fs::read(key_file).map_err(|e| Error::Io(key_file.to_path_buf(), e))?;
+    let ring = unlock(&file, recovery, input)?.ring.key_ring();
+    let rt = runtime()?;
+    rt.block_on(async {
+        let addr = tokio::net::lookup_host(dr)
+            .await
+            .map_err(|e| Error::Unreachable(format!("{dr}: {e}")))?
+            .next()
+            .ok_or_else(|| Error::Unreachable(format!("{dr}: no address")))?;
+        let v = std::sync::Arc::new(crate::ui::Viewer::new(
+            dr.to_owned(),
+            addr,
+            id,
+            admin,
+            ring,
+        )?);
+        let l = tokio::net::TcpListener::bind(listen)
+            .await
+            .map_err(|e| Error::Io(PathBuf::from(listen.to_string()), e))?;
+        let at = l
+            .local_addr()
+            .map_err(|e| Error::Io(PathBuf::from("listener"), e))?;
+        let _ = writeln!(out, "open http://{at}/?k={} (Ctrl-C to stop)", v.secret);
+        let _ = out.flush();
+        crate::ui::serve(v, l, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+        Ok(())
+    })
 }
 
 fn self_cmd(cmd: SelfCmd, out: &mut dyn Write) -> Result<(), Error> {

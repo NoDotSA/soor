@@ -2199,6 +2199,8 @@ dependencies = [
  "fallible-iterator",
  "getrandom 0.4.3",
  "hex",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "ignore",
  "jiff",

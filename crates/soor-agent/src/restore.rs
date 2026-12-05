@@ -107,6 +107,12 @@ pub enum Source {
         lane: std::sync::Arc<tokio::sync::Mutex<Option<crate::lane::Lane>>>,
     },
     Disk(PathBuf),
+    /// A DR's control port, under an admin read grant (`soor ui`).
+    Grant {
+        address: String,
+        client: soor_proto::v1::control_client::ControlClient<tonic::transport::Channel>,
+        grant_id: Vec<u8>,
+    },
 }
 
 impl Source {
@@ -122,6 +128,7 @@ impl Source {
         match self {
             Self::Dr { address, .. } => address.clone(),
             Self::Disk(d) => d.display().to_string(),
+            Self::Grant { address, .. } => address.clone(),
         }
     }
 
@@ -131,6 +138,39 @@ impl Source {
     async fn fetch(&self, ids: &[ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, Error> {
         let (address, rpc, lane) = match self {
             Self::Dr { address, rpc, lane } => (address, rpc, lane),
+            Self::Grant {
+                client, grant_id, ..
+            } => {
+                let mut out = Vec::with_capacity(ids.len());
+                for part in ids.chunks(MAX_HAVE_IDS) {
+                    let mut c = client.clone();
+                    let mut s = c
+                        .read_chunks(soor_proto::v1::ReadChunksReq {
+                            grant_id: grant_id.clone(),
+                            chunks: part.iter().map(|c| (*c).into()).collect(),
+                        })
+                        .await
+                        .map_err(|s| Error::Restore(s.message().to_owned()))?
+                        .into_inner();
+                    while let Some(g) = s
+                        .message()
+                        .await
+                        .map_err(|s| Error::Restore(s.message().to_owned()))?
+                    {
+                        out.push((!g.missing).then_some(g.framed));
+                    }
+                }
+                for (got, want) in out.iter().zip(ids) {
+                    if let Some(framed) = got
+                        && soor_core::storage_hash(framed) != want.hash
+                    {
+                        return Err(Error::Restore(
+                            "the DR returned a different copy than the one asked for".into(),
+                        ));
+                    }
+                }
+                return Ok(out);
+            }
             Self::Disk(dir) => {
                 return ids
                     .iter()
@@ -329,7 +369,7 @@ fn dest_for(target: &Target, source: &Path) -> PathBuf {
 
 /// A folder path written on another system, as a path here: `C:\data`
 /// becomes `C/data` on Unix (restored under a target directory).
-fn foreign_root(name: &std::ffi::OsStr, os: meta::SourceOs) -> PathBuf {
+pub(crate) fn foreign_root(name: &std::ffi::OsStr, os: meta::SourceOs) -> PathBuf {
     if os == meta::SourceOs::local() {
         return PathBuf::from(name);
     }

@@ -312,6 +312,24 @@ impl Control for Dr {
         }))
     }
 
+    async fn open_read(
+        &self,
+        req: Request<soor_proto::v1::OpenReadReq>,
+    ) -> Result<Response<soor_proto::v1::OpenReadResp>, Status> {
+        Ok(Response::new(self.open_read(req.into_inner()).await?))
+    }
+
+    type ReadChunksStream =
+        tokio_stream::wrappers::ReceiverStream<Result<soor_proto::v1::GotChunk, Status>>;
+
+    async fn read_chunks(
+        &self,
+        req: Request<soor_proto::v1::ReadChunksReq>,
+    ) -> Result<Response<Self::ReadChunksStream>, Status> {
+        let r = req.into_inner();
+        Ok(Response::new(self.read_chunks(&r.grant_id, &r.chunks)?))
+    }
+
     async fn audit(
         &self,
         req: Request<soor_proto::v1::AuditReq>,

@@ -1066,3 +1066,185 @@ async fn agent_alerts_reach_the_cluster_log_or_the_agents_own_webhook() {
     assert!(got_it.cluster_wide && got_it.delivered);
     dr1.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_browses_and_restores_another_machine_under_a_read_grant() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let k = admin_with_licence(&dr1).await;
+    let a = Agent::new(&[dr1.agent_addr]);
+    approve_agent(&dr1, &k, &a).await;
+    a.write("docs/report.txt", b"quarterly numbers");
+    a.write("docs/sub/deep.bin", &noise(300_000, 7));
+    a.backup(0);
+    let node = soor_core::NodeKey::load_file(&a.dir.path().join("state/node.key"))
+        .unwrap()
+        .node_id();
+    let dr_id = soor_dr::NodeKey::load(dr1.data.path()).unwrap().node_id();
+    let ring = || {
+        soor_agent::state::StateDir::open(&a.dir.path().join("state"))
+            .unwrap()
+            .key_ring()
+            .unwrap()
+    };
+
+    // A key that is not an admin's gets no grant.
+    let stranger = soor_agent::ui::Viewer::new(
+        dr1.peer_addr.to_string(),
+        dr1.peer_addr,
+        dr_id,
+        ed25519_dalek::SigningKey::from_bytes(&[42; 32]),
+        ring(),
+    )
+    .unwrap();
+    assert!(stranger.grant(&node).await.is_err());
+
+    let v = std::sync::Arc::new(
+        soor_agent::ui::Viewer::new(
+            dr1.peer_addr.to_string(),
+            dr1.peer_addr,
+            dr_id,
+            k.clone(),
+            ring(),
+        )
+        .unwrap(),
+    );
+    let machines = v.machines().await.unwrap();
+    assert!(machines.iter().any(|(n, h)| *n == node && h == "test"));
+    let (fetch, snaps) = v
+        .fetcher(&node, tokio::runtime::Handle::current())
+        .await
+        .unwrap();
+    assert_eq!(snaps.len(), 1);
+    let v2 = std::sync::Arc::clone(&v);
+    let data = a.data();
+    let restored = tokio::task::spawn_blocking(move || {
+        let (root, os, folders) =
+            soor_agent::ui::open_snapshot(&v2.ring, &fetch, &snaps[0]).unwrap();
+        assert_eq!(folders.len(), 1);
+        // The top folder, then "docs" inside it.
+        let (top, _) = soor_agent::ui::list(&v2.ring, &fetch, &root, &[], os).unwrap();
+        assert_eq!(top.len(), 1);
+        let first = top[0].name.clone();
+        let (docs_dir, _) =
+            soor_agent::ui::list(&v2.ring, &fetch, &root, std::slice::from_ref(&first), os)
+                .unwrap();
+        let docs = docs_dir
+            .iter()
+            .find(|e| e.name == b"docs".to_vec() || e.name.starts_with(b"d"))
+            .unwrap()
+            .name
+            .clone();
+        let (inside, src) =
+            soor_agent::ui::list(&v2.ring, &fetch, &root, &[first.clone(), docs.clone()], os)
+                .unwrap();
+        assert_eq!(inside.len(), 2, "report.txt and sub/");
+        assert!(src.unwrap().ends_with("docs"));
+        let out = tempfile::tempdir().unwrap();
+        let (r, _) =
+            soor_agent::ui::restore_into(&v2.ring, &fetch, &root, &[first, docs], os, out.path())
+                .unwrap();
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!(r.restored, 2);
+        (out, data)
+    })
+    .await
+    .unwrap();
+    let (out, data) = restored;
+    assert_eq!(
+        tree(&under(out.path(), &data.join("docs"))),
+        tree(&data.join("docs"))
+    );
+
+    // The read is in the cluster log under the admin's name.
+    let admin_id = soor_auth::action::admin_id(&k.verifying_key().to_bytes());
+    let me = dr_id;
+    let found = dr1
+        .dr
+        .with_store(move |s, _| {
+            let entries = s.log_entries(&me, 0, 100_000).unwrap();
+            Ok(entries.iter().any(|f| {
+                let (e, _) = soor_log::entry::Entry::open(f).unwrap();
+                e.kind == soor_log::entry::types::CATALOGUE_BROWSED
+                    && <soor_log::pb::CatalogueBrowsed as prost::Message>::decode(
+                        e.payload.as_slice(),
+                    )
+                    .unwrap()
+                    .who == admin_id.to_vec()
+            }))
+        })
+        .await
+        .unwrap();
+    assert!(found);
+
+    // A grant for one machine does not read another machine's chunks.
+    let b = Agent::new(&[dr1.agent_addr]);
+    approve_agent(&dr1, &k, &b).await;
+    b.write("other.txt", b"someone else's data");
+    b.backup(0);
+    let b_root = dr1
+        .dr
+        .with_store(move |s, _| {
+            Ok(s.list_snapshots(None)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.agent != node)
+                .unwrap()
+                .root)
+        })
+        .await
+        .unwrap();
+    let fetch = v
+        .fetcher(&node, tokio::runtime::Handle::current())
+        .await
+        .unwrap()
+        .0;
+    let got = tokio::task::spawn_blocking(move || fetch.get(&[b_root]).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(got, vec![None], "not readable under this grant");
+
+    // The viewer's pages open only with the secret it printed.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(soor_agent::ui::serve(std::sync::Arc::clone(&v), l, async {
+        let _ = stopped.await;
+    }));
+    let get = |path: String, cookie: Option<String>| async move {
+        let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
+        let c = cookie
+            .map(|c| format!("Cookie: {c}\r\n"))
+            .unwrap_or_default();
+        s.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: x\r\n{c}Connection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut b = Vec::new();
+        s.read_to_end(&mut b).await.unwrap();
+        String::from_utf8_lossy(&b).to_string()
+    };
+    assert!(get("/".into(), None).await.starts_with("HTTP/1.1 403"));
+    let r = get(format!("/?k={}", v.secret), None).await;
+    assert!(r.starts_with("HTTP/1.1 303"), "{r}");
+    let cookie = format!("soor_ui={}", v.secret);
+    let r = get("/".into(), Some(cookie.clone())).await;
+    assert!(r.contains(&hex::encode(node)), "{r}");
+    let r = get(format!("/m/{}", hex::encode(node)), Some(cookie)).await;
+    assert!(r.contains(&hex::encode(&snaps_id(&v, &node).await)), "{r}");
+    let _ = stop.send(());
+    server.await.unwrap();
+    dr1.stop().await;
+}
+
+async fn snaps_id(v: &soor_agent::ui::Viewer, node: &[u8; 32]) -> Vec<u8> {
+    v.grant(node).await.unwrap().1[0].snapshot_id.clone()
+}

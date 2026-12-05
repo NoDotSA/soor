@@ -19,6 +19,7 @@ pub mod join;
 pub mod lane;
 pub mod links;
 pub mod peer;
+pub mod read;
 pub mod replicate;
 pub mod seed;
 pub mod service;
