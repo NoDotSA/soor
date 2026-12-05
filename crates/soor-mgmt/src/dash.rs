@@ -302,6 +302,15 @@ impl Mgmt {
                     )
                 }
             }
+            // A read grant for `soor ui`: signed here, carried there by
+            // hand, never logged by the management.
+            "grant" => (
+                GRANT,
+                soor_proto::v1::CatalogueRead {
+                    agent: Some(node(&hex32(&field(body, "agent"), "machine")?)),
+                }
+                .encode_to_vec(),
+            ),
             "agent-revoke" => (
                 types::AGENT_REVOKED,
                 soor_log::pb::AgentRevoked {
@@ -422,13 +431,14 @@ impl Mgmt {
         };
         // As a request (Quorum mode, or a slow-track action): the action
         // becomes the request's payload. Quorum mode changes always are.
-        let (kind, payload) =
-            if !field(body, "as_request").is_empty() || kind == types::QUORUM_MODE_CHANGED {
-                let (_, p) = cli::request(kind, payload, &field(body, "reason")).map_err(err)?;
-                (types::REQUEST_CREATED, p)
-            } else {
-                (kind, payload)
-            };
+        let (kind, payload) = if kind != GRANT
+            && (!field(body, "as_request").is_empty() || kind == types::QUORUM_MODE_CHANGED)
+        {
+            let (_, p) = cli::request(kind, payload, &field(body, "reason")).map_err(err)?;
+            (types::REQUEST_CREATED, p)
+        } else {
+            (kind, payload)
+        };
         let requester: [u8; 32] = s
             .principal
             .as_slice()
@@ -472,7 +482,11 @@ impl Mgmt {
         Ok(json!({
             "action": b64url(&bytes),
             "challenge": b64url(&a.challenge()),
-            "summary": cli::describe(kind, &self.dash.actions.lock().ok().and_then(|m| m.get(&hex::encode(&bytes)).map(|p| p.payload.clone())).unwrap_or_default()),
+            "summary": if kind == GRANT {
+                "a 10-minute read grant for soor ui".to_owned()
+            } else {
+                cli::describe(kind, &self.dash.actions.lock().ok().and_then(|m| m.get(&hex::encode(&bytes)).map(|p| p.payload.clone())).unwrap_or_default())
+            },
             "allow": allow,
             "rp_id": self.rp_id,
         }))
@@ -490,6 +504,25 @@ impl Mgmt {
             .ok_or_else(|| Error("unknown or expired action".into()))?;
         if p.principal != s.principal || p.cluster != s.cluster {
             return Err(Error("prepared for someone else".into()));
+        }
+        if p.kind == GRANT {
+            use base64::Engine;
+            let assertion = soor_auth::pb::AdminAssertion {
+                action,
+                signer: Some(soor_auth::pb::admin_assertion::Signer::Webauthn(assertion(
+                    body,
+                )?)),
+            }
+            .encode_to_vec();
+            let blob = soor_proto::v1::OpenReadReq {
+                grant: assertion,
+                payload: p.payload,
+            }
+            .encode_to_vec();
+            return Ok(json!({
+                "grant": base64::engine::general_purpose::STANDARD.encode(blob),
+                "note": "valid 10 minutes: paste it into soor ui",
+            }));
         }
         let signed = soor_auth::pb::AdminAssertion {
             action,
@@ -509,6 +542,10 @@ impl Mgmt {
         Ok(json!({ "seq": seq }))
     }
 }
+
+/// The action type of a read grant (not a log entry: the DR checks it when
+/// `soor ui` opens the grant, and logs the read).
+const GRANT: &str = "CatalogueRead";
 
 fn node(id: &[u8; 32]) -> soor_core::catalogue::pb::NodeId {
     soor_core::catalogue::pb::NodeId { id: id.to_vec() }

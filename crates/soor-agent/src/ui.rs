@@ -35,7 +35,11 @@ pub struct Viewer {
     pub dr_address: String,
     pub dr: SocketAddr,
     pub dr_id: [u8; 32],
-    pub admin: ed25519_dalek::SigningKey,
+    /// The admin key signing grants; `None`: grants signed elsewhere (a
+    /// passkey in the dashboard) are pasted in.
+    pub admin: Option<ed25519_dalek::SigningKey>,
+    /// Grants pasted in, by machine: the OpenRead request as signed.
+    pasted: Mutex<HashMap<[u8; 32], soor_proto::v1::OpenReadReq>>,
     pub ring: KeyRing,
     /// Random secret in the URL: other local users cannot use the viewer.
     pub secret: String,
@@ -78,7 +82,7 @@ impl Viewer {
         dr_address: String,
         dr: SocketAddr,
         dr_id: [u8; 32],
-        admin: ed25519_dalek::SigningKey,
+        admin: Option<ed25519_dalek::SigningKey>,
         ring: KeyRing,
     ) -> Result<Self, Error> {
         let mut s = [0u8; 16];
@@ -88,6 +92,7 @@ impl Viewer {
             dr,
             dr_id,
             admin,
+            pasted: Mutex::new(HashMap::new()),
             ring,
             secret: hex::encode(s),
             grants: Mutex::new(HashMap::new()),
@@ -132,20 +137,40 @@ impl Viewer {
         {
             return Ok((id, snaps));
         }
-        let payload = prost::Message::encode_to_vec(&soor_proto::v1::CatalogueRead {
-            agent: Some(soor_core::catalogue::pb::NodeId { id: agent.to_vec() }),
-        });
-        let requester = soor_auth::action::admin_id(&self.admin.verifying_key().to_bytes());
-        let action = soor_auth::action::Action::new(
-            "CatalogueRead",
-            Vec::new(),
-            &payload,
-            requester,
-            now,
-            10 * 60_000,
-        )
-        .map_err(|e| Error::Usage(e.to_string()))?;
-        let grant = prost::Message::encode_to_vec(&soor_auth::action::sign(&self.admin, &action));
+        let (grant, payload) = match &self.admin {
+            Some(admin) => {
+                let payload = prost::Message::encode_to_vec(&soor_proto::v1::CatalogueRead {
+                    agent: Some(soor_core::catalogue::pb::NodeId { id: agent.to_vec() }),
+                });
+                let requester = soor_auth::action::admin_id(&admin.verifying_key().to_bytes());
+                let action = soor_auth::action::Action::new(
+                    "CatalogueRead",
+                    Vec::new(),
+                    &payload,
+                    requester,
+                    now,
+                    10 * 60_000,
+                )
+                .map_err(|e| Error::Usage(e.to_string()))?;
+                (
+                    prost::Message::encode_to_vec(&soor_auth::action::sign(admin, &action)),
+                    payload,
+                )
+            }
+            None => {
+                let p = self
+                    .pasted
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(agent).cloned())
+                    .ok_or_else(|| {
+                        Error::Usage(
+                            "no grant for this machine: sign one in the dashboard (Read grant) and paste it here".into(),
+                        )
+                    })?;
+                (p.grant, p.payload)
+            }
+        };
         let r = self
             .client()
             .await?
@@ -164,22 +189,64 @@ impl Viewer {
 
     /// A fetcher reading `agent`'s chunks under a grant.
     pub async fn fetcher(
-        &self,
+        self: &Arc<Self>,
         agent: &[u8; 32],
         rt: tokio::runtime::Handle,
     ) -> Result<(Fetcher, Vec<soor_proto::v1::SnapshotInfo>), Error> {
         let (grant_id, snaps) = self.grant(agent).await?;
+        // Only an admin key can sign a new grant by itself.
+        let renew: Option<restore::Renew> = self.admin.as_ref().map(|_| {
+            let (v, a) = (Arc::clone(self), *agent);
+            let f: restore::Renew = Arc::new(move || {
+                let (v, a) = (Arc::clone(&v), a);
+                Box::pin(async move {
+                    if let Ok(mut g) = v.grants.lock() {
+                        g.remove(&a);
+                    }
+                    v.grant(&a).await.map(|g| g.0)
+                })
+            });
+            f
+        });
         Ok((
             Fetcher {
                 rt,
                 sources: vec![Source::Grant {
                     address: self.dr_address.clone(),
                     client: self.client().await?,
-                    grant_id,
+                    grant_id: Arc::new(Mutex::new(grant_id)),
+                    renew,
                 }],
             },
             snaps,
         ))
+    }
+}
+
+impl Viewer {
+    /// Takes a grant signed elsewhere (base64 of an `OpenReadReq`); returns
+    /// the machine it is for.
+    pub fn paste_grant(&self, blob: &str) -> Result<[u8; 32], Error> {
+        use base64::Engine;
+        let b = base64::engine::general_purpose::STANDARD
+            .decode(blob.trim())
+            .map_err(|_| Error::Usage("not a grant (base64)".into()))?;
+        let req = <soor_proto::v1::OpenReadReq as prost::Message>::decode(b.as_slice())
+            .map_err(|_| Error::Usage("not a grant".into()))?;
+        let read =
+            <soor_proto::v1::CatalogueRead as prost::Message>::decode(req.payload.as_slice())
+                .map_err(|_| Error::Usage("not a grant".into()))?;
+        let agent: [u8; 32] = read
+            .agent
+            .and_then(|n| n.id.try_into().ok())
+            .ok_or_else(|| Error::Usage("not a grant".into()))?;
+        if let Ok(mut m) = self.pasted.lock() {
+            m.insert(agent, req);
+        }
+        if let Ok(mut g) = self.grants.lock() {
+            g.remove(&agent);
+        }
+        Ok(agent)
     }
 }
 

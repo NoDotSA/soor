@@ -24,6 +24,7 @@ hyper-util = { version = "=0.1.21", features = ["tokio"] }
 ignore = "=0.4.35"
 jiff = "=1.1.0"
 postgres-protocol = "=0.6.13"
+base64 = "=0.23.1"
 bytes = "=1.12.2"
 fs4 = "=1.1.1"
 fallible-iterator = "=0.2.0"

@@ -176,8 +176,9 @@ enum Cmd {
         #[arg(long)]
         dr_id: String,
         /// Your admin key file (passphrase: `SOOR_ADMIN_PASSPHRASE` or asked).
+        /// Without it, paste grants signed with a passkey in the dashboard.
         #[arg(long)]
-        admin_key: PathBuf,
+        admin_key: Option<PathBuf>,
         /// The cluster's key file (passphrase: `SOOR_KEY_PASSPHRASE` or asked).
         #[arg(long)]
         key_file: PathBuf,
@@ -482,7 +483,14 @@ where
             recovery,
             listen,
         } => finish(ui(
-            &dr, &dr_id, &admin_key, &key_file, recovery, listen, input, out,
+            &dr,
+            &dr_id,
+            admin_key.as_deref(),
+            &key_file,
+            recovery,
+            listen,
+            input,
+            out,
         )),
         Cmd::Verify {
             config,
@@ -646,7 +654,7 @@ where
 fn ui(
     dr: &str,
     dr_id: &str,
-    admin_key: &Path,
+    admin_key: Option<&Path>,
     key_file: &Path,
     recovery: bool,
     listen: std::net::SocketAddr,
@@ -659,9 +667,14 @@ fn ui(
     let mut id = [0u8; 32];
     hex::decode_to_slice(dr_id.trim(), &mut id)
         .map_err(|_| Error::Usage("--dr-id must be 64 hex characters".into()))?;
-    let pass = secret_line("SOOR_ADMIN_PASSPHRASE", "admin key passphrase", input)?;
-    let adm = std::fs::read(admin_key).map_err(|e| Error::Io(admin_key.to_path_buf(), e))?;
-    let admin = soor_auth::keyfile::unlock(&adm, &pass).map_err(|e| Error::Key(e.to_string()))?;
+    let admin = match admin_key {
+        Some(path) => {
+            let pass = secret_line("SOOR_ADMIN_PASSPHRASE", "admin key passphrase", input)?;
+            let adm = std::fs::read(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
+            Some(soor_auth::keyfile::unlock(&adm, &pass).map_err(|e| Error::Key(e.to_string()))?)
+        }
+        None => None,
+    };
     let file = std::fs::read(key_file).map_err(|e| Error::Io(key_file.to_path_buf(), e))?;
     let ring = unlock(&file, recovery, input)?.ring.key_ring();
     let rt = runtime()?;

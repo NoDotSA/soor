@@ -778,6 +778,47 @@ async fn people_sign_in_with_passkeys_and_their_role_decides_what_they_may_do() 
     assert_eq!(v["restores"][0]["state"], "requested", "{v}");
     assert_eq!(v["restores"][0]["target"], "/srv/restored");
 
+    // A read grant for soor ui: signed with the passkey, handed out, and
+    // accepted by the DR (which logs the read).
+    let body =
+        serde_json::json!({"action": "grant", "agent": hex::encode(agent.node_id())}).to_string();
+    let (code, _, b) = http2(
+        addr,
+        "POST",
+        "/api/v1/clusters/main/action/prepare",
+        Some(&ad),
+        &body,
+    )
+    .await;
+    assert_eq!(code, 200, "{b}");
+    let prep: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(prep["challenge"].as_str().unwrap())
+        .unwrap();
+    let mut fin = adminpk.sign(&challenge);
+    fin["action"] = prep["action"].clone();
+    let (code, _, b) = http2(
+        addr,
+        "POST",
+        "/api/v1/clusters/main/action/finish",
+        Some(&ad),
+        &fin.to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{b}");
+    let done: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(done["grant"].as_str().unwrap())
+        .unwrap();
+    let req = <soor_proto::v1::OpenReadReq as prost::Message>::decode(blob.as_slice()).unwrap();
+    let mut ctl = soor_proto::v1::control_client::ControlClient::new(
+        soor_dr::peer::channel(&soor_core::NodeKey::from_seed(&[5; 32]), peer_addr, dr_id)
+            .await
+            .unwrap(),
+    );
+    let r = ctl.open_read(req).await.unwrap().into_inner();
+    assert_eq!(r.grant_id.len(), 16);
+
     // Signing out ends the session.
     let (code, _, _) = http2(addr, "POST", "/signout", Some(&ad), "").await;
     assert_eq!(code, 303);

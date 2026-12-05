@@ -2191,6 +2191,7 @@ dependencies = [
 name = "soor-agent"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
  "bytes",
  "clap",

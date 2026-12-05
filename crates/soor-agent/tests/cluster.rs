@@ -423,6 +423,9 @@ async fn three_drs_converge_exclude_a_removed_one_and_repair_from_each_other() {
     agent.write("bin/big.bin", &noise(600_000, 1));
     agent.backup(0);
     eventually("DR2 and DR3 to converge", async || {
+        // Pull now rather than wait for the replication timer (slow under load).
+        dr2.dr.pull_all().await;
+        dr3.dr.pull_all().await;
         dr2.snapshots().await == 1 && dr3.snapshots().await == 1
     })
     .await;
@@ -445,6 +448,7 @@ async fn three_drs_converge_exclude_a_removed_one_and_repair_from_each_other() {
     agent.write("docs/b.txt", b"beta");
     agent.backup(0);
     eventually("DR2 to get the new snapshot", async || {
+        dr2.dr.pull_all().await;
         dr2.snapshots().await == 2
     })
     .await;
@@ -495,6 +499,7 @@ async fn three_drs_converge_exclude_a_removed_one_and_repair_from_each_other() {
     let _ = soor_store::disk::set_immutable(&shard, false);
     std::fs::write(&shard, &bytes).unwrap();
     eventually("DR2 to repair the segment from DR1", async || {
+        dr2.dr.pull_all().await;
         let p = ptrs.clone();
         dr2.dr
             .with_store(move |s, _| {
@@ -1100,7 +1105,7 @@ async fn an_admin_browses_and_restores_another_machine_under_a_read_grant() {
         dr1.peer_addr.to_string(),
         dr1.peer_addr,
         dr_id,
-        ed25519_dalek::SigningKey::from_bytes(&[42; 32]),
+        Some(ed25519_dalek::SigningKey::from_bytes(&[42; 32])),
         ring(),
     )
     .unwrap();
@@ -1111,7 +1116,7 @@ async fn an_admin_browses_and_restores_another_machine_under_a_read_grant() {
             dr1.peer_addr.to_string(),
             dr1.peer_addr,
             dr_id,
-            k.clone(),
+            Some(k.clone()),
             ring(),
         )
         .unwrap(),
@@ -1210,6 +1215,63 @@ async fn an_admin_browses_and_restores_another_machine_under_a_read_grant() {
         .await
         .unwrap();
     assert_eq!(got, vec![None], "not readable under this grant");
+
+    // A grant that ran out mid-restore is renewed by itself (here: one
+    // the DR never issued).
+    let fetch = v
+        .fetcher(&node, tokio::runtime::Handle::current())
+        .await
+        .unwrap()
+        .0;
+    if let soor_agent::restore::Source::Grant { grant_id, .. } = &fetch.sources[0] {
+        *grant_id.lock().unwrap() = vec![0; 16];
+    }
+    let snaps = v.grant(&node).await.unwrap().1;
+    let rec = soor_core::ChunkPtr::try_from(snaps[0].snapshot_record.as_ref().unwrap()).unwrap();
+    let got = tokio::task::spawn_blocking(move || fetch.get(&[rec]).unwrap())
+        .await
+        .unwrap();
+    assert!(got[0].is_some(), "read after renewing the grant");
+
+    // Without an admin key: a grant signed elsewhere is pasted in.
+    let pasted = std::sync::Arc::new(
+        soor_agent::ui::Viewer::new(
+            dr1.peer_addr.to_string(),
+            dr1.peer_addr,
+            dr_id,
+            None,
+            ring(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        pasted.grant(&node).await.is_err(),
+        "nothing to read with yet"
+    );
+    let payload = prost::Message::encode_to_vec(&soor_proto::v1::CatalogueRead {
+        agent: Some(soor_core::catalogue::pb::NodeId { id: node.to_vec() }),
+    });
+    let action = soor_auth::action::Action::new(
+        "CatalogueRead",
+        Vec::new(),
+        &payload,
+        soor_auth::action::admin_id(&k.verifying_key().to_bytes()),
+        soor_agent::client::now_ms(),
+        600_000,
+    )
+    .unwrap();
+    let blob = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(prost::Message::encode_to_vec(
+            &soor_proto::v1::OpenReadReq {
+                grant: prost::Message::encode_to_vec(&soor_auth::action::sign(&k, &action)),
+                payload,
+            },
+        ))
+    };
+    assert_eq!(pasted.paste_grant(&blob).unwrap(), node);
+    assert_eq!(pasted.grant(&node).await.unwrap().1.len(), snaps.len());
+    assert!(pasted.paste_grant("not a grant").is_err());
 
     // The viewer's pages open only with the secret it printed.
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

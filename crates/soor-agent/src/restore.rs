@@ -111,8 +111,40 @@ pub enum Source {
     Grant {
         address: String,
         client: soor_proto::v1::control_client::ControlClient<tonic::transport::Channel>,
-        grant_id: Vec<u8>,
+        /// The current grant; replaced by `renew` when it runs out.
+        grant_id: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        renew: Option<Renew>,
     },
+}
+
+/// Gets a fresh read grant (its ID) when one runs out mid-restore.
+pub type Renew = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, Error>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Reads chunks under a grant once.
+async fn read_granted(
+    client: &soor_proto::v1::control_client::ControlClient<tonic::transport::Channel>,
+    grant_id: Vec<u8>,
+    ids: &[ChunkPtr],
+) -> Result<Vec<Option<Vec<u8>>>, tonic::Status> {
+    let mut out = Vec::with_capacity(ids.len());
+    for part in ids.chunks(MAX_HAVE_IDS) {
+        let mut c = client.clone();
+        let mut s = c
+            .read_chunks(soor_proto::v1::ReadChunksReq {
+                grant_id: grant_id.clone(),
+                chunks: part.iter().map(|c| (*c).into()).collect(),
+            })
+            .await?
+            .into_inner();
+        while let Some(g) = s.message().await? {
+            out.push((!g.missing).then_some(g.framed));
+        }
+    }
+    Ok(out)
 }
 
 impl Source {
@@ -139,27 +171,29 @@ impl Source {
         let (address, rpc, lane) = match self {
             Self::Dr { address, rpc, lane } => (address, rpc, lane),
             Self::Grant {
-                client, grant_id, ..
+                client,
+                grant_id,
+                renew,
+                ..
             } => {
-                let mut out = Vec::with_capacity(ids.len());
-                for part in ids.chunks(MAX_HAVE_IDS) {
-                    let mut c = client.clone();
-                    let mut s = c
-                        .read_chunks(soor_proto::v1::ReadChunksReq {
-                            grant_id: grant_id.clone(),
-                            chunks: part.iter().map(|c| (*c).into()).collect(),
-                        })
-                        .await
-                        .map_err(|s| Error::Restore(s.message().to_owned()))?
-                        .into_inner();
-                    while let Some(g) = s
-                        .message()
-                        .await
-                        .map_err(|s| Error::Restore(s.message().to_owned()))?
-                    {
-                        out.push((!g.missing).then_some(g.framed));
+                let id = grant_id.lock().map(|g| g.clone()).unwrap_or_default();
+                let out = match read_granted(client, id, ids).await {
+                    Ok(v) => v,
+                    // The grant ran out mid-restore: a new one, then again.
+                    Err(s) if s.code() == tonic::Code::PermissionDenied && renew.is_some() => {
+                        let fresh = match renew {
+                            Some(r) => r().await?,
+                            None => Vec::new(),
+                        };
+                        if let Ok(mut g) = grant_id.lock() {
+                            *g = fresh.clone();
+                        }
+                        read_granted(client, fresh, ids)
+                            .await
+                            .map_err(|s| Error::Restore(s.message().to_owned()))?
                     }
-                }
+                    Err(s) => return Err(Error::Restore(s.message().to_owned())),
+                };
                 for (got, want) in out.iter().zip(ids) {
                     if let Some(framed) = got
                         && soor_core::storage_hash(framed) != want.hash

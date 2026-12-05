@@ -437,7 +437,13 @@ async function signForm(form) {
     challenge: b64u.dec(p.challenge), rpId: p.rp_id, userVerification: 'required',
     allowCredentials: p.allow.map((id) => ({ type: 'public-key', id: b64u.dec(id) })),
   } });
-  await post(base + 'finish', Object.assign({ action: p.action }, assertionBody(cred)));
+  const done = await post(base + 'finish', Object.assign({ action: p.action }, assertionBody(cred)));
+  if (done.grant) {
+    let out = form.querySelector('pre');
+    if (!out) { out = document.createElement('pre'); form.appendChild(out); }
+    out.textContent = done.grant + ' (' + done.note + ')';
+    return;
+  }
   location.reload();
 }
 document.addEventListener('DOMContentLoaded', () => {
@@ -496,6 +502,12 @@ fn actions(cluster: &str) -> String {
                 ("old", "old machine ID"),
                 ("reason", "reason"),
             ],
+        ),
+        form(
+            cluster,
+            "grant",
+            "Read grant for soor ui",
+            &[("agent", "machine ID")],
         ),
         form(
             cluster,
