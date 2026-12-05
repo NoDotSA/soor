@@ -493,6 +493,13 @@ pub fn plan_from(
     Ok(items)
 }
 
+/// Nanoseconds since 1970 as a Windows FILETIME (100 ns since 1601).
+#[cfg(windows)]
+pub(crate) fn filetime_of(ns: i64) -> i64 {
+    const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
+    ns.div_euclid(100).saturating_add(EPOCH_DIFF_100NS)
+}
+
 pub(crate) fn time_of(ns: i64) -> SystemTime {
     if ns >= 0 {
         UNIX_EPOCH + Duration::from_nanos(ns.unsigned_abs())

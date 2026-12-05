@@ -22,6 +22,10 @@
 //!   `err <reason>`.
 //! - `open <path>` -> `ok` with the open file (read and write, created
 //!   with mode 0600 when missing), or `err <reason>`.
+//! - Windows: `sd <path> <descriptor>` (self-relative security
+//!   descriptor), `attrs <path> <attributes>` -> `ok` or `err <reason>`;
+//!   `stream <path> <name>` -> `ok` with the named data stream opened like
+//!   `open`.
 //! - `end` -> `ok`.
 
 use std::io::BufRead;
@@ -43,6 +47,26 @@ pub trait Tree {
     fn mode(&mut self, rel: &Path, mode: u32) -> std::io::Result<()>;
     fn xattr(&mut self, rel: &Path, name: &[u8], value: &[u8]) -> std::io::Result<()>;
     fn mtime(&mut self, rel: &Path, ns: i64) -> std::io::Result<()>;
+    /// A security descriptor (Windows).
+    fn sd(&mut self, rel: &Path, sd: &[u8]) -> std::io::Result<()> {
+        let _ = (rel, sd);
+        Err(unsupported())
+    }
+    /// File attributes (Windows).
+    fn attrs(&mut self, rel: &Path, attrs: u32) -> std::io::Result<()> {
+        let _ = (rel, attrs);
+        Err(unsupported())
+    }
+    /// A named data stream of a file, opened like [`Tree::open`]
+    /// (Windows).
+    fn stream(&mut self, rel: &Path, name: &str) -> std::io::Result<std::fs::File> {
+        let _ = (rel, name);
+        Err(unsupported())
+    }
+}
+
+fn unsupported() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "not on this system")
 }
 
 /// Opens a target: `base` is the allowed directory it is inside, `rel`
@@ -191,6 +215,19 @@ fn op(
             t.xattr(&rel(p)?, &n, &v).map_err(io)?;
         }
         ("mtime", [p, ns]) => t.mtime(&rel(p)?, num(ns)?).map_err(io)?,
+        ("sd", [p, sd]) => {
+            let sd = hex::decode(sd).map_err(|_| "bad descriptor".to_owned())?;
+            t.sd(&rel(p)?, &sd).map_err(io)?;
+        }
+        ("attrs", [p, a]) => t.attrs(&rel(p)?, num(a)?).map_err(io)?,
+        ("stream", [p, n]) => {
+            let n = String::from_utf8(hex::decode(n).map_err(|_| "bad name".to_owned())?)
+                .map_err(|_| "bad name".to_owned())?;
+            if n.is_empty() || n.contains(['\\', '/', ':', '\0']) {
+                return Err("bad stream name".into());
+            }
+            return t.stream(&rel(p)?, &n).map(Some).map_err(io);
+        }
         _ => return Err(format!("unknown request {cmd}")),
     }
     Ok(None)
