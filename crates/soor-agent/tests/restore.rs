@@ -722,12 +722,10 @@ fn a_snapshot_from_another_system_restores_with_its_permissions_kept_aside() {
         "",
     );
     assert_eq!(code, 0, "{out}");
+    assert!(out.contains("1 files would be restored"), "{out}");
     if cfg!(unix) {
-        // The preview shows how owners map: the user does not exist here.
-        assert!(
-            out.contains("owner nobody-here-54321 (54321) -> ") || out.contains("permissions"),
-            "{out}"
-        );
+        // From Windows: no owners to map, so the preview lists none.
+        assert!(!out.contains("owner "), "{out}");
     }
     let (code, out) = a.soor(&["restore", "--snapshot", "latest", "--target", t], "");
     assert_eq!(code, 0, "{out}");
@@ -794,6 +792,41 @@ fn setuid_is_dropped_when_the_owner_changes() {
     assert_eq!(
         std::fs::metadata(&r).unwrap().permissions().mode() & 0o7777,
         0o4755
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_dry_run_shows_how_owners_map() {
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    a.write("mine.txt", b"x");
+    a.backup();
+    let out_dir = tempfile::tempdir().unwrap();
+    let t = out_dir.path().to_str().unwrap();
+    let (code, out) = a.soor(
+        &[
+            "restore",
+            "--snapshot",
+            "latest",
+            "--target",
+            t,
+            "--dry-run",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+    let uid = nix::unistd::getuid().as_raw();
+    let Some(me) = nix::unistd::User::from_uid(nix::unistd::getuid())
+        .unwrap()
+        .map(|u| u.name)
+    else {
+        eprintln!("skipped: this user has no name");
+        return;
+    };
+    assert!(
+        out.contains(&format!("owner {me} ({uid}) -> {me} ({uid})")),
+        "{out}"
     );
 }
 
