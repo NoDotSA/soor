@@ -6,6 +6,7 @@
 pub mod admin;
 pub mod admin_cli;
 pub mod alerts;
+pub mod audit;
 mod ca_cli;
 pub mod cluster;
 pub mod control;
@@ -511,10 +512,50 @@ enum AdminCmd {
         to: Target,
         #[arg(long)]
         key: PathBuf,
+        /// Its admin key (64 hex); may be left out for a passkey-only admin.
         #[arg(long)]
-        public_key: String,
+        public_key: Option<String>,
         #[arg(long)]
         name: String,
+        /// A passkey registered on the management (its `/register` page
+        /// prints this line); repeat for several.
+        #[arg(long)]
+        passkey: Vec<String>,
+    },
+    /// Add a dashboard user (viewer or auditor) with their passkeys.
+    UserAdd {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        name: String,
+        /// viewer or auditor.
+        #[arg(long, default_value = "viewer")]
+        role: String,
+        #[arg(long, required = true)]
+        passkey: Vec<String>,
+    },
+    /// Remove a dashboard user.
+    UserRemove {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The user ID (32 hex).
+        #[arg(long)]
+        id: String,
+    },
+    /// Change a dashboard user's role.
+    UserRole {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        role: String,
     },
     /// Remove an admin.
     Remove {
@@ -1420,6 +1461,23 @@ pub(crate) fn passphrase(prompt: &str) -> Result<String, Error> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+fn passkeys(lines: &[String]) -> Result<Vec<soor_auth::pb::WebAuthnCredential>, Error> {
+    lines
+        .iter()
+        .map(|l| soor_auth::passkey::decode_credential(l).map_err(|e| Error::Admin(e.to_string())))
+        .collect()
+}
+
+fn user_role(r: &str) -> Result<u32, Error> {
+    match r {
+        "viewer" => Ok(1),
+        "auditor" => Ok(2),
+        _ => Err(Error::Admin(
+            "--role: viewer or auditor (admins are added with `admin add`)".into(),
+        )),
+    }
+}
+
 /// Opens a key file with `SOOR_KEY_PASSPHRASE` or a passphrase from stdin.
 fn open_key_file(file: &[u8]) -> Result<soor_auth::ringfile::Opened, Error> {
     let p = match std::env::var("SOOR_KEY_PASSPHRASE") {
@@ -1555,19 +1613,55 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             key,
             public_key,
             name,
+            passkey,
         } => rt.block_on(async {
             let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
-            let pk = hex32(&public_key, "--public-key must be 64 hex characters")?;
+            let pk = public_key
+                .map(|p| hex32(&p, "--public-key must be 64 hex characters"))
+                .transpose()?;
+            let passkeys = passkeys(&passkey)?;
+            if pk.is_none() && passkeys.is_empty() {
+                return Err(Error::Admin("give --public-key, --passkey, or both".into()));
+            }
             send(
                 &to,
                 &k,
                 types::ADMIN_ADDED,
-                admin_cli::admin_added(&pk, &name),
+                admin_cli::admin_with_passkeys(pk.as_ref(), &passkeys, &name),
                 "",
                 "",
             )
             .await?;
             println!("admin added");
+            Ok(())
+        }),
+        AdminCmd::UserAdd {
+            to,
+            key,
+            name,
+            role,
+            passkey,
+        } => rt.block_on(async {
+            let role = user_role(&role)?;
+            let (id, p) = admin_cli::user_added(&name, role, &passkeys(&passkey)?)?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(&to, &k, types::USER_ADDED, p, "", "").await?;
+            println!("user {} added ({name})", hex::encode(id));
+            Ok(())
+        }),
+        AdminCmd::UserRemove { to, key, id } => rt.block_on(async {
+            let id = hex16(&id)?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(&to, &k, types::USER_REMOVED, admin_cli::user_removed(&id, &to.reason), "", "").await?;
+            println!("user removed");
+            Ok(())
+        }),
+        AdminCmd::UserRole { to, key, id, role } => rt.block_on(async {
+            let id = hex16(&id)?;
+            let role = user_role(&role)?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(&to, &k, types::USER_ROLE_CHANGED, admin_cli::user_role_changed(&id, role), "", "").await?;
+            println!("role changed");
             Ok(())
         }),
         AdminCmd::Remove {

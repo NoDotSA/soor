@@ -54,6 +54,12 @@ pub mod types {
     pub const ALERT_TARGET_CHANGED: &str = "AlertTargetChanged";
     pub const ALERT_SECRET_SHARED: &str = "AlertSecretShared";
     pub const ALERT_RAISED: &str = "AlertRaised";
+    pub const USER_ADDED: &str = "UserAdded";
+    pub const USER_REMOVED: &str = "UserRemoved";
+    pub const USER_ROLE_CHANGED: &str = "UserRoleChanged";
+    pub const CATALOGUE_BROWSED: &str = "CatalogueBrowsed";
+    pub const RESTORE_STARTED: &str = "RestoreStarted";
+    pub const AUDIT_EXPORTED: &str = "AuditExported";
 
     /// Setting keys (unknown keys are kept and ignored).
     pub mod settings {
@@ -124,6 +130,9 @@ pub mod types {
                 | ALERT_TARGET_CHANGED
                 | ALERT_SECRET_SHARED
                 | ALERT_RAISED
+                | USER_ADDED
+                | USER_REMOVED
+                | USER_ROLE_CHANGED
         )
     }
 }

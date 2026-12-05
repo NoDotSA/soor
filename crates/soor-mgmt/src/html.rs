@@ -47,8 +47,9 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{}</title>\
 <style>body{{font:14px system-ui,sans-serif;margin:16px;max-width:1100px}}table{{border-collapse:collapse;width:100%;margin:8px 0 20px}}\
-td,th{{border-bottom:1px solid #ddd;padding:4px 6px;text-align:left}}code{{font-size:12px}}.bad{{color:#b00}}</style></head>\
-<body><h1>{}</h1>{body}</body></html>",
+td,th{{border-bottom:1px solid #ddd;padding:4px 6px;text-align:left}}code{{font-size:12px}}.bad{{color:#b00}}nav{{margin-bottom:12px}}nav a,nav form{{margin-right:12px;display:inline}}</style>\
+<script src=\"/static/soor.js\" defer></script></head>\
+<body><nav><a href=\"/\">Clusters</a><form method=\"post\" action=\"/signout\"><button>Sign out</button></form></nav><h1>{}</h1>{body}</body></html>",
         esc(title),
         esc(title)
     )
@@ -140,7 +141,7 @@ fn table(v: &Value, key: &str, cols: &[(&str, &str)]) -> String {
     format!("<table><tr>{head}</tr>{rows}</table>")
 }
 
-pub fn cluster(v: &Value) -> String {
+pub fn cluster(v: &Value, role: &str) -> String {
     let l = v.get("licence").cloned().unwrap_or_default();
     let mut b = format!(
         "<p>Cluster <code>{}</code>, software {}, key {}, pushed update {}</p><p>Licence: {} — {} agents in use, {} allowed</p>",
@@ -200,6 +201,30 @@ pub fn cluster(v: &Value) -> String {
             ("problem", "Problem"),
         ],
     ));
+    let name = s(v, "cluster");
+    if role == "auditor" || role == "admin" {
+        b.push_str(&format!(
+            "<p><a href=\"/clusters/{0}/requests\">Requests</a> · <a href=\"/clusters/{0}/audit\">Audit log</a></p>",
+            esc(&name)
+        ));
+    }
+    b.push_str("<h2>Alerts</h2>");
+    b.push_str(&table(
+        v,
+        "alerts",
+        &[
+            ("time_ms", "Time"),
+            ("severity", "Severity"),
+            ("source", "Source"),
+            ("summary", "Summary"),
+        ],
+    ));
+    b.push_str("<h2>Users</h2>");
+    b.push_str(&table(
+        v,
+        "users",
+        &[("name", "Name"), ("role", "Role"), ("id", "ID")],
+    ));
     b.push_str("<h2>Snapshots</h2>");
     b.push_str(&table(
         v,
@@ -214,3 +239,150 @@ pub fn cluster(v: &Value) -> String {
     ));
     page(&format!("Cluster {}", s(v, "cluster")), &b)
 }
+
+pub fn sign_in(clusters: &[String]) -> String {
+    let opts: String = clusters
+        .iter()
+        .map(|c| format!("<option>{}</option>", esc(c)))
+        .collect();
+    let body = format!(
+        "<p><label>Cluster <select id=\"cluster\">{opts}</select></label> <button id=\"signin\">Sign in with a passkey</button></p>\
+<p id=\"status\"></p><hr><form method=\"post\" action=\"/login\"><label>Or an API token <input name=\"token\" type=\"password\" size=\"70\"></label> <button>Use token</button></form>\
+<p><a href=\"/register\">Register a passkey</a></p>"
+    );
+    page("Sign in", &body).replace("<nav>", "<nav hidden>")
+}
+
+pub fn register() -> String {
+    page(
+        "Register a passkey",
+        "<p>Creates a passkey for this management on your device and shows the line an admin adds to the cluster (<code>soor-dr admin user-add --passkey ...</code> or <code>admin add --passkey ...</code>). Nothing is stored here.</p>\
+<p><label>Your name <input id=\"username\"></label> <button id=\"register\">Create passkey</button></p><pre id=\"passkey\"></pre><p id=\"status\"></p>",
+    )
+    .replace("<nav>", "<nav hidden>")
+}
+
+pub fn requests(cluster: &str, v: &Value, admin: bool) -> String {
+    let rows: String = v
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|r| {
+                    let id = s(r, "request_id");
+                    let pending = s(r, "state") == "pending";
+                    let buttons = if admin && pending {
+                        format!(
+                            "<button class=\"act\" data-action=\"approve\" data-id=\"{0}\">Approve</button> <button class=\"act\" data-action=\"cancel\" data-id=\"{0}\">Cancel</button>",
+                            esc(&id)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}/{}</td><td>{}</td><td>{buttons}</td></tr>",
+                        esc(&short(&id)),
+                        esc(&s(r, "entry_type")),
+                        esc(&s(r, "reason")),
+                        esc(&s(r, "state")),
+                        esc(&s(r, "approvals")),
+                        esc(&s(r, "required")),
+                        esc(&s(r, "deadline_ms")),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    page(
+        &format!("Requests of {cluster}"),
+        &format!(
+            "<p id=\"status\" data-cluster=\"{}\"></p><table><tr><th>Request</th><th>Action</th><th>Reason</th><th>State</th><th>Approvals</th><th>Deadline</th><th></th></tr>{rows}</table>",
+            esc(cluster)
+        ),
+    )
+}
+
+pub fn audit(cluster: &str, v: &Value) -> String {
+    let wrapped = serde_json::json!({ "entries": v });
+    let t = table(
+        &wrapped,
+        "entries",
+        &[
+            ("time_ms", "Time"),
+            ("kind", "Entry"),
+            ("summary", "What"),
+            ("who", "Who read"),
+            ("agent", "Machine"),
+        ],
+    );
+    page(
+        &format!("Audit log of {cluster}"),
+        &format!(
+            "<form method=\"get\"><input name=\"kind\" placeholder=\"entry type\"> <input name=\"who\" placeholder=\"user or admin ID (hex)\"> <input name=\"agent\" placeholder=\"machine ID (hex)\"> <button>Filter</button></form>\
+<p>Export: <a href=\"/api/v1/clusters/{0}/audit\">JSON</a> · <a href=\"/api/v1/clusters/{0}/audit?format=csv\">CSV</a> (each export is logged)</p>{t}",
+            esc(cluster)
+        ),
+    )
+}
+
+/// The dashboard's only script: passkey sign-in, registration and action
+/// signing (WebAuthn needs a script; it is served from this origin only).
+pub const SCRIPT: &str = r#"'use strict';
+const b64u = {
+  enc: (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+  dec: (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)),
+};
+async function post(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' });
+  const v = await r.json();
+  if (!r.ok) throw new Error(v.error || r.statusText);
+  return v;
+}
+function say(t) { const s = document.getElementById('status'); if (s) s.textContent = t; }
+function assertionBody(cred) {
+  return {
+    credential_id: b64u.enc(cred.rawId),
+    authenticator_data: b64u.enc(cred.response.authenticatorData),
+    client_data_json: b64u.enc(cred.response.clientDataJSON),
+    signature: b64u.enc(cred.response.signature),
+  };
+}
+async function signIn() {
+  const cluster = document.getElementById('cluster').value;
+  const s = await post('/api/v1/signin/start', { cluster });
+  const cred = await navigator.credentials.get({ publicKey: { challenge: b64u.dec(s.challenge), rpId: s.rp_id, userVerification: 'required' } });
+  await post('/api/v1/signin/finish', Object.assign({ nonce: s.nonce }, assertionBody(cred)));
+  location.href = '/clusters/' + encodeURIComponent(cluster);
+}
+async function register() {
+  const name = document.getElementById('username').value || 'soor user';
+  const cred = await navigator.credentials.create({ publicKey: {
+    rp: { id: location.hostname, name: 'SOOR' },
+    user: { id: crypto.getRandomValues(new Uint8Array(16)), name, displayName: name },
+    challenge: crypto.getRandomValues(new Uint8Array(32)),
+    pubKeyCredParams: [{ type: 'public-key', alg: -8 }, { type: 'public-key', alg: -7 }],
+    authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },
+    attestation: 'none',
+  } });
+  const v = await post('/api/v1/passkey', { attestation_object: b64u.enc(cred.response.attestationObject), client_data_json: b64u.enc(cred.response.clientDataJSON) });
+  document.getElementById('passkey').textContent = v.passkey;
+}
+async function act(button) {
+  const cluster = document.getElementById('status').dataset.cluster;
+  const base = '/api/v1/clusters/' + encodeURIComponent(cluster) + '/action/';
+  const reason = button.dataset.action === 'cancel' ? (prompt('Reason') || '') : '';
+  const p = await post(base + 'prepare', { action: button.dataset.action, request_id: button.dataset.id, reason });
+  if (!confirm('Sign: ' + p.summary + '?')) return;
+  const cred = await navigator.credentials.get({ publicKey: {
+    challenge: b64u.dec(p.challenge), rpId: p.rp_id, userVerification: 'required',
+    allowCredentials: p.allow.map((id) => ({ type: 'public-key', id: b64u.dec(id) })),
+  } });
+  await post(base + 'finish', Object.assign({ action: p.action }, assertionBody(cred)));
+  location.reload();
+}
+document.addEventListener('DOMContentLoaded', () => {
+  const wrap = (f) => (e) => f(e.target).catch((err) => say(String(err.message || err)));
+  const si = document.getElementById('signin'); if (si) si.addEventListener('click', wrap(signIn));
+  const rg = document.getElementById('register'); if (rg) rg.addEventListener('click', wrap(register));
+  document.querySelectorAll('button.act').forEach((b) => b.addEventListener('click', wrap(act)));
+});
+"#;

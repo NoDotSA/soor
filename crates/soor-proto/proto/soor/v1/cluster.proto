@@ -74,6 +74,43 @@ service Control {
   // The cluster's state for an approved management server (or a member):
   // no file names, no keys.
   rpc View(ViewReq) returns (ViewResp);
+  // The audit log (signed cluster log plus read events) for an auditor or
+  // admin signed in at the calling management; the export itself is
+  // logged as a read event.
+  rpc Audit(AuditReq) returns (AuditResp);
+}
+// A dashboard sign-in, re-checked by DRs (see the sign-in challenge).
+message SessionProof {
+  bytes principal = 1;              // user ID (16) or admin ID (32)
+  bytes nonce = 2;                  // 16
+  uint64 not_after_ms = 3;
+  bytes assertion = 4;              // encoded WebAuthnAssertion
+}
+message AuditReq {
+  SessionProof proof = 1;
+  string token_name = 2;            // instead of a proof: a management API token
+  uint64 from_ms = 3;
+  uint64 to_ms = 4;                 // 0: now
+  string kind = 5;                  // only this entry type
+  bytes who = 6;                    // only entries by or about this user/admin
+  bytes agent = 7;                  // only entries about this machine
+}
+message AuditEntry {
+  uint64 time_ms = 1;
+  NodeId dr = 2;
+  uint64 seq = 3;
+  string kind = 4;
+  string summary = 5;
+  repeated bytes signers = 6;       // admin IDs that signed it
+  bytes who = 7;                    // read events: who read
+  bytes agent = 8;                  // the machine it concerns, if any
+}
+message AuditResp { repeated AuditEntry entries = 1; }
+message PrincipalView {
+  bytes id = 1;
+  string name = 2;
+  string role = 3;                  // viewer, auditor, admin
+  repeated bytes passkeys = 4;      // encoded WebAuthnCredential
 }
 message ViewReq {}
 message AgentView {
@@ -90,6 +127,16 @@ message ViewResp {
   repeated SnapshotInfo snapshots = 3;
   uint32 key_id = 4;                 // the key ring's current key (0: none published)
   string update_version = 5;         // the pushed release, if any
+  repeated PrincipalView principals = 6;
+  repeated AlertView alerts = 7;     // the latest 200, newest first
+}
+message AlertView {
+  uint64 time_ms = 1;
+  uint32 severity = 2;
+  string kind = 3;
+  string source_name = 4;
+  NodeId source = 5;
+  string summary = 6;
 }
 message KeyRingInfoReq {}
 message AgentKey {

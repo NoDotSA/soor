@@ -117,6 +117,8 @@ pub struct Cluster {
     pub alert_targets: BTreeMap<String, AlertTarget>,
     /// The latest alerts, oldest first (at most `RECENT_ALERTS`).
     pub alerts: std::collections::VecDeque<Alert>,
+    /// Dashboard users, by ID.
+    pub users: BTreeMap<[u8; 16], User>,
     /// Approved management servers.
     pub managements: BTreeMap<[u8; 32], Management>,
     /// Published release binaries, by (component, platform, version).
@@ -245,6 +247,51 @@ pub struct Alert {
 
 /// Alerts kept in the fold (older ones stay in the log).
 pub const RECENT_ALERTS: usize = 2000;
+
+/// Dashboard roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Viewer = 1,
+    Auditor = 2,
+    Admin = 3,
+}
+
+impl Role {
+    pub fn from_wire(r: u32) -> Option<Self> {
+        match r {
+            1 => Some(Self::Viewer),
+            2 => Some(Self::Auditor),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Auditor => "auditor",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+/// A dashboard user (viewers and auditors; admins are `Admin`s).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    pub id: [u8; 16],
+    pub name: String,
+    pub role: Role,
+    pub passkeys: Vec<WebAuthnCredential>,
+    pub removed: Option<Hlc>,
+}
+
+/// Who may sign in: current users and admins with passkeys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Principal {
+    /// A user ID (16 bytes) or an admin ID (32).
+    pub id: Vec<u8>,
+    pub name: String,
+    pub role: Role,
+    pub passkeys: Vec<WebAuthnCredential>,
+}
 
 /// A management server admins approved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,6 +542,33 @@ impl Cluster {
     /// Whether one more DR may join at `now_ms`.
     pub fn may_join_dr(&self, now_ms: u64) -> Result<(), Refused> {
         self.check_dr_limit(now_ms)
+    }
+
+    /// Everyone who may sign in to a dashboard: current admins with
+    /// passkeys (role admin) and current users.
+    pub fn principals(&self) -> Vec<Principal> {
+        let mut v: Vec<Principal> = self
+            .current_admins()
+            .filter(|a| !a.passkeys.is_empty())
+            .map(|a| Principal {
+                id: a.id.to_vec(),
+                name: a.name.clone(),
+                role: Role::Admin,
+                passkeys: a.passkeys.clone(),
+            })
+            .collect();
+        v.extend(
+            self.users
+                .values()
+                .filter(|u| u.removed.is_none())
+                .map(|u| Principal {
+                    id: u.id.to_vec(),
+                    name: u.name.clone(),
+                    role: u.role,
+                    passkeys: u.passkeys.clone(),
+                }),
+        );
+        v
     }
 
     /// Whether `node` is an approved, not revoked, management server.
@@ -1432,6 +1506,65 @@ impl Cluster {
                 });
                 while self.alerts.len() > RECENT_ALERTS {
                     self.alerts.pop_front();
+                }
+                Ok(())
+            }
+            types::USER_ADDED => {
+                let u =
+                    pb::UserAdded::decode(e.payload.as_slice()).map_err(|_| Refused::Malformed)?;
+                let id: [u8; 16] = u
+                    .user_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refused::Malformed)?;
+                let role = Role::from_wire(u.role).ok_or(Refused::Malformed)?;
+                let passkeys = u
+                    .passkeys
+                    .iter()
+                    .map(|p| WebAuthnCredential::decode(p.as_slice()))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| Refused::Malformed)?;
+                if passkeys.is_empty() || self.users.contains_key(&id) {
+                    return Err(Refused::Malformed);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.users.insert(
+                    id,
+                    User {
+                        id,
+                        name: u.name,
+                        role,
+                        passkeys,
+                        removed: None,
+                    },
+                );
+                Ok(())
+            }
+            types::USER_REMOVED | types::USER_ROLE_CHANGED => {
+                let (id, role) = if e.kind == types::USER_REMOVED {
+                    let r = pb::UserRemoved::decode(e.payload.as_slice())
+                        .map_err(|_| Refused::Malformed)?;
+                    (r.user_id, None)
+                } else {
+                    let r = pb::UserRoleChanged::decode(e.payload.as_slice())
+                        .map_err(|_| Refused::Malformed)?;
+                    (
+                        r.user_id,
+                        Some(Role::from_wire(r.role).ok_or(Refused::Malformed)?),
+                    )
+                };
+                let id: [u8; 16] = id.as_slice().try_into().map_err(|_| Refused::Malformed)?;
+                if !self.users.get(&id).is_some_and(|u| u.removed.is_none()) {
+                    return Err(Refused::Malformed);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                if let Some(u) = self.users.get_mut(&id) {
+                    match role {
+                        Some(r) => u.role = r,
+                        None => u.removed = Some(e.hlc),
+                    }
                 }
                 Ok(())
             }

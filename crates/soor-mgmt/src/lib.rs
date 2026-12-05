@@ -28,7 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soor_core::NodeKey;
 
+mod dash;
 mod html;
+
+pub use dash::Session;
 
 /// The node key file in the data directory.
 pub const NODE_KEY: &str = "node.key";
@@ -61,6 +64,11 @@ pub struct Config {
     /// PEM certificate chain and key; required unless `listen` is loopback.
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// The passkey relying party: the management's domain (e.g.
+    /// `manage.example.com`) and the origin browsers use for it (e.g.
+    /// `https://manage.example.com`). Needed for passkey sign-in.
+    pub rp_id: Option<String>,
+    pub origin: Option<String>,
     #[serde(default)]
     pub cluster: Vec<ClusterConfig>,
 }
@@ -124,6 +132,13 @@ pub struct TokenRecord {
     pub name: String,
     pub hash: String,
     pub created_ms: u64,
+    /// viewer, auditor or admin.
+    #[serde(default = "viewer")]
+    pub role: String,
+}
+
+fn viewer() -> String {
+    "viewer".into()
 }
 
 pub fn tokens(data: &Path) -> Result<Vec<TokenRecord>, Error> {
@@ -158,7 +173,10 @@ fn hash_token(token: &str) -> String {
 }
 
 /// Creates an API token named `name`; returns it (never stored).
-pub fn create_token(data: &Path, name: &str) -> Result<String, Error> {
+pub fn create_token(data: &Path, name: &str, role: &str) -> Result<String, Error> {
+    if !matches!(role, "viewer" | "auditor" | "admin") {
+        return Err(Error("role: viewer, auditor or admin".into()));
+    }
     let mut all = tokens(data)?;
     if all.iter().any(|t| t.name == name) {
         return Err(Error(format!("a token named {name} exists")));
@@ -170,6 +188,7 @@ pub fn create_token(data: &Path, name: &str) -> Result<String, Error> {
         name: name.to_owned(),
         hash: hash_token(&token),
         created_ms: now_ms(),
+        role: role.to_owned(),
     });
     save_tokens(data, &all)?;
     Ok(token)
@@ -194,17 +213,63 @@ pub struct Mgmt {
     pub data: PathBuf,
     pub key: NodeKey,
     pub clusters: Vec<ClusterConfig>,
+    pub rp_id: String,
+    pub origin: String,
+    dash: dash::State,
 }
 
 impl Mgmt {
-    /// Whether `token` is one of the stored ones (read on every request, so
-    /// a revoked token stops working at once).
-    fn authorised(&self, token: &str) -> bool {
+    pub fn new(
+        data: PathBuf,
+        key: NodeKey,
+        clusters: Vec<ClusterConfig>,
+        rp_id: &str,
+        origin: &str,
+    ) -> Self {
+        Self {
+            data,
+            key,
+            clusters,
+            rp_id: rp_id.to_owned(),
+            origin: origin.to_owned(),
+            dash: dash::State::default(),
+        }
+    }
+
+    /// The stored token `token` is, if any (read on every request, so a
+    /// revoked token stops working at once).
+    fn token(&self, token: &str) -> Option<TokenRecord> {
         let h = hash_token(token);
-        tokens(&self.data).is_ok_and(|all| {
-            all.iter()
-                .any(|t| constant_eq(t.hash.as_bytes(), h.as_bytes()))
-        })
+        tokens(&self.data)
+            .ok()?
+            .into_iter()
+            .find(|t| constant_eq(t.hash.as_bytes(), h.as_bytes()))
+    }
+
+    /// The audit log of `cluster` for a signed-in person or a token.
+    pub async fn audit(
+        &self,
+        cluster: &str,
+        proof: Option<soor_proto::v1::SessionProof>,
+        token_name: &str,
+        q: &std::collections::HashMap<String, String>,
+    ) -> Result<Vec<soor_proto::v1::AuditEntry>, Error> {
+        let num = |k: &str| q.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let hexq = |k: &str| {
+            q.get(k)
+                .and_then(|v| hex::decode(v).ok())
+                .unwrap_or_default()
+        };
+        let r = soor_proto::v1::AuditReq {
+            proof,
+            token_name: token_name.to_owned(),
+            from_ms: num("from"),
+            to_ms: num("to"),
+            kind: q.get("kind").cloned().unwrap_or_default(),
+            who: hexq("who"),
+            agent: hexq("agent"),
+        };
+        self.conn(cluster).await?.audit(r).await.map_err(err)
     }
 
     async fn conn(&self, cluster: &str) -> Result<soor_dr::admin_cli::Conn, Error> {
@@ -377,6 +442,19 @@ pub fn view_json(cluster: &str, v: &soor_proto::v1::ViewResp) -> Value {
             "at_ms": x.at_ms,
             "problem": x.problem,
         })).collect::<Vec<_>>(),
+        "alerts": v.alerts.iter().map(|a| json!({
+            "time_ms": a.time_ms,
+            "severity": soor_auth::webhook::severity_name(a.severity),
+            "kind": a.kind,
+            "source": a.source_name,
+            "source_node": hexid(a.source.as_ref()),
+            "summary": a.summary,
+        })).collect::<Vec<_>>(),
+        "users": v.principals.iter().map(|p| json!({
+            "id": hex::encode(&p.id),
+            "name": p.name,
+            "role": p.role,
+        })).collect::<Vec<_>>(),
         "snapshots": v.snapshots.iter().map(|x| json!({
             "snapshot_id": hex::encode(&x.snapshot_id),
             "agent": hexid(x.agent.as_ref()),
@@ -400,7 +478,7 @@ fn reply(code: StatusCode, content_type: &str, body: impl Into<Bytes>) -> Respon
         ("x-content-type-options", "nosniff"),
         (
             "content-security-policy",
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+            "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'",
         ),
         ("x-frame-options", "DENY"),
         ("cache-control", "no-store"),
@@ -421,6 +499,16 @@ fn api_error(code: StatusCode, msg: &str) -> Response<Body> {
 }
 
 /// The token a request carries: `Authorization: Bearer`, or the cookie.
+fn cookie(req: &Request<Incoming>, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    req.headers()
+        .get_all(hyper::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(prefix.as_str()).map(str::to_owned))
+}
+
 fn token_of(req: &Request<Incoming>) -> Option<String> {
     let h = req.headers();
     if let Some(t) = h
@@ -445,10 +533,178 @@ async fn body_of(req: Request<Incoming>) -> Result<Bytes, Response<Body>> {
         .map_err(|_| api_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"))
 }
 
+/// Who is asking: a signed-in person or an API token, and their role.
+enum Caller {
+    Session(Session),
+    Token(TokenRecord),
+}
+
+impl Caller {
+    fn role(&self) -> &str {
+        match self {
+            Self::Session(s) => &s.role,
+            Self::Token(t) => &t.role,
+        }
+    }
+    fn at_least(&self, role: &str) -> bool {
+        let rank = |r: &str| match r {
+            "admin" => 3,
+            "auditor" => 2,
+            "viewer" => 1,
+            _ => 0,
+        };
+        rank(self.role()) >= rank(role)
+    }
+    /// Sessions see only the cluster they signed in to.
+    fn may_see(&self, cluster: &str) -> bool {
+        match self {
+            Self::Session(s) => s.cluster == cluster,
+            Self::Token(_) => true,
+        }
+    }
+}
+
+fn query(req: &Request<Incoming>) -> std::collections::HashMap<String, String> {
+    req.uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_owned(), html::url_decode(v)))
+        .collect()
+}
+
+fn csv(entries: &[soor_proto::v1::AuditEntry]) -> String {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut out = String::from("time_ms,dr,seq,kind,summary,signers,who,agent\n");
+    for e in entries {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            e.time_ms,
+            hexid(e.dr.as_ref()),
+            e.seq,
+            q(&e.kind),
+            q(&e.summary),
+            e.signers
+                .iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+                .join(" "),
+            q(&String::from_utf8(e.who.clone())
+                .ok()
+                .filter(|w| w.starts_with("token:"))
+                .unwrap_or_else(|| hex::encode(&e.who))),
+            hex::encode(&e.agent),
+        ));
+    }
+    out
+}
+
+pub fn audit_json(entries: &[soor_proto::v1::AuditEntry]) -> Value {
+    Value::Array(
+        entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "time_ms": e.time_ms,
+                    "dr": hexid(e.dr.as_ref()),
+                    "seq": e.seq,
+                    "kind": e.kind,
+                    "summary": e.summary,
+                    "signers": e.signers.iter().map(hex::encode).collect::<Vec<_>>(),
+                    "who": String::from_utf8(e.who.clone()).ok().filter(|w| w.starts_with("token:")).unwrap_or_else(|| hex::encode(&e.who)),
+                    "agent": hex::encode(&e.agent),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn set_cookie(mut r: Response<Body>, v: &str) -> Response<Body> {
+    if let Ok(v) = v.parse() {
+        r.headers_mut().append(hyper::header::SET_COOKIE, v);
+    }
+    r
+}
+
+fn redirect(to: &str) -> Response<Body> {
+    let mut r = reply(StatusCode::SEE_OTHER, "text/plain", "");
+    if let Ok(v) = to.parse() {
+        r.headers_mut().insert(hyper::header::LOCATION, v);
+    }
+    r
+}
+
+const HTML: &str = "text/html; charset=utf-8";
+
 /// Answers one request.
 pub async fn handle(m: Arc<Mgmt>, req: Request<Incoming>) -> Response<Body> {
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
+    // Open pages and steps: static script, sign-in, passkey registration.
+    match (&method, path.as_str()) {
+        (&Method::GET, "/static/soor.js") => {
+            return reply(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                html::SCRIPT,
+            );
+        }
+        (&Method::GET, "/signin") => {
+            let names: Vec<String> = m.clusters.iter().map(|c| c.name.clone()).collect();
+            return reply(StatusCode::OK, HTML, html::sign_in(&names));
+        }
+        (&Method::GET, "/register") => return reply(StatusCode::OK, HTML, html::register()),
+        (&Method::POST, "/api/v1/signin/start")
+        | (&Method::POST, "/api/v1/signin/finish")
+        | (&Method::POST, "/api/v1/passkey") => {
+            if m.rp_id.is_empty() || m.origin.is_empty() {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "passkeys need rp_id and origin in mgmt.toml",
+                );
+            }
+            let finish = path.ends_with("finish");
+            let register = path.ends_with("passkey");
+            let body = match body_of(req).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                return api_error(StatusCode::BAD_REQUEST, "the body must be JSON");
+            };
+            if register {
+                return match m.register(&v) {
+                    Ok(v) => json_reply(StatusCode::OK, &v),
+                    Err(e) => api_error(StatusCode::BAD_REQUEST, &e.0),
+                };
+            }
+            if !finish {
+                let cluster = v.get("cluster").and_then(Value::as_str).unwrap_or_default();
+                return match m.sign_in_start(cluster) {
+                    Ok(v) => json_reply(StatusCode::OK, &v),
+                    Err(e) => api_error(StatusCode::BAD_REQUEST, &e.0),
+                };
+            }
+            return match m.sign_in_finish(&v).await {
+                Ok((id, s)) => set_cookie(
+                    json_reply(
+                        StatusCode::OK,
+                        &json!({ "name": s.name, "role": s.role, "cluster": s.cluster }),
+                    ),
+                    &format!("soor_session={id}; HttpOnly; Secure; SameSite=Strict; Path=/"),
+                ),
+                Err(e) => api_error(StatusCode::UNAUTHORIZED, &e.0),
+            };
+        }
+        (&Method::POST, "/signout") => {
+            if let Some(id) = cookie(&req, "soor_session") {
+                m.sign_out(&id);
+            }
+            return set_cookie(redirect("/signin"), "soor_session=; Max-Age=0; Path=/");
+        }
+        _ => {}
+    }
     if method == Method::POST && path == "/login" {
         let Ok(body) = body_of(req).await else {
             return reply(StatusCode::PAYLOAD_TOO_LARGE, "text/plain", "too large");
@@ -459,41 +715,55 @@ pub async fn handle(m: Arc<Mgmt>, req: Request<Incoming>) -> Response<Body> {
             .find_map(|kv| kv.strip_prefix("token="))
             .map(html::url_decode)
             .unwrap_or_default();
-        if !m.authorised(&token) {
-            return reply(
-                StatusCode::UNAUTHORIZED,
-                "text/html; charset=utf-8",
-                html::login("wrong token"),
-            );
+        if m.token(&token).is_none() {
+            return reply(StatusCode::UNAUTHORIZED, HTML, html::login("wrong token"));
         }
-        let mut r = reply(StatusCode::SEE_OTHER, "text/plain", "");
-        for (k, v) in [
-            ("location", "/".to_owned()),
-            (
-                "set-cookie",
-                format!("soor_token={token}; HttpOnly; Secure; SameSite=Strict; Path=/"),
-            ),
-        ] {
-            if let Ok(v) = v.parse() {
-                r.headers_mut().insert(k, v);
-            }
-        }
-        return r;
+        return set_cookie(
+            redirect("/"),
+            &format!("soor_token={token}; HttpOnly; Secure; SameSite=Strict; Path=/"),
+        );
     }
-    let authed = token_of(&req).is_some_and(|t| m.authorised(&t));
+    let caller = if let Some(s) = cookie(&req, "soor_session").and_then(|id| m.session(&id)) {
+        Some(Caller::Session(s))
+    } else {
+        token_of(&req).and_then(|t| m.token(&t)).map(Caller::Token)
+    };
     let api = path.starts_with("/api/");
-    if !authed {
+    let Some(caller) = caller else {
         return if api {
-            api_error(StatusCode::UNAUTHORIZED, "a valid bearer token is required")
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "sign in, or send a valid bearer token",
+            )
+        } else {
+            redirect("/signin")
+        };
+    };
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let cluster_of = |p: &[&str]| -> Option<String> {
+        match p {
+            ["api", "v1", "clusters", name, ..] | ["clusters", name, ..] => {
+                Some((*name).to_owned())
+            }
+            _ => None,
+        }
+    };
+    if let Some(c) = cluster_of(&parts)
+        && !caller.may_see(&c)
+    {
+        return api_error(StatusCode::FORBIDDEN, "signed in to another cluster");
+    }
+    let forbidden = |api: bool| {
+        if api {
+            api_error(StatusCode::FORBIDDEN, "your role does not allow this")
         } else {
             reply(
-                StatusCode::UNAUTHORIZED,
-                "text/html; charset=utf-8",
-                html::login(""),
+                StatusCode::FORBIDDEN,
+                HTML,
+                html::error("your role does not allow this"),
             )
-        };
-    }
-    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+        }
+    };
     match (method, parts.as_slice()) {
         (Method::GET, ["api", "v1", "clusters"]) => json_reply(StatusCode::OK, &m.clusters().await),
         (Method::GET, ["api", "v1", "clusters", name]) => match m.view(name).await {
@@ -501,12 +771,42 @@ pub async fn handle(m: Arc<Mgmt>, req: Request<Incoming>) -> Response<Body> {
             Err(e) => api_error(StatusCode::BAD_GATEWAY, &e.0),
         },
         (Method::GET, ["api", "v1", "clusters", name, "requests"]) => {
+            if !caller.at_least("auditor") {
+                return forbidden(true);
+            }
             match m.requests(name).await {
                 Ok(v) => json_reply(StatusCode::OK, &v),
                 Err(e) => api_error(StatusCode::BAD_GATEWAY, &e.0),
             }
         }
+        (Method::GET, ["api", "v1", "clusters", name, "audit"])
+        | (Method::GET, ["clusters", name, "audit"]) => {
+            if !caller.at_least("auditor") {
+                return forbidden(api);
+            }
+            let q = query(&req);
+            let (proof, token) = match &caller {
+                Caller::Session(s) => (Some(s.proof.clone()), String::new()),
+                Caller::Token(t) => (None, t.name.clone()),
+            };
+            match m.audit(name, proof, &token, &q).await {
+                Ok(entries) if !api => reply(
+                    StatusCode::OK,
+                    HTML,
+                    html::audit(name, &audit_json(&entries)),
+                ),
+                Ok(entries) if q.get("format").map(String::as_str) == Some("csv") => {
+                    reply(StatusCode::OK, "text/csv; charset=utf-8", csv(&entries))
+                }
+                Ok(entries) => json_reply(StatusCode::OK, &audit_json(&entries)),
+                Err(e) if api => api_error(StatusCode::BAD_GATEWAY, &e.0),
+                Err(e) => reply(StatusCode::BAD_GATEWAY, HTML, html::error(&e.0)),
+            }
+        }
         (Method::POST, ["api", "v1", "clusters", name, "submit"]) => {
+            if !caller.at_least("admin") {
+                return forbidden(true);
+            }
             let name = (*name).to_owned();
             let body = match body_of(req).await {
                 Ok(b) => b,
@@ -520,32 +820,55 @@ pub async fn handle(m: Arc<Mgmt>, req: Request<Incoming>) -> Response<Body> {
                 Err(e) => api_error(StatusCode::BAD_REQUEST, &e.0),
             }
         }
+        (Method::POST, ["api", "v1", "clusters", _, "action", step]) => {
+            let Caller::Session(s) = &caller else {
+                return api_error(
+                    StatusCode::FORBIDDEN,
+                    "actions are signed by a signed-in admin's passkey",
+                );
+            };
+            let s = s.clone();
+            let step = (*step).to_owned();
+            let body = match body_of(req).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                return api_error(StatusCode::BAD_REQUEST, "the body must be JSON");
+            };
+            let r = match step.as_str() {
+                "prepare" => m.prepare_action(&s, &v).await,
+                "finish" => m.finish_action(&s, &v).await,
+                _ => Err(Error("no such step".into())),
+            };
+            match r {
+                Ok(v) => json_reply(StatusCode::OK, &v),
+                Err(e) => api_error(StatusCode::BAD_REQUEST, &e.0),
+            }
+        }
         (Method::GET, [""]) => {
             let v = m.clusters().await;
-            reply(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                html::clusters(&v),
-            )
+            reply(StatusCode::OK, HTML, html::clusters(&v))
         }
         (Method::GET, ["clusters", name]) => match m.view(name).await {
-            Ok(v) => reply(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                html::cluster(&v),
-            ),
-            Err(e) => reply(
-                StatusCode::BAD_GATEWAY,
-                "text/html; charset=utf-8",
-                html::error(&e.0),
-            ),
+            Ok(v) => reply(StatusCode::OK, HTML, html::cluster(&v, caller.role())),
+            Err(e) => reply(StatusCode::BAD_GATEWAY, HTML, html::error(&e.0)),
         },
+        (Method::GET, ["clusters", name, "requests"]) => {
+            if !caller.at_least("auditor") {
+                return forbidden(false);
+            }
+            match m.requests(name).await {
+                Ok(v) => reply(
+                    StatusCode::OK,
+                    HTML,
+                    html::requests(name, &v, caller.at_least("admin")),
+                ),
+                Err(e) => reply(StatusCode::BAD_GATEWAY, HTML, html::error(&e.0)),
+            }
+        }
         _ if api => api_error(StatusCode::NOT_FOUND, "no such endpoint"),
-        _ => reply(
-            StatusCode::NOT_FOUND,
-            "text/html; charset=utf-8",
-            html::error("not found"),
-        ),
+        _ => reply(StatusCode::NOT_FOUND, HTML, html::error("not found")),
     }
 }
 
@@ -659,6 +982,9 @@ enum TokenCmd {
         data: PathBuf,
         #[arg(long)]
         name: String,
+        /// viewer, auditor or admin.
+        #[arg(long, default_value = "viewer")]
+        role: String,
     },
     List {
         #[arg(long)]
@@ -704,9 +1030,9 @@ fn command(cmd: Cmd) -> Result<(), Error> {
             );
         }
         Cmd::Token {
-            cmd: TokenCmd::Create { data, name },
+            cmd: TokenCmd::Create { data, name, role },
         } => {
-            let t = create_token(&data, &name)?;
+            let t = create_token(&data, &name, &role)?;
             println!("{t}");
             eprintln!("shown once; store it where the API client keeps secrets");
         }
@@ -741,11 +1067,13 @@ fn command(cmd: Cmd) -> Result<(), Error> {
             rt.block_on(async {
                 let listener = tokio::net::TcpListener::bind(cfg.listen).await.map_err(err)?;
                 tracing::info!(listen = %cfg.listen, tls = tls.is_some(), clusters = cfg.cluster.len(), "serving");
-                let m = Arc::new(Mgmt {
+                let m = Arc::new(Mgmt::new(
                     data,
                     key,
-                    clusters: cfg.cluster,
-                });
+                    cfg.cluster,
+                    cfg.rp_id.as_deref().unwrap_or(""),
+                    cfg.origin.as_deref().unwrap_or(""),
+                ));
                 serve(m, listener, tls, async {
                     let _ = tokio::signal::ctrl_c().await;
                 })

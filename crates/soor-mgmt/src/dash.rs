@@ -1,0 +1,306 @@
+//! Dashboard sessions and passkey actions.
+//!
+//! Sign-in: the browser signs the sign-in challenge with a passkey listed in
+//! the cluster log (a user's or an admin's); the management checks it and
+//! keeps the proof, which DRs re-check before logging reads in a person's
+//! name. Admin actions: the management builds the action, the admin's
+//! passkey signs its challenge in the browser, a DR verifies the signature
+//! before logging the entry. The management never holds a key.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use base64::Engine;
+use prost::Message;
+use serde_json::{Value, json};
+
+use crate::{Error, Mgmt, err};
+
+/// A signed-in person.
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub cluster: String,
+    pub principal: Vec<u8>,
+    pub name: String,
+    pub role: String,
+    pub proof: soor_proto::v1::SessionProof,
+    pub not_after_ms: u64,
+}
+
+/// A prepared admin action waiting for its passkey signature.
+#[derive(Clone, Debug)]
+struct Pending {
+    cluster: String,
+    kind: String,
+    payload: Vec<u8>,
+    principal: Vec<u8>,
+    not_after_ms: u64,
+}
+
+#[derive(Default)]
+pub struct State {
+    sessions: Mutex<HashMap<String, Session>>,
+    /// Sign-in nonces handed out: nonce -> (cluster, not after).
+    sign_ins: Mutex<HashMap<[u8; 16], (String, u64)>>,
+    /// Prepared actions by their action bytes (hex).
+    actions: Mutex<HashMap<String, Pending>>,
+}
+
+pub fn b64url(b: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+}
+
+pub fn unb64url(s: &str) -> Result<Vec<u8>, Error> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s.trim().trim_end_matches('='))
+        .map_err(|_| Error("invalid base64url".into()))
+}
+
+fn field(v: &Value, k: &str) -> String {
+    v.get(k)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn random<const N: usize>() -> Result<[u8; N], Error> {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).map_err(err)?;
+    Ok(b)
+}
+
+fn assertion(v: &Value) -> Result<soor_auth::pb::WebAuthnAssertion, Error> {
+    Ok(soor_auth::pb::WebAuthnAssertion {
+        credential_id: unb64url(&field(v, "credential_id"))?,
+        authenticator_data: unb64url(&field(v, "authenticator_data"))?,
+        client_data_json: unb64url(&field(v, "client_data_json"))?,
+        signature: unb64url(&field(v, "signature"))?,
+    })
+}
+
+impl Mgmt {
+    fn now(&self) -> u64 {
+        crate::now_ms()
+    }
+
+    /// The session a cookie names, if still valid.
+    pub fn session(&self, id: &str) -> Option<Session> {
+        let now = self.now();
+        let mut s = self.dash.sessions.lock().ok()?;
+        s.retain(|_, x| x.not_after_ms > now);
+        s.get(id).cloned()
+    }
+
+    pub fn sign_out(&self, id: &str) {
+        if let Ok(mut s) = self.dash.sessions.lock() {
+            s.remove(id);
+        }
+    }
+
+    /// Starts a sign-in: the challenge the browser's passkey signs.
+    pub fn sign_in_start(&self, cluster: &str) -> Result<Value, Error> {
+        if !self.clusters.iter().any(|c| c.name == cluster) {
+            return Err(Error(format!("no cluster named {cluster}")));
+        }
+        let nonce: [u8; 16] = random()?;
+        let not_after = self.now() + soor_auth::passkey::SESSION_MS;
+        let challenge =
+            soor_auth::passkey::sign_in_challenge(&self.key.node_id(), not_after, &nonce);
+        if let Ok(mut p) = self.dash.sign_ins.lock() {
+            let now = self.now();
+            p.retain(|_, (_, until)| *until > now);
+            p.insert(nonce, (cluster.to_owned(), not_after));
+        }
+        Ok(json!({
+            "nonce": b64url(&nonce),
+            "not_after_ms": not_after,
+            "challenge": b64url(&challenge),
+            "rp_id": self.rp_id,
+        }))
+    }
+
+    /// Finishes a sign-in; returns the new session's cookie value.
+    pub async fn sign_in_finish(&self, body: &Value) -> Result<(String, Session), Error> {
+        let nonce: [u8; 16] = unb64url(&field(body, "nonce"))?
+            .try_into()
+            .map_err(|_| Error("bad nonce".into()))?;
+        let (cluster, not_after) = self
+            .dash
+            .sign_ins
+            .lock()
+            .ok()
+            .and_then(|mut p| p.remove(&nonce))
+            .ok_or_else(|| Error("unknown or used sign-in".into()))?;
+        let a = assertion(body)?;
+        let view = self.conn(&cluster).await?.view().await.map_err(err)?;
+        let who = view
+            .principals
+            .iter()
+            .find(|p| {
+                p.passkeys.iter().any(|k| {
+                    soor_auth::pb::WebAuthnCredential::decode(k.as_slice())
+                        .is_ok_and(|c| c.credential_id == a.credential_id)
+                })
+            })
+            .ok_or_else(|| Error("this passkey belongs to no user of the cluster".into()))?;
+        let creds: Vec<soor_auth::pb::WebAuthnCredential> = who
+            .passkeys
+            .iter()
+            .filter_map(|k| soor_auth::pb::WebAuthnCredential::decode(k.as_slice()).ok())
+            .collect();
+        soor_auth::passkey::verify_sign_in(
+            &creds,
+            &a,
+            &self.key.node_id(),
+            not_after,
+            &nonce,
+            self.now(),
+        )
+        .map_err(|e| Error(format!("sign-in refused: {e}")))?;
+        let session = Session {
+            cluster,
+            principal: who.id.clone(),
+            name: who.name.clone(),
+            role: who.role.clone(),
+            proof: soor_proto::v1::SessionProof {
+                principal: who.id.clone(),
+                nonce: nonce.to_vec(),
+                not_after_ms: not_after,
+                assertion: a.encode_to_vec(),
+            },
+            not_after_ms: not_after,
+        };
+        let id = hex::encode(random::<32>()?);
+        if let Ok(mut s) = self.dash.sessions.lock() {
+            s.insert(id.clone(), session.clone());
+        }
+        Ok((id, session))
+    }
+
+    /// A passkey registration from the browser, as the line admins add.
+    pub fn register(&self, body: &Value) -> Result<Value, Error> {
+        let cred = soor_auth::passkey::from_registration(
+            &unb64url(&field(body, "attestation_object"))?,
+            &unb64url(&field(body, "client_data_json"))?,
+            &self.rp_id,
+            &self.origin,
+        )
+        .map_err(err)?;
+        Ok(json!({ "passkey": soor_auth::passkey::encode_credential(&cred) }))
+    }
+
+    /// Builds an admin action for a signed-in admin: the entry, the action
+    /// and its challenge, and the admin's passkeys to sign with.
+    pub async fn prepare_action(&self, s: &Session, body: &Value) -> Result<Value, Error> {
+        use soor_dr::admin_cli as cli;
+        use soor_log::entry::types;
+        if s.role != "admin" {
+            return Err(Error("only admins sign actions".into()));
+        }
+        let req_id = || -> Result<[u8; 16], Error> {
+            let mut id = [0u8; 16];
+            hex::decode_to_slice(field(body, "request_id"), &mut id)
+                .map_err(|_| Error("request_id: 32 hex characters".into()))?;
+            Ok(id)
+        };
+        let (kind, payload) = match field(body, "action").as_str() {
+            "approve" => (types::REQUEST_APPROVED, cli::approve(&req_id()?)),
+            "cancel" => (
+                types::REQUEST_CANCELLED,
+                cli::cancel(&req_id()?, &field(body, "reason")),
+            ),
+            "object" => (
+                types::REQUEST_OBJECTED,
+                cli::object(&req_id()?, &field(body, "reason")),
+            ),
+            "raw" => {
+                let kind = field(body, "entry_type");
+                let payload = crate::unb64(&field(body, "payload"))?;
+                let k = match kind.as_str() {
+                    types::AGENT_APPROVED => types::AGENT_APPROVED,
+                    types::AGENT_REVOKED => types::AGENT_REVOKED,
+                    types::AGENT_RETIRED => types::AGENT_RETIRED,
+                    types::SETTING_CHANGED => types::SETTING_CHANGED,
+                    types::REQUEST_CREATED => types::REQUEST_CREATED,
+                    _ => return Err(Error(format!("{kind} cannot be signed from the dashboard"))),
+                };
+                (k, payload)
+            }
+            other => return Err(Error(format!("unknown action {other}"))),
+        };
+        let requester: [u8; 32] = s
+            .principal
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error("not an admin".into()))?;
+        let a = soor_auth::action::Action::new(
+            kind,
+            Vec::new(),
+            &payload,
+            requester,
+            self.now(),
+            10 * 60_000,
+        )
+        .map_err(err)?;
+        let bytes = a.encode();
+        let view = self.conn(&s.cluster).await?.view().await.map_err(err)?;
+        let allow: Vec<String> = view
+            .principals
+            .iter()
+            .filter(|p| p.id == s.principal)
+            .flat_map(|p| p.passkeys.iter())
+            .filter_map(|k| soor_auth::pb::WebAuthnCredential::decode(k.as_slice()).ok())
+            .map(|c| b64url(&c.credential_id))
+            .collect();
+        if let Ok(mut m) = self.dash.actions.lock() {
+            let now = self.now();
+            m.retain(|_, p| p.not_after_ms > now);
+            m.insert(
+                hex::encode(&bytes),
+                Pending {
+                    cluster: s.cluster.clone(),
+                    kind: kind.to_owned(),
+                    payload,
+                    principal: s.principal.clone(),
+                    not_after_ms: a.not_after_ms,
+                },
+            );
+        }
+        Ok(json!({
+            "action": b64url(&bytes),
+            "challenge": b64url(&a.challenge()),
+            "summary": cli::describe(kind, &self.dash.actions.lock().ok().and_then(|m| m.get(&hex::encode(&bytes)).map(|p| p.payload.clone())).unwrap_or_default()),
+            "allow": allow,
+            "rp_id": self.rp_id,
+        }))
+    }
+
+    /// Submits a prepared action with the passkey's assertion.
+    pub async fn finish_action(&self, s: &Session, body: &Value) -> Result<Value, Error> {
+        let action = unb64url(&field(body, "action"))?;
+        let p = self
+            .dash
+            .actions
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&hex::encode(&action)))
+            .ok_or_else(|| Error("unknown or expired action".into()))?;
+        if p.principal != s.principal || p.cluster != s.cluster {
+            return Err(Error("prepared for someone else".into()));
+        }
+        let signed = soor_auth::pb::AdminAssertion {
+            action,
+            signer: Some(soor_auth::pb::admin_assertion::Signer::Webauthn(assertion(
+                body,
+            )?)),
+        }
+        .encode_to_vec();
+        let seq = self
+            .conn(&p.cluster)
+            .await?
+            .submit(&p.kind, p.payload, vec![signed], "", "")
+            .await
+            .map_err(err)?;
+        Ok(json!({ "seq": seq }))
+    }
+}

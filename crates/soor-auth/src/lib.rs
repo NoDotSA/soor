@@ -8,6 +8,7 @@ pub mod keyfile;
 #[cfg(target_os = "linux")]
 pub mod ktls;
 pub mod licence;
+pub mod passkey;
 pub mod recovery;
 pub mod release;
 pub mod ringfile;

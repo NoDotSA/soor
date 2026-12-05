@@ -339,3 +339,42 @@ message AlertRaised {
   bool cluster_wide = 8;            // sent once, by the lowest healthy DR
   bool delivered = 9;               // already delivered (by an agent offline): kept, not sent
 }
+
+// A dashboard user (admin-signed): a viewer or auditor who signs in with a
+// passkey. Admins (AdminAdded) sign in with their own passkeys.
+message UserAdded {
+  bytes user_id = 1;                // 16 random bytes
+  string name = 2;
+  uint32 role = 3;                  // 1 viewer, 2 auditor
+  repeated bytes passkeys = 4;      // encoded WebAuthnCredential
+}
+message UserRemoved {
+  bytes user_id = 1;
+  string reason = 2;
+}
+message UserRoleChanged {
+  bytes user_id = 1;
+  uint32 role = 2;
+}
+
+// Read events, written by the DR that served the read (for the audit log).
+// `who` is a user ID (16), an admin ID (32), or "token:<name>" bytes for a
+// management API token (vouched for by the management only).
+message CatalogueBrowsed {
+  bytes who = 1;
+  NodeId agent = 2;
+  bytes snapshot_id = 3;
+}
+message RestoreStarted {
+  bytes who = 1;
+  NodeId agent = 2;
+  bytes snapshot_id = 3;
+  string target = 4;
+}
+message AuditExported {
+  bytes who = 1;
+  NodeId via = 2;                   // the management that asked
+  uint64 from_ms = 3;
+  uint64 to_ms = 4;
+  uint32 entries = 5;
+}

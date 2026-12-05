@@ -53,6 +53,20 @@ impl Conn {
         })
     }
 
+    /// The audit log (see `Audit`).
+    pub async fn audit(
+        &mut self,
+        r: soor_proto::v1::AuditReq,
+    ) -> Result<Vec<soor_proto::v1::AuditEntry>, Error> {
+        Ok(self
+            .client
+            .audit(r)
+            .await
+            .map_err(|s| Error::Peer("DR".into(), s.message().to_owned()))?
+            .into_inner()
+            .entries)
+    }
+
     /// The cluster's state (for approved management servers).
     pub async fn view(&mut self) -> Result<soor_proto::v1::ViewResp, Error> {
         Ok(self
@@ -470,11 +484,70 @@ pub fn admins_initialized(first: &SigningKey, name: &str, recovery: &SigningKey)
 
 /// Adds an admin by its public key.
 pub fn admin_added(public_key: &[u8; 32], name: &str) -> Vec<u8> {
+    admin_with_passkeys(Some(public_key), &[], name)
+}
+
+/// An admin with an admin key and/or passkeys (`soor_auth::passkey`
+/// credentials). A passkey-only admin's ID is BLAKE3 of
+/// "soor v1 passkey admin" and its first credential ID. Adding an existing
+/// admin again replaces its passkeys.
+pub fn admin_with_passkeys(
+    public_key: Option<&[u8; 32]>,
+    passkeys: &[soor_auth::pb::WebAuthnCredential],
+    name: &str,
+) -> Vec<u8> {
+    let id = match public_key {
+        Some(pk) => admin_id(pk),
+        None => {
+            let mut h = blake3::Hasher::new();
+            h.update(b"soor v1 passkey admin");
+            if let Some(p) = passkeys.first() {
+                h.update(&p.credential_id);
+            }
+            *h.finalize().as_bytes()
+        }
+    };
     pb::AdminAdded {
-        admin_id: admin_id(public_key).to_vec(),
-        public_key: public_key.to_vec(),
-        passkeys: Vec::new(),
+        admin_id: id.to_vec(),
+        public_key: public_key.map(|k| k.to_vec()).unwrap_or_default(),
+        passkeys: passkeys.iter().map(Message::encode_to_vec).collect(),
         name: name.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+/// A dashboard user with a new random ID; returns (ID, payload).
+pub fn user_added(
+    name: &str,
+    role: u32,
+    passkeys: &[soor_auth::pb::WebAuthnCredential],
+) -> Result<([u8; 16], Vec<u8>), Error> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::Cluster("random source failed"))?;
+    Ok((
+        id,
+        pb::UserAdded {
+            user_id: id.to_vec(),
+            name: name.to_owned(),
+            role,
+            passkeys: passkeys.iter().map(Message::encode_to_vec).collect(),
+        }
+        .encode_to_vec(),
+    ))
+}
+
+pub fn user_removed(id: &[u8; 16], reason: &str) -> Vec<u8> {
+    pb::UserRemoved {
+        user_id: id.to_vec(),
+        reason: reason.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub fn user_role_changed(id: &[u8; 16], role: u32) -> Vec<u8> {
+    pb::UserRoleChanged {
+        user_id: id.to_vec(),
+        role,
     }
     .encode_to_vec()
 }
@@ -505,6 +578,10 @@ pub fn recovery_rotated(public_key: &[u8; 32]) -> Vec<u8> {
 /// What an entry does, in words, shown before signing it.
 pub fn describe(kind: &str, payload: &[u8]) -> String {
     let short = |b: &[u8]| hex::encode(b.get(..8).unwrap_or(b));
+    let who = |b: &[u8]| match std::str::from_utf8(b) {
+        Ok(s) if s.starts_with("token:") => s.to_owned(),
+        _ => short(b),
+    };
     let node =
         |n: Option<&soor_core::catalogue::pb::NodeId>| n.map_or_else(String::new, |n| short(&n.id));
     match kind {
@@ -684,6 +761,34 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
         types::REQUEST_OBJECTED => pb::RequestObjected::decode(payload).map_or_else(
             |_| "malformed".into(),
             |r| format!("object to request {}: {}", hex::encode(&r.request_id), r.note),
+        ),
+        types::USER_ADDED => pb::UserAdded::decode(payload).map_or_else(
+            |_| "add a user (unreadable)".into(),
+            |u| format!("add {} user {} ({})", if u.role == 2 { "auditor" } else { "viewer" }, u.name, short(&u.user_id)),
+        ),
+        types::USER_REMOVED => pb::UserRemoved::decode(payload).map_or_else(
+            |_| "remove a user (unreadable)".into(),
+            |u| format!("REMOVE user {}", short(&u.user_id)),
+        ),
+        types::USER_ROLE_CHANGED => pb::UserRoleChanged::decode(payload).map_or_else(
+            |_| "change a user's role (unreadable)".into(),
+            |u| format!("make user {} {}", short(&u.user_id), if u.role == 2 { "an auditor" } else { "a viewer" }),
+        ),
+        types::CATALOGUE_BROWSED => pb::CatalogueBrowsed::decode(payload).map_or_else(
+            |_| "catalogue browsed".into(),
+            |r| format!("{} browsed the files of {}", who(&r.who), node(r.agent.as_ref())),
+        ),
+        types::RESTORE_STARTED => pb::RestoreStarted::decode(payload).map_or_else(
+            |_| "restore started".into(),
+            |r| format!("{} restored {} of {} to {}", who(&r.who), short(&r.snapshot_id), node(r.agent.as_ref()), r.target),
+        ),
+        types::AUDIT_EXPORTED => pb::AuditExported::decode(payload).map_or_else(
+            |_| "audit log exported".into(),
+            |r| format!("{} exported {} audit entries", who(&r.who), r.entries),
+        ),
+        types::ALERT_RAISED => pb::AlertRaised::decode(payload).map_or_else(
+            |_| "alert".into(),
+            |a| format!("alert ({}): {}", soor_auth::webhook::severity_name(a.severity), a.summary),
         ),
         types::ALERT_TARGET_CHANGED => pb::AlertTargetChanged::decode(payload).map_or_else(
             |_| "change an alert target (unreadable)".into(),

@@ -21,7 +21,10 @@ use tonic::{Request, Response, Status};
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 31] = [
+const SUBMITTABLE: [&str; 34] = [
+    types::USER_ADDED,
+    types::USER_REMOVED,
+    types::USER_ROLE_CHANGED,
     types::ALERT_TARGET_CHANGED,
     types::MANAGEMENT_APPROVED,
     types::MANAGEMENT_REVOKED,
@@ -278,7 +281,44 @@ impl Control for Dr {
                 .get(types::settings::UPDATE_VERSION)
                 .cloned()
                 .unwrap_or_default(),
+            alerts: c
+                .alerts
+                .iter()
+                .rev()
+                .take(200)
+                .map(|a| soor_proto::v1::AlertView {
+                    time_ms: a.at.wall_ms,
+                    severity: a.severity,
+                    kind: a.kind.clone(),
+                    source_name: a.source_name.clone(),
+                    source: Some(id(&a.source)),
+                    summary: a.summary.clone(),
+                })
+                .collect(),
+            principals: c
+                .principals()
+                .into_iter()
+                .map(|p| soor_proto::v1::PrincipalView {
+                    id: p.id,
+                    name: p.name,
+                    role: p.role.name().into(),
+                    passkeys: p
+                        .passkeys
+                        .iter()
+                        .map(prost::Message::encode_to_vec)
+                        .collect(),
+                })
+                .collect(),
         }))
+    }
+
+    async fn audit(
+        &self,
+        req: Request<soor_proto::v1::AuditReq>,
+    ) -> Result<Response<soor_proto::v1::AuditResp>, Status> {
+        let who = crate::peer::caller_id(&req)?;
+        let entries = self.audit(who, req.into_inner()).await?;
+        Ok(Response::new(soor_proto::v1::AuditResp { entries }))
     }
 
     async fn put_update(
