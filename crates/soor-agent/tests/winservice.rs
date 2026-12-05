@@ -333,8 +333,8 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
     ] {
         let got = soor_agent::secattr::security_descriptor(&restored);
         assert_eq!(
-            hex::encode(&got),
-            hex::encode(original),
+            hex::encode(same_but_auto_inherit(&got)),
+            hex::encode(same_but_auto_inherit(original)),
             "{}: permissions as they were",
             restored.display()
         );
@@ -376,6 +376,20 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
         "see the service log above"
     );
     println!("ALL CHECKS PASSED");
+}
+
+/// A self-relative descriptor without the auto-inheritance control bits
+/// (Windows sets them itself; they are not copied by setting a
+/// descriptor).
+fn same_but_auto_inherit(sd: &[u8]) -> Vec<u8> {
+    let mut v = sd.to_vec();
+    // The control word's high byte (little-endian, bytes 2 and 3).
+    if let Some(c) = v.get_mut(3) {
+        // SE_DACL_AUTO_INHERIT_REQ, SE_SACL_AUTO_INHERIT_REQ,
+        // SE_DACL_AUTO_INHERITED, SE_SACL_AUTO_INHERITED.
+        *c &= !0x0f;
+    }
+    v
 }
 
 /// A file's bytes read with the backup right (the test runs as an
