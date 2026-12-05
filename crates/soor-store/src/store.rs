@@ -447,6 +447,7 @@ mod index_snapshot;
 mod legal;
 mod log;
 mod rebuild;
+mod rekey;
 mod repair;
 mod replica;
 mod retention;
@@ -458,6 +459,7 @@ pub use index_snapshot::{IndexSnapshotReport, RestoreReport};
 pub use legal::LegalReport;
 pub use log::PeerEntry;
 pub use rebuild::{RebuildReport, SweepReport};
+pub use rekey::{REKEY_STAGED_MS, RekeyInput, StagedRekey, list_hash};
 pub use replica::{Announced, announced};
 pub use retention::{
     Candidate as RetentionCandidate, LOG_MARGIN_MS, PendingShrink, kept_snapshots,
@@ -501,6 +503,7 @@ impl Store {
             for t in [PINS, STAGED, MANIFESTS] {
                 tx.open_table(t)?;
             }
+            Self::open_rekey_tables(&tx)?;
             let state = {
                 let meta = tx.open_table(META)?;
                 meta.get(META_CLOCK)?

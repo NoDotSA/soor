@@ -30,6 +30,7 @@ pub mod types {
     pub const RETENTION_SHRINK_APPROVED: &str = "RetentionShrinkApproved";
     pub const QUORUM_MODE_CHANGED: &str = "QuorumModeChanged";
     pub const LEGAL_DELETION: &str = "LegalDeletion";
+    pub const SNAPSHOT_REKEYED: &str = "SnapshotRekeyed";
     pub const LICENCE_INSTALLED: &str = "LicenceInstalled";
     pub const LICENCE_RELEASED: &str = "LicenceReleased";
     pub const ROOT_CA_SET: &str = "RootCaSet";
@@ -108,6 +109,7 @@ pub mod types {
                 | RETENTION_SHRINK_APPROVED
                 | QUORUM_MODE_CHANGED
                 | LEGAL_DELETION
+                | SNAPSHOT_REKEYED
                 | LICENCE_INSTALLED
                 | LICENCE_RELEASED
                 | ROOT_CA_SET

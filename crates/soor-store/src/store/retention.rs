@@ -251,6 +251,9 @@ impl Store {
                 m.retain_in(prefix_range(id), |_, _| false)?;
             }
         }
+        for id in &drop {
+            Self::drop_rekey_rows(&tx, id)?;
+        }
         tx.commit()?;
         for id in &drop {
             let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
@@ -327,6 +330,9 @@ impl Store {
                 t.remove(id)?;
                 m.retain_in(prefix_range(id), |_, _| false)?;
             }
+        }
+        for id in &held {
+            Self::drop_rekey_rows(&tx, id)?;
         }
         tx.commit()?;
         for id in &held {

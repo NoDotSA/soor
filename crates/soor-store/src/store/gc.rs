@@ -125,7 +125,13 @@ impl Store {
             for k in &index_chunks {
                 marks.insert(k, ())?;
             }
-            for table in [MANIFESTS, PINS, STAGED] {
+            for table in [
+                MANIFESTS,
+                PINS,
+                STAGED,
+                super::rekey::REKEY_STAGED,
+                super::rekey::KEPT,
+            ] {
                 let t = tx.open_table(table)?;
                 for row in t.iter()? {
                     let key = row?.0.value();

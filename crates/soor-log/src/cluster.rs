@@ -69,6 +69,19 @@ pub struct Verified {
     pub problem: String,
 }
 
+/// A snapshot's re-sealed copies, as an admin swapped them in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rekey {
+    pub root: soor_core::ChunkPtr,
+    pub snapshot_record: soor_core::ChunkPtr,
+    pub manifest_hash: [u8; 32],
+    pub manifest_chunks: u64,
+    pub key_id: u32,
+    /// The DR holding the staged chunk list.
+    pub staged_on: [u8; 32],
+    pub at: Hlc,
+}
+
 /// The cluster as the control entries describe it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cluster {
@@ -107,6 +120,8 @@ pub struct Cluster {
     pub immutable_off: BTreeMap<[u8; 32], Hlc>,
     /// Legal deletions: snapshot, when it takes effect, its reference.
     pub legal: BTreeMap<[u8; 16], (u64, String)>,
+    /// Snapshots swapped to re-sealed copies (the latest swap of each).
+    pub rekeys: BTreeMap<[u8; 16], Rekey>,
     /// When each legally deleted snapshot was asked for (for the cap).
     legal_times: Vec<u64>,
     /// The licence in force, if one was installed.
@@ -1313,6 +1328,31 @@ impl Cluster {
                 self.recovery_key = Some(pk);
                 Ok(())
             }
+            types::SNAPSHOT_REKEYED => {
+                let r = pb::SnapshotRekeyed::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let id = Self::request_id(&r.snapshot_id)?;
+                let ptr = |p: Option<&soor_core::catalogue::pb::ChunkPtr>| {
+                    p.and_then(|p| soor_core::ChunkPtr::try_from(p).ok())
+                        .ok_or(Refused::Malformed)
+                };
+                let rekey = Rekey {
+                    root: ptr(r.root.as_ref())?,
+                    snapshot_record: ptr(r.snapshot_record.as_ref())?,
+                    manifest_hash: key32(&r.manifest_hash)?,
+                    manifest_chunks: r.manifest_chunks,
+                    key_id: r.key_id,
+                    staged_on: key32(&r.staged_on)?,
+                    at: e.hlc,
+                };
+                if rekey.manifest_chunks == 0 || rekey.key_id == 0 {
+                    return Err(Refused::Malformed);
+                }
+                let used = self.authorised(e, By::Admin)?.1;
+                self.record(Some(used));
+                self.rekeys.insert(id, rekey);
+                Ok(())
+            }
             types::LEGAL_DELETION => {
                 let l = pb::LegalDeletion::decode(e.payload.as_slice())
                     .map_err(|_| Refused::Malformed)?;
@@ -1793,6 +1833,7 @@ impl Cluster {
             | types::RECOVERY_KEY_ROTATED
             | types::QUORUM_MODE_CHANGED
             | types::LEGAL_DELETION
+            | types::SNAPSHOT_REKEYED
             | types::LICENCE_RELEASED
             | types::KEY_RING_UPDATED => true,
             // Replacing the root re-keys the whole cluster; setting the

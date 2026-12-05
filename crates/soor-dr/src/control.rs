@@ -43,6 +43,7 @@ const SUBMITTABLE: [&str; 35] = [
     types::LICENCE_INSTALLED,
     types::LICENCE_RELEASED,
     types::LEGAL_DELETION,
+    types::SNAPSHOT_REKEYED,
     types::REQUEST_CREATED,
     types::REQUEST_APPROVED,
     types::REQUEST_CANCELLED,

@@ -25,17 +25,29 @@ impl Store {
     /// Carries out a legal deletion of one snapshot on this DR.
     pub fn legal_delete(&mut self, snapshot: &[u8; 16], now_ms: u64) -> Result<LegalReport, Error> {
         let mut report = LegalReport::default();
-        let Some(chunks) = self.manifest(snapshot)? else {
+        let Some(mut chunks) = self.manifest(snapshot)? else {
             return Ok(report);
         };
+        // Copies kept after a swap to re-sealed ones, or staged for one.
+        chunks.extend(self.rekey_copies(snapshot)?);
         // Everything else still referenced.
         let mut other: HashSet<[u8; 64]> = HashSet::new();
         {
             let tx = self.db.begin_read()?;
-            for (i, table) in [MANIFESTS, PINS, STAGED].into_iter().enumerate() {
+            let mine = [true, false, false, true, true];
+            for (i, table) in [
+                MANIFESTS,
+                PINS,
+                STAGED,
+                super::rekey::REKEY_STAGED,
+                super::rekey::KEPT,
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 for r in tx.open_table(table)?.iter()? {
                     let k = r?.0.value();
-                    if i == 0 && k[..16] == snapshot[..] {
+                    if mine.get(i) == Some(&true) && k[..16] == snapshot[..] {
                         continue;
                     }
                     let mut c = [0u8; 64];
@@ -50,6 +62,7 @@ impl Store {
             tx.open_table(SNAPSHOTS)?.remove(snapshot)?;
             tx.open_table(MANIFESTS)?
                 .retain_in(prefix_range(snapshot), |_, _| false)?;
+            Self::drop_rekey_rows(&tx, snapshot)?;
             let mut t = tx.open_table(CHUNKS)?;
             for c in &chunks {
                 let key = c.key();

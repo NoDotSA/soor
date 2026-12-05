@@ -82,6 +82,22 @@ message LegalDeletion {
   string reason = 3;
 }
 
+// An admin swaps a snapshot to copies re-sealed under the current key
+// (after a key leak): a trusted agent rebuilt its catalogue and staged the
+// new chunk list on `staged_on`. Each DR holding the snapshot takes the list
+// from a DR that already swapped (the staging DR first), checks it against
+// this entry, pulls what it lacks, and swaps root, record and chunk list.
+// The snapshot keeps its ID, agent, time, series and retention.
+message SnapshotRekeyed {
+  bytes snapshot_id = 1;
+  ChunkPtr root = 2;               // the record for a database log segment
+  ChunkPtr snapshot_record = 3;
+  bytes manifest_hash = 4;         // BLAKE3 of the sorted 64-byte chunk keys
+  uint64 manifest_chunks = 5;
+  uint32 key_id = 6;               // the key it was re-sealed with
+  bytes staged_on = 7;             // the DR holding the staged list
+}
+
 // A licence file installed by an admin (the vendor-signed bytes as is).
 message LicenceInstalled { bytes licence_file = 1; }
 // The cluster gives up its licence, to move it to another cluster; the
