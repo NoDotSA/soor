@@ -108,6 +108,19 @@ pub struct Dr {
     pub(crate) grants: crate::read::Grants,
     /// When each lasting health condition was last alerted.
     pub(crate) health: Arc<Mutex<HashMap<&'static str, u64>>>,
+    /// How far each running requested restore is, as its machine last
+    /// reported here (memory only).
+    pub(crate) restore_progress: Arc<Mutex<HashMap<[u8; 16], RestoreProgress>>>,
+}
+
+/// A running restore's last reported progress.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RestoreProgress {
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub at_ms: u64,
 }
 
 /// How long a restore hold lasts; agents renew it while they restore.
@@ -172,6 +185,7 @@ impl Dr {
             reached: Arc::new(Mutex::new(HashMap::new())),
             grants: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(HashMap::new())),
+            restore_progress: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1252,6 +1266,11 @@ impl Backup for Dr {
             .with_store(|s, _| s.cluster().map_err(store_status))
             .await?;
         let now = self.now_ms();
+        let formats = c
+            .settings
+            .get(soor_log::entry::types::settings::FORMATS)
+            .cloned()
+            .unwrap_or_default();
         Ok(Response::new(
             match crate::update::due(
                 &c,
@@ -1271,9 +1290,11 @@ impl Backup for Dr {
                     size: p.size,
                     signature: p.signature.clone(),
                     waiting_for: String::new(),
+                    formats,
                 },
                 Err(why) => soor_proto::v1::UpdateCheckResp {
                     waiting_for: why,
+                    formats,
                     ..Default::default()
                 },
             },
@@ -1339,6 +1360,30 @@ impl Backup for Dr {
             .filter(|j| j.agent == agent)
             .cloned()
             .ok_or_else(|| Status::not_found("no such restore for this machine"))?;
+        use soor_log::cluster::RestoreState;
+        if r.finished {
+            if let Ok(mut m) = self.restore_progress.lock() {
+                m.remove(&id);
+            }
+        } else if job.state != RestoreState::Requested {
+            // Already started (or over): progress only, never logged.
+            if job.state == RestoreState::Running
+                && r.files_total > 0
+                && let Ok(mut m) = self.restore_progress.lock()
+            {
+                m.insert(
+                    id,
+                    RestoreProgress {
+                        files_done: r.files_done.min(r.files_total),
+                        files_total: r.files_total,
+                        bytes_done: r.bytes_done.min(r.bytes_total),
+                        bytes_total: r.bytes_total,
+                        at_ms: (self.now)(),
+                    },
+                );
+            }
+            return Ok(Response::new(Ack {}));
+        }
         let (kind, p) = if r.finished {
             (
                 soor_log::entry::types::RESTORE_FINISHED,

@@ -244,7 +244,25 @@ fn a_staged_update_installs_only_when_signed_and_newer() {
         Ok(Some("2.0.0".into()))
     );
     assert_eq!(std::fs::read(&exe).unwrap(), b"new");
-    release::rollback(&exe).unwrap();
+    release::rollback(&exe, "").unwrap();
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    assert!(
+        release::rollback(&exe, "").is_err(),
+        "nothing kept to put back"
+    );
+
+    // Once new formats are switched on, the previous release stays out.
+    release::note_formats(&staged, "v2-catalogue").unwrap();
+    release::stage(&staged, "soor", b"new", &signed("2.0.0", b"new")).unwrap();
+    assert_eq!(
+        release::install_staged(&staged, "soor", &exe, "1.0.0"),
+        Ok(Some("2.0.0".into()))
+    );
+    assert!(release::may_roll_back(&exe, "v2-catalogue").is_ok());
+    let e = release::rollback(&exe, "v2-catalogue,v3-log").unwrap_err();
+    assert!(e.contains("new formats were switched on"), "{e}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+    release::rollback(&exe, "v2-catalogue").unwrap();
     assert_eq!(std::fs::read(&exe).unwrap(), b"old");
     assert!(
         release::newer("1.10.0", "1.9.9")

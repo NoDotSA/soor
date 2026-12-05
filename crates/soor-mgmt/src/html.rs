@@ -218,6 +218,7 @@ pub fn cluster(v: &Value, role: &str) -> String {
             ("snapshot_id", "Snapshot"),
             ("target", "Into"),
             ("state", "State"),
+            ("progress", "Progress"),
             ("restored", "Restored"),
             ("failed", "Failed"),
         ],

@@ -282,43 +282,7 @@ impl Control for Dr {
                 .get(types::settings::UPDATE_VERSION)
                 .cloned()
                 .unwrap_or_default(),
-            restores: {
-                use soor_log::cluster::RestoreState;
-                let mut v: Vec<_> = c
-                    .restores
-                    .values()
-                    .map(|j| {
-                        let (state, restored, failed, message) = match &j.state {
-                            RestoreState::Requested => ("requested", 0, 0, String::new()),
-                            RestoreState::Running => ("running", 0, 0, String::new()),
-                            RestoreState::Finished {
-                                ok,
-                                restored,
-                                failed,
-                                message,
-                            } => (
-                                if *ok { "done" } else { "failed" },
-                                *restored,
-                                *failed,
-                                message.clone(),
-                            ),
-                        };
-                        soor_proto::v1::RestoreView {
-                            request_id: j.id.to_vec(),
-                            agent: Some(id(&j.agent)),
-                            snapshot_id: j.snapshot_id.clone(),
-                            target: j.target.clone(),
-                            state: state.into(),
-                            restored,
-                            failed,
-                            message: message.chars().take(500).collect(),
-                            requested_ms: j.requested.wall_ms,
-                        }
-                    })
-                    .collect();
-                v.sort_by_key(|r| std::cmp::Reverse(r.requested_ms));
-                v
-            },
+            restores: self.restore_views(&c),
             alerts: c
                 .alerts
                 .iter()
@@ -472,5 +436,65 @@ impl Control for Dr {
             .collect();
         requests.sort_by_key(|r| std::cmp::Reverse(r.deadline_ms));
         Ok(Response::new(RequestsResp { requests }))
+    }
+}
+
+impl Dr {
+    /// Requested restores, newest first, with the progress last reported
+    /// here for those running.
+    pub fn restore_views(
+        &self,
+        c: &soor_log::cluster::Cluster,
+    ) -> Vec<soor_proto::v1::RestoreView> {
+        let id = |n: &[u8; 32]| soor_core::catalogue::pb::NodeId { id: n.to_vec() };
+        use soor_log::cluster::RestoreState;
+        let progress = self
+            .restore_progress
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let mut v: Vec<_> = c
+            .restores
+            .values()
+            .map(|j| {
+                let (state, restored, failed, message) = match &j.state {
+                    RestoreState::Requested => ("requested", 0, 0, String::new()),
+                    RestoreState::Running => ("running", 0, 0, String::new()),
+                    RestoreState::Finished {
+                        ok,
+                        restored,
+                        failed,
+                        message,
+                    } => (
+                        if *ok { "done" } else { "failed" },
+                        *restored,
+                        *failed,
+                        message.clone(),
+                    ),
+                };
+                let p = match j.state {
+                    RestoreState::Running => progress.get(&j.id).copied().unwrap_or_default(),
+                    _ => crate::service::RestoreProgress::default(),
+                };
+                soor_proto::v1::RestoreView {
+                    request_id: j.id.to_vec(),
+                    agent: Some(id(&j.agent)),
+                    snapshot_id: j.snapshot_id.clone(),
+                    target: j.target.clone(),
+                    state: state.into(),
+                    restored,
+                    failed,
+                    message: message.chars().take(500).collect(),
+                    requested_ms: j.requested.wall_ms,
+                    files_done: p.files_done,
+                    files_total: p.files_total,
+                    bytes_done: p.bytes_done,
+                    bytes_total: p.bytes_total,
+                    progress_ms: p.at_ms,
+                }
+            })
+            .collect();
+        v.sort_by_key(|r| std::cmp::Reverse(r.requested_ms));
+        v
     }
 }

@@ -444,6 +444,35 @@ fn hexid(n: Option<&soor_core::catalogue::pb::NodeId>) -> String {
 }
 
 /// The view as JSON: no file names or keys ever reach the management.
+/// "3 / 10 files, 1.2 GiB / 4.0 GiB" for a running restore that reported.
+fn progress_text(r: &soor_proto::v1::RestoreView) -> String {
+    if r.files_total == 0 {
+        return String::new();
+    }
+    format!(
+        "{} / {} files, {} / {}",
+        r.files_done,
+        r.files_total,
+        size_text(r.bytes_done),
+        size_text(r.bytes_total)
+    )
+}
+
+fn size_text(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS.get(u).unwrap_or(&"TiB"))
+    }
+}
+
 pub fn view_json(cluster: &str, v: &soor_proto::v1::ViewResp) -> Value {
     let s = v.status.clone().unwrap_or_default();
     json!({
@@ -511,6 +540,12 @@ pub fn view_json(cluster: &str, v: &soor_proto::v1::ViewResp) -> Value {
             "restored": r.restored,
             "failed": r.failed,
             "message": r.message,
+            "files_done": r.files_done,
+            "files_total": r.files_total,
+            "bytes_done": r.bytes_done,
+            "bytes_total": r.bytes_total,
+            "progress_ms": r.progress_ms,
+            "progress": progress_text(r),
         })).collect::<Vec<_>>(),
         "users": v.principals.iter().map(|p| json!({
             "id": hex::encode(&p.id),
@@ -1149,4 +1184,20 @@ fn command(cmd: Cmd) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn progress_reads_as_files_and_sizes() {
+        let mut r = soor_proto::v1::RestoreView::default();
+        assert_eq!(progress_text(&r), "");
+        r.files_done = 3;
+        r.files_total = 10;
+        r.bytes_done = 512;
+        r.bytes_total = 5 * 1024 * 1024 * 1024 / 2;
+        assert_eq!(progress_text(&r), "3 / 10 files, 512 B / 2.5 GiB");
+    }
 }

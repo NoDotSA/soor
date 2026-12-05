@@ -161,6 +161,12 @@ message RestoreView {
   uint64 failed = 7;
   string message = 8;
   uint64 requested_ms = 9;
+  // Progress last reported to this DR while running (0: none yet).
+  uint64 files_done = 10;
+  uint64 files_total = 11;
+  uint64 bytes_done = 12;
+  uint64 bytes_total = 13;
+  uint64 progress_ms = 14;          // when it was reported
 }
 message AlertView {
   uint64 time_ms = 1;

@@ -362,7 +362,10 @@ enum Cmd {
         data: PathBuf,
     },
     /// Put the previous binary back (before new formats are switched on).
-    Rollback,
+    Rollback {
+        #[arg(long)]
+        data: PathBuf,
+    },
     /// Add to a cold export now (DR stopped).
     Export {
         #[arg(long)]
@@ -1050,9 +1053,21 @@ fn exec(cli: Cli) -> Result<(), Error> {
             }
             Ok(())
         }
-        Cmd::Rollback => {
+        Cmd::Rollback { data } => {
             let exe = std::env::current_exe().map_err(|e| Error::Io(PathBuf::from("soor-dr"), e))?;
-            soor_auth::release::rollback(&exe).map_err(Error::Admin)?;
+            let staged = update::dir(&data).join("staged");
+            // From the log when the DR is stopped; else as it last saw it.
+            let formats = match cluster::open_store(&data, now()) {
+                Ok((store, _)) => store
+                    .cluster()
+                    .map_err(|e| Error::Admin(e.to_string()))?
+                    .settings
+                    .get(soor_log::entry::types::settings::FORMATS)
+                    .cloned()
+                    .unwrap_or_default(),
+                Err(_) => soor_auth::release::seen_formats(&staged),
+            };
+            soor_auth::release::rollback(&exe, &formats).map_err(Error::Admin)?;
             println!("the previous binary is back at {}; restart the service", exe.display());
             Ok(())
         }

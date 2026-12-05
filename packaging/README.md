@@ -34,4 +34,4 @@ it. A service that may not write its own binary stages the update; the
 unit's `ExecStartPre=+... install-staged` installs it at restart (checked
 again; never an older release). `auto_update = false` (agent) and
 `soor-dr serve --no-auto-update` turn pushed updates off. `soor self
-rollback` / `soor-dr rollback` put the previous binary back.
+rollback` / `soor-dr rollback --data DIR` put the previous binary back, unless new formats were switched on since the update.

@@ -123,6 +123,7 @@ pub fn run(
         numeric_ids: true,
         meta_dir: None,
         security: false,
+        progress: None,
     }
     .run(&items);
     restoring.finish(&rt);

@@ -55,6 +55,10 @@ async fn one(
         .await
         .map_err(|s| dr_err(dr, s))?
         .into_inner();
+    // Kept for `soor self rollback`.
+    if let Err(e) = release::note_formats(staged, &r.formats) {
+        tracing::warn!(error = %e, "could not note the formats setting");
+    }
     if r.version.is_empty() {
         return Ok(Err(r.waiting_for));
     }
@@ -96,9 +100,10 @@ async fn one(
     let staged = staged.to_path_buf();
     let component = component.to_owned();
     let sig = r.signature.clone();
+    let formats = r.formats.clone();
     tokio::task::spawn_blocking(move || {
         if release::can_replace(&exe) {
-            release::install(&exe, &bytes)
+            release::install(&exe, &bytes, &formats)
         } else {
             // A service may not write its own binary: the privileged start
             // step (`soor self install-staged`) installs it.
@@ -164,15 +169,60 @@ pub async fn check(
     }
 }
 
-/// Puts the previous binaries back.
-pub fn rollback(exe: &Path) -> Result<(), Error> {
-    release::rollback(exe).map_err(Error::Usage)?;
-    if let Some(h) = helper_of(exe) {
+/// Puts the previous binaries back, unless new formats were switched on
+/// since they were replaced (`formats`: the `cluster.formats` setting now).
+pub fn rollback(exe: &Path, formats: &str) -> Result<(), Error> {
+    let helper = helper_of(exe).filter(|h| {
         let mut prev = h.as_os_str().to_owned();
         prev.push(".prev");
-        if Path::new(&prev).exists() {
-            release::rollback(&h).map_err(Error::Usage)?;
-        }
+        Path::new(&prev).exists()
+    });
+    // Both checked before either is touched.
+    release::may_roll_back(exe, formats).map_err(Error::Usage)?;
+    if let Some(h) = &helper {
+        release::may_roll_back(h, formats).map_err(Error::Usage)?;
+    }
+    release::rollback(exe, formats).map_err(Error::Usage)?;
+    if let Some(h) = &helper {
+        release::rollback(h, formats).map_err(Error::Usage)?;
     }
     Ok(())
+}
+
+/// The `cluster.formats` setting: asked of a DR when one answers, else as
+/// last seen; the second value says which.
+pub fn current_formats(cfg: &crate::config::Config) -> (String, bool) {
+    let staged = staged_dir(&cfg.state_dir.value);
+    let asked = (|| {
+        let state = crate::state::StateDir::open(&cfg.state_dir.value).ok()?;
+        let id = crate::client::Identity::load(cfg, &state).ok()?;
+        let rt = tokio::runtime::Runtime::new().ok()?;
+        rt.block_on(async {
+            let mut dr = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                Dr::connect_first(&cfg.drs, &id),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            let r = dr
+                .rpc
+                .update_check(UpdateCheckReq {
+                    component: "soor".into(),
+                    platform: release::platform(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                })
+                .await
+                .ok()?
+                .into_inner();
+            Some(r.formats)
+        })
+    })();
+    match asked {
+        Some(f) => {
+            let _ = release::note_formats(&staged, &f);
+            (f, true)
+        }
+        None => (release::seen_formats(&staged), false),
+    }
 }

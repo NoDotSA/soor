@@ -213,6 +213,7 @@ pub fn restore(
         numeric_ids: false,
         meta_dir: None,
         security: true,
+        progress: None,
     };
     let r = restorer.run(&data_items);
     if let Some((p, why)) = r.failed.first() {

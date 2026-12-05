@@ -234,6 +234,7 @@ message UpdateCheckResp {
   uint64 size = 3;
   string signature = 4;             // .minisig by the release key
   string waiting_for = 5;           // why not yet (e.g. DRs still updating)
+  string formats = 6;               // the cluster.formats setting (rollback is refused once it changes)
 }
 message GetUpdateReq { bytes blake3 = 1; }
 // A release binary in parts: the first part of an upload carries the
@@ -269,4 +270,10 @@ message RestoreReport {
   uint64 restored = 4;
   uint64 failed = 5;
   string message = 6;
+  // While running (finished false, already started): how far it is.
+  // Held in the DR's memory only, not logged.
+  uint64 files_done = 7;
+  uint64 files_total = 8;
+  uint64 bytes_done = 9;
+  uint64 bytes_total = 10;
 }

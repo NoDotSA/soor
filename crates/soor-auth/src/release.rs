@@ -208,9 +208,33 @@ pub fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// The file in an updates directory holding the `cluster.formats` setting
+/// as last seen.
+const FORMATS_SEEN: &str = "formats.seen";
+
+/// Keeps `value` as the `cluster.formats` setting last seen, in `dir` (the
+/// directory staged updates wait in).
+pub fn note_formats(dir: &std::path::Path, value: &str) -> Result<(), String> {
+    if seen_formats(dir) == value {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let p = dir.join(FORMATS_SEEN);
+    let tmp = dir.join("formats.seen.tmp");
+    std::fs::write(&tmp, value).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// The `cluster.formats` setting last seen (empty: never set, or unknown).
+pub fn seen_formats(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join(FORMATS_SEEN)).unwrap_or_default()
+}
+
 /// Installs `bytes` as the executable at `exe`: the running one is kept as
-/// `<exe>.prev` (for rollback) and the new one takes its place.
-pub fn install(exe: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+/// `<exe>.prev` (for rollback) and the new one takes its place. `formats`
+/// is the `cluster.formats` setting now: rollback is refused once it
+/// changes, since the previous release may not read the new formats.
+pub fn install(exe: &std::path::Path, bytes: &[u8], formats: &str) -> Result<(), String> {
     let new = with_suffix(exe, "new");
     let prev = with_suffix(exe, "prev");
     std::fs::write(&new, bytes).map_err(|e| format!("{}: {e}", new.display()))?;
@@ -226,15 +250,33 @@ pub fn install(exe: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::rename(&prev, exe);
         return Err(format!("{}: {e}", exe.display()));
     }
+    let record = with_suffix(&prev, "formats");
+    std::fs::write(&record, formats).map_err(|e| format!("{}: {e}", record.display()))?;
     Ok(())
 }
 
-/// Puts `<exe>.prev` back.
-pub fn rollback(exe: &std::path::Path) -> Result<(), String> {
+/// Whether `<exe>.prev` may be put back with the `cluster.formats` setting
+/// at `formats_now`: only while it is what it was when `exe` was installed.
+pub fn may_roll_back(exe: &std::path::Path, formats_now: &str) -> Result<(), String> {
     let prev = with_suffix(exe, "prev");
     if !prev.exists() {
         return Err(format!("no previous binary at {}", prev.display()));
     }
+    // No record: installed some other way, before any formats were known.
+    let then = std::fs::read_to_string(with_suffix(&prev, "formats")).unwrap_or_default();
+    if then != formats_now {
+        return Err(format!(
+            "new formats were switched on since this release was installed (cluster.formats was \"{then}\", now \"{formats_now}\"); the previous release may not read what is written now, so it is not put back"
+        ));
+    }
+    Ok(())
+}
+
+/// Puts `<exe>.prev` back, if [`may_roll_back`] allows it.
+pub fn rollback(exe: &std::path::Path, formats_now: &str) -> Result<(), String> {
+    may_roll_back(exe, formats_now)?;
+    let prev = with_suffix(exe, "prev");
+    let _ = std::fs::remove_file(with_suffix(&prev, "formats"));
     let failed = with_suffix(exe, "failed");
     let _ = std::fs::remove_file(&failed);
     std::fs::rename(exe, &failed).map_err(|e| format!("{}: {e}", exe.display()))?;
@@ -322,7 +364,7 @@ pub fn install_staged(
         if !newer(&version, running) {
             return Err(format!("{version} is not newer than the running {running}"));
         }
-        install(exe, &bytes)?;
+        install(exe, &bytes, &seen_formats(dir))?;
         Ok(Some(version))
     })();
     let _ = std::fs::remove_file(&bin);

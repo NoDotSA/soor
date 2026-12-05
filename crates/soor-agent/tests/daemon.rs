@@ -199,6 +199,19 @@ fn install_prints_a_systemd_unit() {
     assert_eq!(code, 0, "{out}");
     let exe = std::env::current_exe().unwrap();
     let abs = std::path::absolute(&cfg).unwrap();
+    if cfg!(windows) {
+        // A Windows service that restarts after failures and updates.
+        assert!(
+            out.contains(&format!(
+                "binPath= \"\\\"{}\\\" service --config \\\"{}\\\"\" start= auto",
+                exe.display(),
+                abs.display()
+            )),
+            "{out}"
+        );
+        assert!(out.contains("sc.exe failureflag soor 1"), "{out}");
+        return;
+    }
     assert!(
         out.contains(&format!(
             "ExecStart={} run --config {}\n",

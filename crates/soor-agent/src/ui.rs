@@ -344,6 +344,7 @@ pub fn restore_into(
         numeric_ids: true,
         meta_dir: None,
         security,
+        progress: None,
     }
     .run(&items);
     Ok((r, items))

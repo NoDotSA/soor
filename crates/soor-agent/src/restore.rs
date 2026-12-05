@@ -544,6 +544,30 @@ pub struct Restorer<'a> {
     /// Apply extended attributes and security descriptors (off for scratch
     /// restores this process reads back: tests and downloads).
     pub security: bool,
+    /// Counted as entries are restored, for whoever watches.
+    pub progress: Option<&'a Progress>,
+}
+
+/// How far a restore is: files and file bytes, done and in all.
+#[derive(Debug, Default)]
+pub struct Progress {
+    pub files_done: std::sync::atomic::AtomicU64,
+    pub files_total: std::sync::atomic::AtomicU64,
+    pub bytes_done: std::sync::atomic::AtomicU64,
+    pub bytes_total: std::sync::atomic::AtomicU64,
+}
+
+impl Progress {
+    /// (files done, files in all, bytes done, bytes in all).
+    pub fn get(&self) -> (u64, u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.files_done.load(Relaxed),
+            self.files_total.load(Relaxed),
+            self.bytes_done.load(Relaxed),
+            self.bytes_total.load(Relaxed),
+        )
+    }
 }
 
 /// What to do with one entry's ownership and permissions here.
@@ -566,7 +590,24 @@ impl Restorer<'_> {
         let mut r = Report::default();
         let mut restored_at: HashMap<Vec<u8>, PathBuf> = HashMap::new();
         let mut dirs: Vec<(PathBuf, &Entry)> = Vec::new();
+        let progress = self.progress.filter(|_| !self.dry_run);
+        let is_file = |it: &Item| it.entry.r#type == Type::File as i32;
+        if let Some(p) = progress {
+            use std::sync::atomic::Ordering::Relaxed;
+            let files = items.iter().filter(|it| is_file(it));
+            p.files_total.store(files.clone().count() as u64, Relaxed);
+            p.bytes_total
+                .store(files.map(|it| it.entry.size).sum(), Relaxed);
+        }
         for it in items {
+            if let Some(p) = progress
+                && is_file(it)
+            {
+                // Counted as it starts: a failed file is done with too.
+                use std::sync::atomic::Ordering::Relaxed;
+                p.files_done.fetch_add(1, Relaxed);
+                p.bytes_done.fetch_add(it.entry.size, Relaxed);
+            }
             let ty = Type::try_from(it.entry.r#type).unwrap_or(Type::Socket);
             let res = match ty {
                 Type::Dir => self.dir(it, &mut r, &mut dirs),
@@ -1095,6 +1136,7 @@ mod resume_tests {
             numeric_ids: true,
             meta_dir: None,
             security: false,
+            progress: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("p");
@@ -1115,5 +1157,67 @@ mod resume_tests {
         let dest = dir.path().join("f");
         assert_eq!(part_name(&dest, &refs), part_name(&dest, &refs));
         assert_ne!(part_name(&dest, &refs), part_name(&dest, &refs[..2]));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn files_are_counted_as_they_are_restored_and_dry_runs_count_nothing() {
+        let ring = KeyRing::new(soor_core::MasterKey::from_bytes([1; 32]));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let fetch = Fetcher {
+            rt: rt.handle().clone(),
+            sources: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let item = |name: &str, ty: Type, size: u64, content: Vec<ChunkRef>| Item {
+            source: PathBuf::from(name),
+            dest: dir.path().join(name),
+            entry: Entry {
+                name: name.as_bytes().to_vec(),
+                r#type: ty as i32,
+                mode: 0o755,
+                size,
+                content,
+                ..Default::default()
+            },
+            cat_path: name.as_bytes().to_vec(),
+        };
+        // An empty file restores; the other fails (no DR to read from) but
+        // is done with all the same; the directory is not a file.
+        let missing = ChunkRef {
+            id: Some(ring.chunk_id(b"gone").into()),
+            plain_len: 4,
+            offset: 0,
+            hole: false,
+            hash: vec![9; 32],
+        };
+        let items = vec![
+            item("d", Type::Dir, 0, Vec::new()),
+            item("empty", Type::File, 0, Vec::new()),
+            item("lost", Type::File, 4, vec![missing]),
+        ];
+        let p = Progress::default();
+        let restorer = |dry_run| Restorer {
+            ring: &ring,
+            fetch: &fetch,
+            existing: Existing::Skip,
+            dry_run,
+            stamp: String::new(),
+            source_os: meta::SourceOs::local(),
+            numeric_ids: true,
+            meta_dir: None,
+            security: false,
+            progress: Some(&p),
+        };
+        restorer(true).run(&items);
+        assert_eq!(p.get(), (0, 0, 0, 0));
+        let r = restorer(false).run(&items);
+        assert_eq!((r.restored, r.failed.len()), (1, 1));
+        assert_eq!(p.get(), (2, 2, 4, 4));
     }
 }

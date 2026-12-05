@@ -933,7 +933,37 @@ async fn a_pushed_update_reaches_the_agent_after_every_dr_and_rolls_back() {
     assert!(out.contains("updated"), "{out}");
     assert_eq!(std::fs::read(&exe).unwrap(), new);
 
-    let (code, out) = soor(&["self", "rollback", "--exe", &exe_s], "");
+    // New formats switched on after the update: no going back.
+    let set_formats = |v: &'static str| {
+        let p = cli::setting("cluster.formats", v);
+        let s = cli::sign(&k, types::SETTING_CHANGED, vec![], &p).unwrap();
+        (p, s)
+    };
+    let (p, s) = set_formats("catalogue-v2");
+    control(&dr1)
+        .await
+        .submit(types::SETTING_CHANGED, p, vec![s], "", "")
+        .await
+        .unwrap();
+    let rollback = || {
+        soor(
+            &["self", "rollback", "--config", &a.cfg(0), "--exe", &exe_s],
+            "",
+        )
+    };
+    let (code, out) = rollback();
+    assert_ne!(code, 0, "{out}");
+    let why = release::may_roll_back(&exe, "catalogue-v2").unwrap_err();
+    assert!(why.contains("new formats were switched on"), "{why}");
+    assert_eq!(std::fs::read(&exe).unwrap(), new);
+    // Back as it was when the update came: allowed again.
+    let (p, s) = set_formats("");
+    control(&dr1)
+        .await
+        .submit(types::SETTING_CHANGED, p, vec![s], "", "")
+        .await
+        .unwrap();
+    let (code, out) = rollback();
     assert_eq!(code, 0, "{out}");
     assert_eq!(std::fs::read(&exe).unwrap(), b"old binary");
     dr1.stop().await;
@@ -1357,6 +1387,62 @@ async fn a_restore_requested_by_an_admin_is_carried_out_by_its_machine() {
     // To the original location: refused by this machine (not allowed here).
     let r2 = request_restore(&dr1, &k, &node, &snap, "", vec![]).await;
 
+    // A running restore's progress shows in the view, from memory only.
+    {
+        use soor_proto::v1::RestoreReport;
+        let c =
+            soor_agent::config::load(Path::new(&a.cfg(0)), soor_agent::config::Options::default())
+                .config
+                .unwrap();
+        let st = soor_agent::state::StateDir::open(&c.state_dir.value).unwrap();
+        let id = soor_agent::client::Identity::load(&c, &st).unwrap();
+        let mut d = soor_agent::client::Dr::connect(&c.drs[0], &id)
+            .await
+            .unwrap();
+        let report = |files_done, bytes_done| RestoreReport {
+            request_id: r1.to_vec(),
+            files_done,
+            files_total: 4,
+            bytes_done,
+            bytes_total: 99,
+            ..Default::default()
+        };
+        // Before it starts, a report is the start itself.
+        d.rpc.report_restore(report(0, 0)).await.unwrap();
+        d.rpc.report_restore(report(1, 10)).await.unwrap();
+        d.rpc.report_restore(report(9, 500)).await.unwrap();
+        let v = restore_views(&dr1).await;
+        let rv = v.iter().find(|r| r.request_id == r1).unwrap();
+        assert_eq!(
+            (
+                rv.state.as_str(),
+                rv.files_done,
+                rv.files_total,
+                rv.bytes_done,
+                rv.bytes_total
+            ),
+            ("running", 4, 4, 99, 99),
+            "clamped to the totals"
+        );
+        assert!(rv.progress_ms > 0);
+        let me = soor_dr::NodeKey::load(dr1.data.path()).unwrap().node_id();
+        let started = dr1
+            .dr
+            .with_store(move |s, _| {
+                Ok(s.log_entries(&me, 0, 100_000)
+                    .unwrap()
+                    .iter()
+                    .filter(|f| {
+                        soor_log::entry::Entry::open(f).unwrap().0.kind
+                            == soor_log::entry::types::RESTORE_STARTED
+                    })
+                    .count())
+            })
+            .await
+            .unwrap();
+        assert_eq!(started, 1, "progress is never logged");
+    }
+
     let c = soor_agent::config::load(Path::new(&a.cfg(0)), soor_agent::config::Options::default())
         .config
         .unwrap();
@@ -1378,6 +1464,9 @@ async fn a_restore_requested_by_an_admin_is_carried_out_by_its_machine() {
         RestoreState::Finished { ok, restored, .. } => assert!(*ok && *restored == 1),
         s => panic!("{s:?}"),
     }
+    let v = restore_views(&dr1).await;
+    let rv = v.iter().find(|r| r.request_id == r1).unwrap();
+    assert_eq!((rv.state.as_str(), rv.files_total), ("done", 0));
     match &restores[&r2].state {
         RestoreState::Finished { ok, message, .. } => {
             assert!(!ok);
@@ -1395,6 +1484,15 @@ async fn a_restore_requested_by_an_admin_is_carried_out_by_its_machine() {
         .unwrap();
     assert_eq!(n, 0);
     dr1.stop().await;
+}
+
+async fn restore_views(dr: &Node) -> Vec<soor_proto::v1::RestoreView> {
+    let c = dr
+        .dr
+        .with_store(|s, _| Ok(s.cluster().unwrap()))
+        .await
+        .unwrap();
+    dr.dr.restore_views(&c)
 }
 
 async fn request_restore(

@@ -160,7 +160,14 @@ enum Cmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Install the agent as a system service (systemd).
+    /// Run as the Windows service (started by the service manager).
+    #[command(hide = true)]
+    Service {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Install the agent as a system service (systemd, or a Windows
+    /// service).
     Install {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -299,6 +306,8 @@ enum SelfCmd {
     },
     /// Put the previous binary back (before new formats are switched on).
     Rollback {
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long, hide = true)]
         exe: Option<PathBuf>,
     },
@@ -588,6 +597,7 @@ where
             }
             r => finish(r),
         },
+        Cmd::Service { config } => service(config),
         Cmd::Install { config, print } => finish(install(config.as_deref(), print, out)),
         Cmd::Restore {
             config,
@@ -667,7 +677,7 @@ where
                 // The report as one object; the text log inside it.
                 let mut text = Vec::new();
                 let r = machine(config.as_deref())
-                    .and_then(|m| restore_on(&m, &args, input, &mut text));
+                    .and_then(|m| restore_on(&m, &args, input, &mut text, None));
                 let log = String::from_utf8_lossy(&text).into_owned();
                 let v = match &r {
                     Ok((ok, restored, failed)) => {
@@ -779,9 +789,17 @@ fn self_cmd(cmd: SelfCmd, out: &mut dyn Write) -> Result<(), Error> {
                 let _ = writeln!(out, "installed {done}");
             }
         }
-        SelfCmd::Rollback { exe } => {
+        SelfCmd::Rollback { config, exe } => {
             let exe = exe.map_or_else(current, Ok)?;
-            crate::update::rollback(&exe)?;
+            let cfg = load_config(config.as_deref())?;
+            let (formats, asked) = crate::update::current_formats(&cfg);
+            if !asked {
+                let _ = writeln!(
+                    out,
+                    "no DR answered: going by the formats setting as last seen"
+                );
+            }
+            crate::update::rollback(&exe, &formats)?;
             let _ = writeln!(
                 out,
                 "the previous binary is back at {}; restart it",
@@ -1375,7 +1393,7 @@ fn restore_cmd(
     out: &mut dyn Write,
 ) -> Result<bool, Error> {
     let m = machine(path)?;
-    restore_on(&m, a, input, out).map(|(ok, _, _)| ok)
+    restore_on(&m, a, input, out, None).map(|(ok, _, _)| ok)
 }
 
 /// A restore admins requested through the cluster log, run here:
@@ -1383,6 +1401,7 @@ fn restore_cmd(
 pub(crate) fn remote_restore(
     cfg: &Config,
     job: &soor_proto::v1::RequestedRestore,
+    progress: &restore::Progress,
 ) -> Result<(bool, u64, u64, String), Error> {
     let target = if job.target.is_empty() {
         if !cfg.allow_remote_original {
@@ -1423,7 +1442,8 @@ pub(crate) fn remote_restore(
         from_disk: None,
     };
     let mut out = Vec::new();
-    let (ok, restored, failed) = restore_on(&m, &a, &mut std::io::empty(), &mut out)?;
+    let (ok, restored, failed) =
+        restore_on(&m, &a, &mut std::io::empty(), &mut out, Some(progress))?;
     Ok((
         ok,
         restored,
@@ -1437,6 +1457,7 @@ fn restore_on(
     a: &RestoreArgs,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
+    progress: Option<&restore::Progress>,
 ) -> Result<(bool, u64, u64), Error> {
     let ring = m.state.key_ring()?;
     let existing: restore::Existing = a.existing.parse().map_err(Error::Usage)?;
@@ -1505,6 +1526,7 @@ fn restore_on(
         numeric_ids: a.numeric_ids,
         meta_dir: meta_dir.clone(),
         security: true,
+        progress,
     };
     let risky = a.target == restore::Target::Original
         && matches!(
@@ -1583,16 +1605,53 @@ fn restore_on(
 }
 
 fn run_daemon(path: Option<&Path>) -> Result<(), Error> {
+    run_daemon_until(path, false, async {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("stopping");
+    })
+}
+
+#[cfg(windows)]
+fn service(config: Option<PathBuf>) -> i32 {
+    let config = config.unwrap_or_else(config::default_config_path);
+    crate::winsvc::run_service(config)
+}
+
+#[cfg(not(windows))]
+fn service(_config: Option<PathBuf>) -> i32 {
+    eprintln!("soor: `soor service` is for Windows; use `soor run`");
+    2
+}
+
+/// Runs the scheduler until `shutdown`; logs to the console, or with
+/// `to_file` (no console: a Windows service) to `<state>/logs/soor.log`.
+pub(crate) fn run_daemon_until(
+    path: Option<&Path>,
+    to_file: bool,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), Error> {
     use tracing_subscriber::Layer as _;
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let m = machine(path)?;
+    let writer = if to_file {
+        BoxMakeWriter::new(crate::winsvc::LogFile::new(
+            m.state.path().join("logs").join("soor.log"),
+            crate::winsvc::LOG_MAX,
+        ))
+    } else {
+        BoxMakeWriter::new(std::io::stdout)
+    };
     let _ = tracing_subscriber::registry()
         .with(
-            tracing_subscriber::fmt::layer().with_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            ),
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_ansi(!to_file)
+                .with_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                ),
         )
         .with(crate::alerts::Layer {
             state: m.state.path().to_path_buf(),
@@ -1603,10 +1662,7 @@ fn run_daemon(path: Option<&Path>) -> Result<(), Error> {
         m.cfg,
         m.state,
         daemon::Options::default(),
-        async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("stopping");
-        },
+        shutdown,
     ))
 }
 
@@ -1760,6 +1816,23 @@ fn install(path: Option<&Path>, print: bool, out: &mut dyn Write) -> Result<(), 
     let config = std::path::absolute(&config).map_err(|e| Error::Io(config.clone(), e))?;
     let exe = std::env::current_exe().map_err(|e| Error::Io(PathBuf::from("soor"), e))?;
     let helper = exe.with_file_name("soor-helper");
+    if cfg!(windows) {
+        if print {
+            let _ = write!(out, "{}", crate::winsvc::sc_commands(&exe, &config));
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            crate::winsvc::install(&exe, &config).map_err(Error::Usage)?;
+            let _ = writeln!(
+                out,
+                "installed and started the {} service; it starts with Windows and restarts after failures and updates; logs in {}",
+                crate::winsvc::NAME,
+                cfg.state_dir.value.join("logs").display()
+            );
+        }
+        return Ok(());
+    }
     let units = systemd_units(&exe, &helper, &config, &cfg);
     if print {
         for (name, text) in &units {

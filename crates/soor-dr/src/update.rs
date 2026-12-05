@@ -312,6 +312,16 @@ impl Dr {
             .with_store(|s, _| s.cluster().map_err(store_status))
             .await?;
         let me = self.key.node_id();
+        let formats = c
+            .settings
+            .get(soor_log::entry::types::settings::FORMATS)
+            .cloned()
+            .unwrap_or_default();
+        let staged = dir(&self.data_dir()?).join("staged");
+        // Kept for `soor-dr rollback`, which may run with the DR stopped.
+        if let Err(e) = soor_auth::release::note_formats(&staged, &formats) {
+            tracing::warn!(error = %e, "could not note the formats setting");
+        }
         let platform = soor_auth::release::platform();
         let who = Asker {
             node: &me,
@@ -332,11 +342,10 @@ impl Dr {
             return Ok(None);
         };
         let exe = exe.to_path_buf();
-        let staged = dir(&self.data_dir()?).join("staged");
         let sig = p.signature.clone();
         tokio::task::spawn_blocking(move || {
             if soor_auth::release::can_replace(&exe) {
-                soor_auth::release::install(&exe, &bytes)
+                soor_auth::release::install(&exe, &bytes, &formats)
             } else {
                 // The service may not write its binary: installed by the
                 // privileged start step (`soor-dr install-staged`).

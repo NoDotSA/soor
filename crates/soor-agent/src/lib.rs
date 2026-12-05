@@ -34,5 +34,6 @@ pub mod usn;
 pub mod verify;
 #[cfg(windows)]
 pub mod vss;
+pub mod winsvc;
 
 pub use error::Error;
