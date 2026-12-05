@@ -163,6 +163,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 #[test]
+#[allow(clippy::expect_used)]
 fn the_vendor_key_is_built_in() {
     let keys = licence::vendor_keys();
     let (id, key) = keys
