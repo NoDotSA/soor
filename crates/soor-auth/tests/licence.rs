@@ -161,3 +161,13 @@ fn a_vendor_key_file_is_not_an_admin_key_file() {
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+#[test]
+fn the_vendor_key_is_built_in() {
+    let keys = licence::vendor_keys();
+    let (id, key) = keys
+        .iter()
+        .find(|(id, _)| *id == 1_363_124_302)
+        .expect("the vendor key from vendor-keys.txt");
+    assert_eq!(licence::key_id(key), *id);
+}
