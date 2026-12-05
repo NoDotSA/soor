@@ -11,6 +11,7 @@ mod ca_cli;
 pub mod cluster;
 pub mod control;
 pub mod disks;
+pub mod doctor;
 pub mod enroll;
 mod error;
 pub mod export;
@@ -400,6 +401,16 @@ enum Cmd {
     Agent {
         #[command(subcommand)]
         cmd: ca_cli::AgentCmd,
+    },
+    /// Check this DR host and the running DR (disks, service, cluster,
+    /// replication, versions, licence) and print a fix for each problem.
+    Doctor {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long, default_value = admin::DEFAULT_ADMIN_LISTEN)]
+        admin: SocketAddr,
+        #[arg(long)]
+        json: bool,
     },
     /// Alerts: send a sample to the webhook targets now.
     Alert {
@@ -1266,6 +1277,19 @@ fn exec(cli: Cli) -> Result<(), Error> {
                 .await?;
             println!("removed {node}");
             Ok(())
+        }),
+        Cmd::Doctor { data, admin, json } => runtime(&data)?.block_on(async {
+            let checks = doctor::run(&data, admin).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&checks).unwrap_or_default());
+            } else {
+                print!("{}", doctor::render(&checks));
+            }
+            if checks.iter().any(|c| c.status == doctor::Status::Fail) {
+                Err(Error::Cluster("a check failed"))
+            } else {
+                Ok(())
+            }
         }),
         Cmd::Alert {
             cmd: AlertCmd::Test { data, target, admin },

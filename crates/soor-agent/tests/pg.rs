@@ -185,6 +185,7 @@ async fn wal_streams_from_a_slot_in_contiguous_segments() {
 /// An agent with one database, backing up to a test DR.
 struct DbAgent {
     _dir: tempfile::TempDir,
+    cfg_path: std::path::PathBuf,
     cfg: soor_agent::config::Config,
     state: soor_agent::state::StateDir,
     db: soor_agent::db::StateDb,
@@ -208,6 +209,7 @@ wal_flush_seconds = 1
 "
             ),
         );
+        let cfg_path = cfg.clone();
         let c = cfg.to_str().unwrap();
         assert_eq!(common::soor(&["init", "--config", c, "--silent"], "").0, 0);
         assert_eq!(common::soor(&["key", "init", "--config", c], "").0, 0);
@@ -220,6 +222,7 @@ wal_flush_seconds = 1
         let node = state.node_key().unwrap().node_id();
         Self {
             _dir: dir,
+            cfg_path,
             cfg,
             state,
             db,
@@ -302,6 +305,35 @@ async fn e2e(ci: &conninfo::ConnInfo, dr: &common::TestDr, a: &DbAgent, slot: &s
             .all(|l| l.database_id == id && l.series_id == id && l.root.is_none())
     );
     restore_and_check(&a.ring, &d, list, id).await;
+
+    // The same through `soor restore --database`: every DR with the base
+    // backup ready serves it, under a hold.
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("pgdata");
+    let (cfg, t, slot) = (
+        a.cfg_path.to_str().unwrap().to_owned(),
+        target.to_str().unwrap().to_owned(),
+        slot.to_owned(),
+    );
+    let (code, text) = std::thread::spawn(move || {
+        common::soor(
+            &[
+                "restore",
+                "--database",
+                &slot,
+                "--target",
+                &t,
+                "--config",
+                &cfg,
+            ],
+            "",
+        )
+    })
+    .join()
+    .unwrap();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("restored base backup"), "{text}");
+    assert!(target.join("PG_VERSION").exists());
 }
 
 async fn restore_and_check(

@@ -381,12 +381,109 @@ fn local_minute(c: &Cluster, now_ms: u64) -> u32 {
     u32::try_from(i32::from(dt.hour()) * 60 + i32::from(dt.minute())).unwrap_or(0)
 }
 
-/// Sends due alerts every 10 seconds for as long as the DR runs.
+/// Sends due alerts every 10 seconds for as long as the DR runs; checks
+/// the cluster's health for alerts every hour.
 pub async fn delivery(dr: Dr) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    let mut n = 0u64;
     loop {
         tick.tick().await;
+        if n.is_multiple_of(360) {
+            dr.health_alerts().await;
+        }
+        n += 1;
         dr.deliver_alerts().await;
+    }
+}
+
+/// Health conditions alerted about, each at most once a day while it lasts.
+pub const REPEAT_MS: u64 = 24 * 3_600_000;
+/// Days before expiry a DR's certificate is alerted about.
+pub const INTERMEDIATE_WARN_MS: u64 = 60 * 86_400_000;
+
+impl Dr {
+    /// Raises alerts for conditions that last: the licence overused or in
+    /// its grace period (cluster-wide), this DR's certificate near expiry.
+    pub async fn health_alerts(&self) {
+        let Ok(c) = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await
+        else {
+            return;
+        };
+        let now = self.now_ms();
+        let me = self.key.node_id();
+        let l = c.limits(now);
+        let used = c.agents_in_use();
+        let mut due = Vec::new();
+        if used > l.max_agents {
+            due.push((
+                "cluster.licence_exceeded",
+                WARNING,
+                format!(
+                    "{used} agents in use, {} allowed: new approvals are blocked",
+                    l.max_agents
+                ),
+                true,
+            ));
+        }
+        if l.standing == Some(soor_auth::licence::Standing::Grace) {
+            due.push((
+                "cluster.licence_grace",
+                CRITICAL,
+                "the licence expired; it keeps working for its 30-day grace period".to_owned(),
+                true,
+            ));
+        }
+        if let Some(der) = c.intermediates.get(&me)
+            && let Ok(i) = soor_auth::ca::info(der)
+            && i.not_after_ms.saturating_sub(now) < INTERMEDIATE_WARN_MS
+        {
+            due.push((
+                "dr.certificate_expiring",
+                if i.not_after_ms.saturating_sub(now) < 14 * 86_400_000 {
+                    CRITICAL
+                } else {
+                    WARNING
+                },
+                format!(
+                    "this DR's certificate expires in {} days: renew it with `soor-dr ca issue`",
+                    i.not_after_ms.saturating_sub(now) / 86_400_000
+                ),
+                false,
+            ));
+        }
+        // Cluster-wide conditions are raised by one DR only.
+        let lowest = self.healthy(&c).into_iter().min() == Some(me);
+        for (kind, severity, summary, wide) in due {
+            if wide && !lowest {
+                continue;
+            }
+            let last = self
+                .health
+                .lock()
+                .ok()
+                .and_then(|h| h.get(kind).copied())
+                .unwrap_or(0);
+            if now.saturating_sub(last) < REPEAT_MS {
+                continue;
+            }
+            if self
+                .raise_alert(
+                    kind,
+                    severity,
+                    &summary,
+                    serde_json::Value::Null,
+                    wide,
+                    None,
+                )
+                .await
+                .is_ok()
+                && let Ok(mut h) = self.health.lock()
+            {
+                h.insert(kind, now);
+            }
+        }
     }
 }
 

@@ -8,6 +8,7 @@ pub mod client;
 pub mod config;
 pub mod daemon;
 pub mod db;
+pub mod doctor;
 pub mod enroll;
 mod error;
 #[cfg(target_os = "linux")]

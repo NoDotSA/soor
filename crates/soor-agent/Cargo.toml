@@ -25,6 +25,7 @@ ignore = "=0.4.35"
 jiff = "=1.1.0"
 postgres-protocol = "=0.6.13"
 bytes = "=1.12.2"
+fs4 = "=1.1.1"
 fallible-iterator = "=0.2.0"
 prost = "=0.14.6"
 quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

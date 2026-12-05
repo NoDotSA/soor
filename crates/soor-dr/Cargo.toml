@@ -15,6 +15,7 @@ workspace = true
 blake3 = "=1.8.9"
 ed25519-dalek = "=3.0.0"
 data-encoding = "=2.11.1"
+fs4 = "=1.1.1"
 clap = { version = "=4.6.10", features = ["derive"] }
 getrandom = "=0.4.3"
 jiff = "=1.1.0"

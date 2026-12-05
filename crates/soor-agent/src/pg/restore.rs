@@ -139,6 +139,29 @@ fn is_empty_dir(p: &Path) -> bool {
 
 /// Restores database `database_id` into `data_dir` (which must be empty or
 /// missing) with its WAL in `wal_dir`.
+/// The base backup a restore to `stop` starts from: the newest committed
+/// before the target time (the newest for other targets).
+pub fn base<'a>(
+    list: &'a [SnapshotInfo],
+    database_id: &[u8; 16],
+    stop: &Stop,
+) -> Result<&'a SnapshotInfo, Error> {
+    let mut bases: Vec<&SnapshotInfo> = list
+        .iter()
+        .filter(|s| s.kind == 0 && s.series_id == database_id)
+        .collect();
+    bases.sort_by_key(|s| wall(s));
+    bases
+        .iter()
+        .rev()
+        .find(|b| match stop {
+            Stop::Time(t) => i64::try_from(wall(b)).is_ok_and(|w| w <= *t),
+            _ => true,
+        })
+        .copied()
+        .ok_or_else(|| Error::Restore("no base backup of this database before the target".into()))
+}
+
 pub fn restore(
     ring: &KeyRing,
     fetch: &Fetcher,
@@ -156,21 +179,7 @@ pub fn restore(
         )));
     }
     // The base backup: the newest committed before the target time.
-    let mut bases: Vec<&SnapshotInfo> = list
-        .iter()
-        .filter(|s| s.kind == 0 && s.series_id == database_id)
-        .collect();
-    bases.sort_by_key(|s| wall(s));
-    let base = bases
-        .iter()
-        .rev()
-        .find(|b| match stop {
-            Stop::Time(t) => i64::try_from(wall(b)).is_ok_and(|w| w <= *t),
-            _ => true,
-        })
-        .ok_or_else(|| {
-            Error::Restore("no base backup of this database before the target".into())
-        })?;
+    let base = base(list, database_id, stop)?;
     let root = ptr_of(base.root.as_ref()).ok_or(Error::Protocol("base backup without a root"))?;
 
     // Its files: data/ into the data directory.

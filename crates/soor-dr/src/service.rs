@@ -106,6 +106,8 @@ pub struct Dr {
     pub(crate) reached: Arc<Mutex<HashMap<[u8; 32], u64>>>,
     /// Open admin read grants.
     pub(crate) grants: crate::read::Grants,
+    /// When each lasting health condition was last alerted.
+    pub(crate) health: Arc<Mutex<HashMap<&'static str, u64>>>,
 }
 
 /// How long a restore hold lasts; agents renew it while they restore.
@@ -169,6 +171,7 @@ impl Dr {
             data: Arc::new(std::sync::OnceLock::new()),
             reached: Arc::new(Mutex::new(HashMap::new())),
             grants: Arc::new(Mutex::new(HashMap::new())),
+            health: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

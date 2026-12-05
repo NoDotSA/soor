@@ -187,6 +187,20 @@ enum Cmd {
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: std::net::SocketAddr,
     },
+    /// Check this machine's setup (configuration, keys, certificate, DRs,
+    /// clocks, disk space, permissions, helpers) and print a fix for each
+    /// problem. Exits 1 when something fails.
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Support files.
+    Diag {
+        #[command(subcommand)]
+        cmd: DiagCmd,
+    },
     /// This program's own binary: pushed updates and rollback.
     #[command(name = "self")]
     Binary {
@@ -234,6 +248,22 @@ enum SeedCmd {
         /// The portable disk's directory.
         #[arg(long)]
         to: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum DiagCmd {
+    /// Write one file for support: version, the checks of `soor doctor`,
+    /// the configuration (secrets left out), state file names, queued
+    /// alerts. Paths are replaced by placeholders unless --include-paths.
+    Bundle {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Where to write it (default: the current directory).
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+        #[arg(long)]
+        include_paths: bool,
     },
 }
 
@@ -413,6 +443,37 @@ where
         Cmd::Init { config, silent } => finish(init(config.as_deref(), silent, input, out)),
         Cmd::Key { cmd } => finish(key(cmd, input, out)),
         Cmd::Binary { cmd } => finish(self_cmd(cmd, out)),
+        Cmd::Doctor { config, json } => {
+            let path = config.unwrap_or_else(config::default_config_path);
+            let checks = crate::doctor::run(&path);
+            if json {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&checks).unwrap_or_default()
+                );
+            } else {
+                let _ = write!(out, "{}", crate::doctor::render(&checks));
+            }
+            i32::from(
+                checks
+                    .iter()
+                    .any(|c| c.status == crate::doctor::Status::Fail),
+            )
+        }
+        Cmd::Diag {
+            cmd:
+                DiagCmd::Bundle {
+                    config,
+                    out: dir,
+                    include_paths,
+                },
+        } => {
+            let path = config.unwrap_or_else(config::default_config_path);
+            finish(crate::doctor::bundle(&path, &dir, include_paths).map(|f| {
+                let _ = writeln!(out, "wrote {}", f.display());
+            }))
+        }
         Cmd::Ui {
             dr,
             dr_id,
@@ -1166,15 +1227,23 @@ fn restore_database(
     let rt = runtime()?;
     let mut dr = rt.block_on(Dr::connect_first(&m.cfg.drs, &m.id))?;
     let list = rt.block_on(list_all(&mut dr))?;
-    let lane = restore_lane(&rt, &mut dr, &m.cfg);
-    let fetch = restore::Fetcher::single(
-        rt.handle().clone(),
-        dr.address.clone(),
-        dr.rpc.clone(),
-        lane,
+    // Every DR that has the base backup ready serves part of it, holding it
+    // (and so the log after it) until the restore is done.
+    let base = crate::pg::restore::base(&list, &database_id, stop)?
+        .snapshot_id
+        .clone();
+    let restoring = restore_sources(&rt, &m.cfg, &m.id, dr, &base, out)?;
+    let s = crate::pg::restore::restore(
+        &ring,
+        &restoring.fetch,
+        &list,
+        &database_id,
+        stop,
+        target,
+        &wal_dir,
     );
-    let s =
-        crate::pg::restore::restore(&ring, &fetch, &list, &database_id, stop, target, &wal_dir)?;
+    restoring.finish(&rt);
+    let s = s?;
     let _ = writeln!(
         out,
         "restored base backup {} ({} files) into {}; {} WAL files from {} into {}",

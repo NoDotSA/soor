@@ -1351,3 +1351,137 @@ async fn alerts_reach_webhooks_signed_and_new_drs_receive_the_secret() {
     dr2.stop().await;
     dr1.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dr_doctor_checks_the_host_and_the_running_dr() {
+    use soor_dr::doctor::{self, Status};
+    let (dr1, dr2) = with_admin().await;
+    let checks = doctor::run(dr1.data.path(), dr1.admin_addr).await;
+    let find = |n: &str| checks.iter().find(|c| c.name == n).unwrap();
+    assert_eq!(find("DR service").status, Status::Ok);
+    assert_eq!(find("cluster").detail, "2 DR(s)");
+    assert!(find("licence").detail.contains("free"), "{checks:?}");
+    assert!(checks.iter().any(|c| c.name.starts_with("disk ")));
+    assert!(
+        !checks.iter().any(|c| c.status == Status::Fail),
+        "{checks:?}"
+    );
+    let text = doctor::render(&checks);
+    assert!(text.contains("ok   DR service: running release"), "{text}");
+    dr2.stop().await;
+    // A stopped DR: the service check fails, with what to do.
+    let data = dr1.data.path().to_path_buf();
+    let admin = dr1.admin_addr;
+    let keep = dr1.stop().await;
+    let checks = doctor::run(&data, admin).await;
+    let svc = checks.iter().find(|c| c.name == "DR service").unwrap();
+    assert_eq!(svc.status, Status::Fail);
+    assert!(svc.fix.contains("start it"));
+    drop(keep);
+    // Not a data directory at all.
+    let empty = tempfile::tempdir().unwrap();
+    let checks = doctor::run(empty.path(), admin).await;
+    assert_eq!(checks[0].status, Status::Fail);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lasting_problems_are_alerted_once_a_day() {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (dr1, dr2) = with_admin().await;
+    let k = admin_key(1);
+    let raised = |n: &Node| {
+        let dr = n.dr.clone();
+        async move {
+            dr.with_store(|s, _| {
+                Ok(s.cluster()
+                    .unwrap()
+                    .alerts
+                    .iter()
+                    .filter(|a| a.kind == "cluster.licence_exceeded")
+                    .count())
+            })
+            .await
+            .unwrap()
+        }
+    };
+    // Nothing wrong: nothing raised.
+    dr1.dr.health_alerts().await;
+    assert_eq!(raised(&dr1).await, 0);
+
+    // Two agents, then a licence for one: over the limit.
+    install_licence(&dr1, &k).await;
+    for n in [61u8, 62] {
+        let a = soor_core::NodeKey::from_seed(&[n; 32]);
+        let p = prost::Message::encode_to_vec(&soor_log::pb::AgentApproved {
+            node: Some(NodeId {
+                id: a.node_id().to_vec(),
+            }),
+            public_key: a.public_key().to_vec(),
+            hostname: format!("m{n}"),
+            ..Default::default()
+        });
+        let sig = cli::sign(&k, types::AGENT_APPROVED, vec![], &p).unwrap();
+        control(&dr1)
+            .await
+            .submit(types::AGENT_APPROVED, p, vec![sig], "", "")
+            .await
+            .unwrap();
+    }
+    let cluster_id = dr1.admin().await.status().await.unwrap().cluster_id;
+    let small = soor_auth::pb::Licence {
+        format_version: 1,
+        licence_id: vec![8; 16],
+        cluster_id,
+        company: "Test".into(),
+        max_agents: 1,
+        issued_ms: 2,
+        expires_ms: i64::MAX / 2,
+        ..Default::default()
+    };
+    let vendor = ed25519_dalek::SigningKey::from_bytes(&soor_auth::licence::TEST_VENDOR_SEED);
+    let p = cli::licence_installed(soor_auth::licence::sign(
+        &vendor,
+        soor_auth::licence::TEST_VENDOR_KEY_ID,
+        &small,
+    ));
+    let sig = cli::sign(&k, types::LICENCE_INSTALLED, vec![], &p).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::LICENCE_INSTALLED, p, vec![sig], "", "")
+        .await
+        .unwrap();
+
+    // Both DRs reach each other; only the lower one raises the alert, once.
+    for _ in 0..50 {
+        dr1.dr.pull_all().await;
+        dr2.dr.pull_all().await;
+        let seen = dr2
+            .dr
+            .with_store(|s, _| Ok(s.cluster().unwrap().agents_in_use()))
+            .await
+            .unwrap();
+        if seen == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    for _ in 0..2 {
+        dr1.dr.health_alerts().await;
+        dr2.dr.health_alerts().await;
+    }
+    let (n1, n2) = (raised(&dr1).await, raised(&dr2).await);
+    for _ in 0..50 {
+        dr1.dr.pull_all().await;
+        dr2.dr.pull_all().await;
+        if raised(&dr1).await == raised(&dr2).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(n1.max(n2), 1, "raised once, by one DR ({n1}, {n2})");
+    assert_eq!(raised(&dr1).await, 1);
+    assert_eq!(raised(&dr2).await, 1);
+    dr2.stop().await;
+    dr1.stop().await;
+}
