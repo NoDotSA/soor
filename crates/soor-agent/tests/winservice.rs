@@ -215,10 +215,16 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
         .unwrap();
 
     step("VSS as an administrator (is it there at all?)");
-    match soor_agent::vss::Shadows::create(&[PathBuf::from(r"C:\")]) {
-        Ok(_) => println!("VSS as an administrator: ok"),
-        Err(e) => println!("VSS as an administrator: {e}"),
-    }
+    let vss_here = match soor_agent::vss::Shadows::create(&[PathBuf::from(r"C:\")]) {
+        Ok(_) => {
+            println!("VSS as an administrator: ok");
+            true
+        }
+        Err(e) => {
+            println!("VSS as an administrator: {e} (not available here: not checked)");
+            false
+        }
+    };
     run("vssadmin", &["list", "writers"]);
 
     step("soor install");
@@ -341,13 +347,20 @@ fn the_service_backs_up_as_its_account_and_restores_through_the_helper() {
     let _ = std::fs::remove_dir_all(&base);
     println!(
         "\nVSS as the service account: {}",
-        if vss_ok { "ok" } else { "FAILED" }
+        match (vss_here, vss_ok) {
+            (false, _) => "not available on this machine",
+            (true, true) => "ok",
+            (true, false) => "FAILED",
+        }
     );
     println!(
         "change journal on the second run: {}",
         if journal_ok { "ok" } else { "FAILED" }
     );
-    assert!(vss_ok && journal_ok, "see the service log above");
+    assert!(
+        (vss_ok || !vss_here) && journal_ok,
+        "see the service log above"
+    );
     println!("ALL CHECKS PASSED");
 }
 

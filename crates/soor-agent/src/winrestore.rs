@@ -169,7 +169,11 @@ fn process_user(process: HANDLE) -> io::Result<String> {
         return Err(last());
     }
     // SAFETY: a new handle this function owns.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    token_user(&unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// The user of a token, as a SID string.
+fn token_user(token: &OwnedHandle) -> io::Result<String> {
     let mut buf = vec![0u64; 64];
     let mut len = 0u32;
     // SAFETY: `buf` is writable for its size in bytes.
@@ -188,6 +192,110 @@ fn process_user(process: HANDLE) -> io::Result<String> {
     // SAFETY: the call wrote a TOKEN_USER at the start of `buf`.
     let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
     sid_string(user.User.Sid)
+}
+
+/// The user at the other end of a pipe, as a SID string: the helper
+/// impersonates the client for a moment (it cannot open the token of a
+/// service account's process).
+fn pipe_client_user(pipe: &File) -> io::Result<String> {
+    use windows_sys::Win32::Security::RevertToSelf;
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    // SAFETY: an open, connected pipe; reverted below on every path.
+    if unsafe { ImpersonateNamedPipeClient(pipe.as_raw_handle()) } == 0 {
+        return Err(last());
+    }
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: this thread's impersonation token, opened as the helper
+    // itself; `token` receives a new handle owned below.
+    let ok = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut token) };
+    let err = last();
+    // SAFETY: ends the impersonation started above.
+    unsafe { RevertToSelf() };
+    if ok == 0 {
+        return Err(err);
+    }
+    // SAFETY: a new handle this function owns.
+    token_user(&unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// Lets SYSTEM duplicate handles into this process and query it, so the
+/// restore helper can hand files over (a service account's process does
+/// not allow it by default; SYSTEM gains nothing it could not take).
+fn allow_helper_handles() -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo,
+        NO_MULTIPLE_TRUSTEE, SE_KERNEL_OBJECT, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID,
+        TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE};
+    let mut old: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: this process's pseudo handle; `old` points into `sd`, freed
+    // below.
+    let r = unsafe {
+        GetSecurityInfo(
+            GetCurrentProcess(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut old,
+            std::ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(i32::try_from(r).unwrap_or(0)));
+    }
+    let system = wide("S-1-5-18");
+    let mut sid: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SID string; `sid` is freed below.
+    if unsafe { ConvertStringSidToSidW(system.as_ptr(), &raw mut sid) } == 0 {
+        // SAFETY: allocated by GetSecurityInfo.
+        unsafe { LocalFree(sd.cast()) };
+        return Err(last());
+    }
+    let ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: sid.cast(),
+        },
+    };
+    let mut new: *mut ACL = std::ptr::null_mut();
+    // SAFETY: one entry naming a valid SID; `old` is the current DACL.
+    let mut r = unsafe { SetEntriesInAclW(1, &raw const ea, old, &raw mut new) };
+    if r == 0 {
+        // SAFETY: this process's pseudo handle and a valid new DACL.
+        r = unsafe {
+            SetSecurityInfo(
+                GetCurrentProcess(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new,
+                std::ptr::null(),
+            )
+        };
+        // SAFETY: allocated by SetEntriesInAclW.
+        unsafe { LocalFree(new.cast()) };
+    }
+    // SAFETY: allocated by ConvertStringSidToSidW and GetSecurityInfo.
+    unsafe {
+        LocalFree(sid);
+        LocalFree(sd.cast());
+    }
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(i32::try_from(r).unwrap_or(0)));
+    }
+    Ok(())
 }
 
 /// This process's user, as a SID string.
@@ -235,6 +343,12 @@ fn start_service(name: &str) {
 /// not there yet. The server must be the helper's service process (or
 /// this process, in tests).
 pub fn connect(at: &Path) -> io::Result<File> {
+    static ALLOWED: std::sync::Once = std::sync::Once::new();
+    ALLOWED.call_once(|| {
+        if let Err(e) = allow_helper_handles() {
+            tracing::warn!(error = %e, "the restore helper may not be able to hand files over");
+        }
+    });
     let name: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut started = false;
@@ -558,17 +672,21 @@ fn connection(pipe: File, scope: &soor_helper::scope::Scope, allow: &str) -> Res
     }
     let client = open_process(pid, PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION)
         .map_err(|e| format!("client process: {e}"))?;
-    let user = process_user(client.as_raw_handle()).map_err(|e| e.to_string())?;
     let mut reply = PipeReply {
         pipe: pipe.try_clone().map_err(|e| e.to_string())?,
         client,
     };
+    let check = pipe.try_clone().map_err(|e| e.to_string())?;
+    let mut input = io::BufReader::new(pipe);
+    // Impersonation needs data read from the pipe first: the client's
+    // first request, kept in the buffer for the session.
+    io::BufRead::fill_buf(&mut input).map_err(|e| format!("first request: {e}"))?;
+    let user = pipe_client_user(&check).map_err(|e| format!("client user: {e}"))?;
     if user != allow {
         use soor_helper::restore::Reply;
         let _ = reply.line("no only the agent's service account may restore through the helper");
         return Err(format!("refused a client running as {user}"));
     }
-    let mut input = io::BufReader::new(pipe);
     soor_helper::restore::session(
         &mut crate::winbeneath::System,
         scope,
