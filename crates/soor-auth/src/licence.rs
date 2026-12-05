@@ -26,15 +26,47 @@ pub const TEST_VENDOR_SEED: [u8; 32] = [0x7e; 32];
 /// Its key ID.
 pub const TEST_VENDOR_KEY_ID: u32 = 9_999;
 
-/// The vendor public keys this build trusts, by key ID. Release builds
-/// trust none until the vendor's keys exist.
+/// The vendor public keys file, built in: `<key ID> <public key hex>` per
+/// line (`soor-vendor keygen` prints the line). Release builds trust only
+/// these keys.
+const VENDOR_KEYS_FILE: &str = include_str!("../vendor-keys.txt");
+
+/// A vendor key's ID: the first four bytes of BLAKE3 of its public key
+/// (little-endian), so the ID names the key without a registry.
+pub fn key_id(public_key: &[u8; 32]) -> u32 {
+    let h = blake3::hash(public_key);
+    let b = h.as_bytes();
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Parses a vendor keys file; lines that do not parse, or whose ID does
+/// not match their key, are skipped.
+pub fn parse_vendor_keys(text: &str) -> Vec<(u32, [u8; 32])> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let (id, key) = l.split_once(char::is_whitespace)?;
+            let id: u32 = id.parse().ok()?;
+            let key: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
+                .decode(key.trim().as_bytes())
+                .ok()?
+                .try_into()
+                .ok()?;
+            (key_id(&key) == id).then_some((id, key))
+        })
+        .collect()
+}
+
+/// The vendor public keys this build trusts, by key ID: those of the
+/// built-in file, and in debug builds (tests) the test key.
 pub fn vendor_keys() -> Vec<(u32, [u8; 32])> {
+    let mut keys = parse_vendor_keys(VENDOR_KEYS_FILE);
     if cfg!(debug_assertions) {
         let k = ed25519_dalek::SigningKey::from_bytes(&TEST_VENDOR_SEED);
-        vec![(TEST_VENDOR_KEY_ID, k.verifying_key().to_bytes())]
-    } else {
-        Vec::new()
+        keys.push((TEST_VENDOR_KEY_ID, k.verifying_key().to_bytes()));
     }
+    keys
 }
 
 /// Where a licence stands at a given time.

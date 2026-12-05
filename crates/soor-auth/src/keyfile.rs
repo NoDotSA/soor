@@ -9,9 +9,10 @@
 //! ```
 //!
 //! The cluster root CA key file has the same layout with magic "SOORCA01"
-//! and AAD "soor root ca key v1"; the trailing ID is BLAKE3 of its public
-//! key. A distinct magic and AAD keep the two from being mistaken for each
-//! other.
+//! and AAD "soor root ca key v1", and the vendor's licence signing key
+//! magic "SOORVND1" and AAD "soor vendor key v1"; the trailing ID is BLAKE3
+//! of the public key. A distinct magic and AAD keep them from being
+//! mistaken for each other.
 
 use std::path::Path;
 
@@ -40,6 +41,11 @@ const ROOT: Format = Format {
     magic: b"SOORCA01",
     aad: b"soor root ca key v1",
     what: "root CA key file",
+};
+const VENDOR: Format = Format {
+    magic: b"SOORVND1",
+    aad: b"soor vendor key v1",
+    what: "vendor key file",
 };
 const LEN: usize = 8 + 16 + 12 + 24 + 48 + 32;
 const MIN_PASSPHRASE: usize = 12;
@@ -100,6 +106,16 @@ pub fn lock_root(key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u
     lock_as(ROOT, key, passphrase, cost)
 }
 
+/// Encodes the vendor's licence signing key as a vendor key file.
+pub fn lock_vendor(key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u8>, Error> {
+    lock_as(VENDOR, key, passphrase, cost)
+}
+
+/// Unlocks a vendor key file.
+pub fn unlock_vendor(file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
+    unlock_as(VENDOR, file, passphrase)
+}
+
 fn lock_as(f: Format, key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u8>, Error> {
     let salt: [u8; 16] = random()?;
     let nonce: [u8; 24] = random()?;
@@ -137,6 +153,8 @@ fn id_of(f: Format, file: &[u8]) -> Result<[u8; 32], Error> {
     if file.len() != LEN || file.get(..8) != Some(f.magic.as_slice()) {
         return Err(Error::Malformed(if f.magic == ADMIN.magic {
             "not an admin key file"
+        } else if f.magic == VENDOR.magic {
+            "not a vendor key file"
         } else {
             "not a root CA key file"
         }));

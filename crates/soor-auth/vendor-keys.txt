@@ -1,0 +1,5 @@
+# The vendor's licence signing public keys, built into every DR: licences
+# signed by any other key are refused. One line per key:
+#   <key ID> <public key, 64 hex>
+# `soor-vendor keygen` creates a key (kept offline) and prints its line.
+# Keep old lines while licences signed with them are still in use.

@@ -109,3 +109,55 @@ fn expiry_has_a_thirty_day_grace() {
     assert_eq!(licence::standing(&l, exp + 29 * day), Standing::Grace);
     assert_eq!(licence::standing(&l, exp + 30 * day), Standing::Expired);
 }
+
+#[test]
+fn vendor_keys_are_listed_by_an_id_derived_from_the_key() {
+    let k = ed25519_dalek::SigningKey::from_bytes(&[3; 32])
+        .verifying_key()
+        .to_bytes();
+    let id = licence::key_id(&k);
+    let other = ed25519_dalek::SigningKey::from_bytes(&[4; 32])
+        .verifying_key()
+        .to_bytes();
+    let text = format!(
+        "# comment\n\n{id} {}\n{} {}\nnot a line\n",
+        hex(&k),
+        id,
+        hex(&other)
+    );
+    // The second line names the wrong key for its ID: skipped.
+    assert_eq!(licence::parse_vendor_keys(&text), vec![(id, k)]);
+    // The built-in list (empty until the vendor's key exists) plus, in
+    // tests, the test key.
+    assert!(
+        licence::vendor_keys()
+            .iter()
+            .any(|(i, _)| *i == TEST_VENDOR_KEY_ID)
+    );
+}
+
+#[test]
+fn a_vendor_key_file_is_not_an_admin_key_file() {
+    use soor_auth::keyfile;
+    let cost = keyfile::Cost {
+        m_cost_kib: 8,
+        t_cost: 1,
+        p: 1,
+    };
+    let k = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let file = keyfile::lock_vendor(&k, "a long passphrase", cost).unwrap();
+    assert_eq!(
+        keyfile::unlock_vendor(&file, "a long passphrase")
+            .unwrap()
+            .to_bytes(),
+        k.to_bytes()
+    );
+    assert!(keyfile::unlock_vendor(&file, "a wrong passphrase").is_err());
+    assert!(keyfile::unlock(&file, "a long passphrase").is_err());
+    let admin = keyfile::lock(&k, "a long passphrase", cost).unwrap();
+    assert!(keyfile::unlock_vendor(&admin, "a long passphrase").is_err());
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
