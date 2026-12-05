@@ -25,7 +25,13 @@ pub struct Session {
     pub role: String,
     pub proof: soor_proto::v1::SessionProof,
     pub not_after_ms: u64,
+    /// When the person was last found in the cluster log with this role.
+    pub checked_ms: u64,
 }
+
+/// How often a session's person is looked up again (removed users and
+/// role changes take effect within this time).
+pub const RECHECK_MS: u64 = 5 * 60_000;
 
 /// A prepared admin action waiting for its passkey signature.
 #[derive(Clone, Debug)]
@@ -35,6 +41,9 @@ struct Pending {
     payload: Vec<u8>,
     principal: Vec<u8>,
     not_after_ms: u64,
+    /// The DR it must go to (a join or enrollment waiting there), if any.
+    dr: Option<usize>,
+    join_code: String,
 }
 
 #[derive(Default)]
@@ -89,6 +98,36 @@ impl Mgmt {
         let mut s = self.dash.sessions.lock().ok()?;
         s.retain(|_, x| x.not_after_ms > now);
         s.get(id).cloned()
+    }
+
+    /// The session, looked up again in the cluster log when due: ended if
+    /// the person was removed, with their current role otherwise.
+    pub async fn current_session(&self, id: &str) -> Option<Session> {
+        let mut s = self.session(id)?;
+        let now = self.now();
+        if now.saturating_sub(s.checked_ms) < RECHECK_MS {
+            return Some(s);
+        }
+        let view = self.conn(&s.cluster).await.ok()?.view().await.ok()?;
+        let Some(p) = view.principals.iter().find(|p| p.id == s.principal) else {
+            self.sign_out(id);
+            return None;
+        };
+        s.role = p.role.clone();
+        s.checked_ms = now;
+        if let Ok(mut all) = self.dash.sessions.lock() {
+            all.insert(id.to_owned(), s.clone());
+        }
+        Some(s)
+    }
+
+    /// Makes every session due for a new lookup (tests).
+    pub fn recheck_sessions(&self) {
+        if let Ok(mut all) = self.dash.sessions.lock() {
+            for s in all.values_mut() {
+                s.checked_ms = 0;
+            }
+        }
     }
 
     pub fn sign_out(&self, id: &str) {
@@ -169,6 +208,7 @@ impl Mgmt {
                 assertion: a.encode_to_vec(),
             },
             not_after_ms: not_after,
+            checked_ms: self.now(),
         };
         let id = hex::encode(random::<32>()?);
         if let Ok(mut s) = self.dash.sessions.lock() {
@@ -203,6 +243,8 @@ impl Mgmt {
                 .map_err(|_| Error("request_id: 32 hex characters".into()))?;
             Ok(id)
         };
+        let mut at_dr = None;
+        let mut join_code = String::new();
         let (kind, payload) = match field(body, "action").as_str() {
             "approve" => (types::REQUEST_APPROVED, cli::approve(&req_id()?)),
             "cancel" => (
@@ -239,6 +281,129 @@ impl Mgmt {
                 .map_err(err)?;
                 (types::RESTORE_REQUESTED, p)
             }
+            "agent-approve" | "agent-succeed" => {
+                let code = field(body, "code");
+                let (dr, a) = self.pending_enrollment(&s.cluster, &code).await?;
+                at_dr = Some(dr);
+                if field(body, "action") == "agent-approve" {
+                    (types::AGENT_APPROVED, a.encode_to_vec())
+                } else {
+                    let old = hex32(&field(body, "old"), "old machine")?;
+                    (
+                        types::AGENT_SUCCEEDED,
+                        soor_log::pb::AgentSucceeded {
+                            old_node: Some(node(&old)),
+                            node: a.node,
+                            public_key: a.public_key,
+                            hostname: a.hostname,
+                            reason: field(body, "reason"),
+                        }
+                        .encode_to_vec(),
+                    )
+                }
+            }
+            "agent-revoke" => (
+                types::AGENT_REVOKED,
+                soor_log::pb::AgentRevoked {
+                    node: Some(node(&hex32(&field(body, "agent"), "machine")?)),
+                    reason: field(body, "reason"),
+                }
+                .encode_to_vec(),
+            ),
+            "agent-retire" => (
+                types::AGENT_RETIRED,
+                soor_log::pb::AgentRetired {
+                    node: Some(node(&hex32(&field(body, "agent"), "machine")?)),
+                    reason: field(body, "reason"),
+                    keep_snapshots: !field(body, "keep").is_empty(),
+                }
+                .encode_to_vec(),
+            ),
+            "dr-approve" => {
+                let code = field(body, "code");
+                let mut found = None;
+                for (i, mut c) in self.conns(&s.cluster).await? {
+                    if let Ok(j) = c.pending_join(&code).await {
+                        found = Some((i, j));
+                        break;
+                    }
+                }
+                let (i, mut j) =
+                    found.ok_or_else(|| Error("no DR is waiting to join with that code".into()))?;
+                j.immutable = !field(body, "immutable").is_empty();
+                at_dr = Some(i);
+                join_code = code;
+                (types::DR_JOINED, j.encode_to_vec())
+            }
+            "dr-remove" => (
+                types::DR_REMOVED,
+                cli::dr_removed(&hex32(&field(body, "node"), "DR")?, &field(body, "reason")),
+            ),
+            "token-revoke" => (
+                types::ENROLLMENT_TOKEN_REVOKED,
+                soor_log::pb::EnrollmentTokenRevoked {
+                    token_id: hex::decode(field(body, "token"))
+                        .map_err(|_| Error("token: hex".into()))?,
+                    reason: field(body, "reason"),
+                }
+                .encode_to_vec(),
+            ),
+            "licence-install" => (
+                types::LICENCE_INSTALLED,
+                cli::licence_installed(crate::unb64(&field(body, "file"))?),
+            ),
+            "licence-release" => {
+                let v = self.conn(&s.cluster).await?.view().await.map_err(err)?;
+                let st = v.status.unwrap_or_default();
+                if st.licence_id.is_empty() {
+                    return Err(Error("no licence is installed".into()));
+                }
+                (
+                    types::LICENCE_RELEASED,
+                    cli::licence_released(&st.cluster_id, &st.licence_id, &field(body, "reason")),
+                )
+            }
+            "user-add" => {
+                let role = match field(body, "role").as_str() {
+                    "auditor" => 2,
+                    _ => 1,
+                };
+                let pk =
+                    soor_auth::passkey::decode_credential(&field(body, "passkey")).map_err(err)?;
+                let (_, p) = cli::user_added(&field(body, "name"), role, &[pk]).map_err(err)?;
+                (types::USER_ADDED, p)
+            }
+            "user-remove" => (
+                types::USER_REMOVED,
+                cli::user_removed(&hex16(&field(body, "user"))?, &field(body, "reason")),
+            ),
+            "user-role" => (
+                types::USER_ROLE_CHANGED,
+                cli::user_role_changed(
+                    &hex16(&field(body, "user"))?,
+                    if field(body, "role") == "auditor" {
+                        2
+                    } else {
+                        1
+                    },
+                ),
+            ),
+            "alert-target-remove" => (
+                types::ALERT_TARGET_CHANGED,
+                cli::alert_target_removed(&field(body, "target")),
+            ),
+            "setting" => (
+                types::SETTING_CHANGED,
+                cli::setting(&field(body, "key"), &field(body, "value")),
+            ),
+            "quorum" => (
+                types::QUORUM_MODE_CHANGED,
+                cli::quorum(
+                    !field(body, "enabled").is_empty(),
+                    field(body, "days").parse().unwrap_or(7),
+                    0,
+                ),
+            ),
             "raw" => {
                 let kind = field(body, "entry_type");
                 let payload = crate::unb64(&field(body, "payload"))?;
@@ -255,6 +420,15 @@ impl Mgmt {
             }
             other => return Err(Error(format!("unknown action {other}"))),
         };
+        // As a request (Quorum mode, or a slow-track action): the action
+        // becomes the request's payload. Quorum mode changes always are.
+        let (kind, payload) =
+            if !field(body, "as_request").is_empty() || kind == types::QUORUM_MODE_CHANGED {
+                let (_, p) = cli::request(kind, payload, &field(body, "reason")).map_err(err)?;
+                (types::REQUEST_CREATED, p)
+            } else {
+                (kind, payload)
+            };
         let requester: [u8; 32] = s
             .principal
             .as_slice()
@@ -290,6 +464,8 @@ impl Mgmt {
                     payload,
                     principal: s.principal.clone(),
                     not_after_ms: a.not_after_ms,
+                    dr: at_dr,
+                    join_code: join_code.clone(),
                 },
             );
         }
@@ -322,12 +498,52 @@ impl Mgmt {
             )?)),
         }
         .encode_to_vec();
-        let seq = self
-            .conn(&p.cluster)
-            .await?
-            .submit(&p.kind, p.payload, vec![signed], "", "")
+        let mut conn = match p.dr {
+            Some(i) => self.conn_to(&p.cluster, i).await?,
+            None => self.conn(&p.cluster).await?,
+        };
+        let seq = conn
+            .submit(&p.kind, p.payload, vec![signed], "", &p.join_code)
             .await
             .map_err(err)?;
         Ok(json!({ "seq": seq }))
+    }
+}
+
+fn node(id: &[u8; 32]) -> soor_core::catalogue::pb::NodeId {
+    soor_core::catalogue::pb::NodeId { id: id.to_vec() }
+}
+
+fn hex32(s: &str, what: &str) -> Result<[u8; 32], Error> {
+    let mut b = [0u8; 32];
+    hex::decode_to_slice(s.trim(), &mut b)
+        .map_err(|_| Error(format!("{what}: 64 hex characters")))?;
+    Ok(b)
+}
+
+fn hex16(s: &str) -> Result<[u8; 16], Error> {
+    let mut b = [0u8; 16];
+    hex::decode_to_slice(s.trim(), &mut b).map_err(|_| Error("ID: 32 hex characters".into()))?;
+    Ok(b)
+}
+
+impl Mgmt {
+    /// The enrollment waiting with `code` on one of the cluster's DRs (an
+    /// agent enrolls with one DR; its approval must be written there).
+    async fn pending_enrollment(
+        &self,
+        cluster: &str,
+        code: &str,
+    ) -> Result<(usize, soor_log::pb::AgentApproved), Error> {
+        for (i, mut c) in self.conns(cluster).await? {
+            if let Ok(found) = c.pending_enroll(code, false).await
+                && let [p] = found.as_slice()
+            {
+                let a = soor_log::pb::AgentApproved::decode(p.as_slice())
+                    .map_err(|_| Error("malformed pending enrollment".into()))?;
+                return Ok((i, a));
+            }
+        }
+        Err(Error("no machine is waiting with that code".into()))
     }
 }

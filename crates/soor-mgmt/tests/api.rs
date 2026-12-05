@@ -637,6 +637,95 @@ async fn people_sign_in_with_passkeys_and_their_role_decides_what_they_may_do() 
         "{r}"
     );
 
+    // More dashboard actions: a role change, a removal, a setting as a request.
+    let act = |body: serde_json::Value| {
+        let ad = ad.clone();
+        let adminpk = &adminpk;
+        async move {
+            let (code, _, b) = http2(
+                addr,
+                "POST",
+                "/api/v1/clusters/main/action/prepare",
+                Some(&ad),
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(code, 200, "{b}");
+            let prep: serde_json::Value = serde_json::from_str(&b).unwrap();
+            let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(prep["challenge"].as_str().unwrap())
+                .unwrap();
+            let mut fin = adminpk.sign(&challenge);
+            fin["action"] = prep["action"].clone();
+            let (code, _, b) = http2(
+                addr,
+                "POST",
+                "/api/v1/clusters/main/action/finish",
+                Some(&ad),
+                &fin.to_string(),
+            )
+            .await;
+            (code, b)
+        }
+    };
+    let vic = m.view("main").await.unwrap()["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "Vic")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, b) =
+        act(serde_json::json!({"action": "user-role", "user": vic, "role": "auditor"})).await;
+    assert_eq!(code, 200, "{b}");
+    let users = m.view("main").await.unwrap()["users"].clone();
+    assert!(
+        users
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["name"] == "Vic" && u["role"] == "auditor"),
+        "{users}"
+    );
+    let (code, b) =
+        act(serde_json::json!({"action": "user-remove", "user": vic, "reason": "left"})).await;
+    assert_eq!(code, 200, "{b}");
+    assert!(
+        sign_in(addr, &viewer).await.is_err(),
+        "a removed user cannot sign in"
+    );
+    // Their open session ends at the next lookup.
+    let (code, _, _) = http2(addr, "GET", "/api/v1/clusters/main", Some(&v), "").await;
+    assert_eq!(code, 200);
+    m.recheck_sessions();
+    let (code, _, _) = http2(addr, "GET", "/api/v1/clusters/main", Some(&v), "").await;
+    assert_eq!(code, 401);
+    let before = m.requests("main").await.unwrap().as_array().unwrap().len();
+    let (code, b) = act(serde_json::json!({"action": "setting", "key": "update.soak_days", "value": "3", "as_request": "on", "reason": "faster"})).await;
+    assert_eq!(code, 200, "{b}");
+    assert_eq!(
+        m.requests("main").await.unwrap().as_array().unwrap().len(),
+        before + 1
+    );
+    // Unknown enrollment codes are refused before anything is signed.
+    let (code, _, b) = http2(
+        addr,
+        "POST",
+        "/api/v1/clusters/main/action/prepare",
+        Some(&ad),
+        r#"{"action":"agent-approve","code":"ABCD-1234"}"#,
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert!(b.contains("no machine is waiting"), "{b}");
+    // The cluster page offers the forms to admins only.
+    let (_, _, page) = http2(addr, "GET", "/clusters/main", Some(&ad), "").await;
+    assert!(page.contains("data-action=\"dr-approve\""), "{page}");
+    let (_, _, page) = http2(addr, "GET", "/clusters/main", Some(&a), "").await;
+    assert!(!page.contains("act-form"));
+
     // A restore requested from the dashboard, signed with the passkey.
     let agent = soor_core::NodeKey::from_seed(&[77; 32]);
     let p = prost::Message::encode_to_vec(&soor_log::pb::AgentApproved {

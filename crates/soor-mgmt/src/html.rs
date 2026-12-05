@@ -228,6 +228,9 @@ pub fn cluster(v: &Value, role: &str) -> String {
             esc(&s(v, "cluster"))
         ));
     }
+    if role == "admin" {
+        b.push_str(&actions(&name));
+    }
     b.push_str("<h2>Alerts</h2>");
     b.push_str(&table(
         v,
@@ -412,7 +415,36 @@ async function requestRestore(form) {
   await post(base + 'finish', Object.assign({ action: p.action }, assertionBody(cred)));
   location.reload();
 }
+async function signForm(form) {
+  const cluster = form.dataset.cluster;
+  const base = '/api/v1/clusters/' + encodeURIComponent(cluster) + '/action/';
+  const body = { action: form.dataset.action };
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    if (el.type === 'checkbox') { if (el.checked) body[el.name] = 'on'; continue; }
+    if (el.type === 'file') {
+      const f = el.files[0];
+      if (!f) throw new Error('choose a file');
+      const buf = new Uint8Array(await f.arrayBuffer());
+      body[el.name] = btoa(String.fromCharCode(...buf));
+      continue;
+    }
+    body[el.name] = el.value;
+  }
+  const p = await post(base + 'prepare', body);
+  if (!confirm('Sign: ' + p.summary + '?')) return;
+  const cred = await navigator.credentials.get({ publicKey: {
+    challenge: b64u.dec(p.challenge), rpId: p.rp_id, userVerification: 'required',
+    allowCredentials: p.allow.map((id) => ({ type: 'public-key', id: b64u.dec(id) })),
+  } });
+  await post(base + 'finish', Object.assign({ action: p.action }, assertionBody(cred)));
+  location.reload();
+}
 document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('form.act-form').forEach((f) => f.addEventListener('submit', (e) => {
+    e.preventDefault();
+    signForm(f).catch((err) => alert(String(err.message || err)));
+  }));
   const rf = document.getElementById('restore');
   if (rf) rf.addEventListener('submit', (e) => { e.preventDefault(); requestRestore(rf).catch((err) => say(String(err.message || err))); });
   const wrap = (f) => (e) => f(e.target).catch((err) => say(String(err.message || err)));
@@ -421,3 +453,143 @@ document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('button.act').forEach((b) => b.addEventListener('click', wrap(act)));
 });
 "#;
+
+/// One action form: `fields` are (name, placeholder or "checkbox:label").
+fn form(cluster: &str, action: &str, title: &str, fields: &[(&str, &str)]) -> String {
+    let inputs: String = fields
+        .iter()
+        .map(|(n, p)| match p.strip_prefix("checkbox:") {
+            Some(label) => format!(
+                "<label><input type=\"checkbox\" name=\"{n}\" value=\"on\"> {}</label> ",
+                esc(label)
+            ),
+            None if *n == "role" => {
+                "<select name=\"role\"><option>viewer</option><option>auditor</option></select> "
+                    .to_owned()
+            }
+            None if *n == "file" => "<input type=\"file\" name=\"file\"> ".to_owned(),
+            None => format!("<input name=\"{n}\" placeholder=\"{}\"> ", esc(p)),
+        })
+        .collect();
+    format!(
+        "<form class=\"act-form\" data-cluster=\"{}\" data-action=\"{action}\"><b>{}</b> {inputs}<label><input type=\"checkbox\" name=\"as_request\" value=\"on\"> as a request</label> <button>Sign</button></form>",
+        esc(cluster),
+        esc(title)
+    )
+}
+
+/// Admin actions, each signed with the admin's passkey.
+fn actions(cluster: &str) -> String {
+    let forms = [
+        form(
+            cluster,
+            "agent-approve",
+            "Approve a machine",
+            &[("code", "code it shows")],
+        ),
+        form(
+            cluster,
+            "agent-succeed",
+            "Approve as successor",
+            &[
+                ("code", "new machine's code"),
+                ("old", "old machine ID"),
+                ("reason", "reason"),
+            ],
+        ),
+        form(
+            cluster,
+            "agent-revoke",
+            "Revoke a machine",
+            &[("agent", "machine ID"), ("reason", "reason")],
+        ),
+        form(
+            cluster,
+            "agent-retire",
+            "Retire a machine",
+            &[
+                ("agent", "machine ID"),
+                ("reason", "reason"),
+                ("keep", "checkbox:keep its snapshots"),
+            ],
+        ),
+        form(
+            cluster,
+            "dr-approve",
+            "Admit a DR",
+            &[("code", "join code"), ("immutable", "checkbox:immutable")],
+        ),
+        form(
+            cluster,
+            "dr-remove",
+            "Remove a DR",
+            &[("node", "DR node ID"), ("reason", "reason")],
+        ),
+        form(
+            cluster,
+            "token-revoke",
+            "Revoke an enrollment token",
+            &[("token", "token ID"), ("reason", "reason")],
+        ),
+        form(
+            cluster,
+            "user-add",
+            "Add a user",
+            &[
+                ("name", "name"),
+                ("role", ""),
+                ("passkey", "passkey line from /register"),
+            ],
+        ),
+        form(
+            cluster,
+            "user-role",
+            "Change a user's role",
+            &[("user", "user ID"), ("role", "")],
+        ),
+        form(
+            cluster,
+            "user-remove",
+            "Remove a user",
+            &[("user", "user ID"), ("reason", "reason")],
+        ),
+        form(
+            cluster,
+            "licence-install",
+            "Install a licence",
+            &[("file", "")],
+        ),
+        form(
+            cluster,
+            "licence-release",
+            "Release the licence",
+            &[("reason", "reason")],
+        ),
+        form(
+            cluster,
+            "alert-target-remove",
+            "Remove an alert target",
+            &[("target", "target ID")],
+        ),
+        form(
+            cluster,
+            "setting",
+            "Change a setting",
+            &[("key", "e.g. update.version"), ("value", "value")],
+        ),
+        form(
+            cluster,
+            "quorum",
+            "Quorum mode",
+            &[
+                ("enabled", "checkbox:on"),
+                ("days", "slow track days (7-30)"),
+                ("reason", "reason"),
+            ],
+        ),
+    ];
+    format!(
+        "<h2>Actions</h2><p>Each is signed with your passkey; DRs check the signature. Enrollment tokens, alert targets, key rotation and updates stay on the command line (they need secrets or files this page must not see).</p>{}",
+        forms.concat()
+    )
+}

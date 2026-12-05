@@ -272,7 +272,59 @@ impl Mgmt {
         self.conn(cluster).await?.audit(r).await.map_err(err)
     }
 
-    async fn conn(&self, cluster: &str) -> Result<soor_dr::admin_cli::Conn, Error> {
+    /// Connections to every reachable DR of `cluster`, with its index.
+    pub(crate) async fn conns(
+        &self,
+        cluster: &str,
+    ) -> Result<Vec<(usize, soor_dr::admin_cli::Conn)>, Error> {
+        let c = self
+            .clusters
+            .iter()
+            .find(|c| c.name == cluster)
+            .ok_or_else(|| Error(format!("no cluster named {cluster}")))?;
+        let mut out = Vec::new();
+        for (i, d) in c.dr.iter().enumerate() {
+            let Ok(Some(addr)) = tokio::net::lookup_host(d.address.as_str())
+                .await
+                .map(|mut a| a.next())
+            else {
+                continue;
+            };
+            if let Ok(conn) =
+                soor_dr::admin_cli::Conn::connect_as(&self.key, addr, node_id(&d.node_id)?).await
+            {
+                out.push((i, conn));
+            }
+        }
+        if out.is_empty() {
+            return Err(Error("no DR reachable".into()));
+        }
+        Ok(out)
+    }
+
+    /// A connection to the `i`-th DR of `cluster`.
+    pub(crate) async fn conn_to(
+        &self,
+        cluster: &str,
+        i: usize,
+    ) -> Result<soor_dr::admin_cli::Conn, Error> {
+        let d = self
+            .clusters
+            .iter()
+            .find(|c| c.name == cluster)
+            .and_then(|c| c.dr.get(i))
+            .ok_or_else(|| Error("no such DR".into()))?;
+        let addr = tokio::net::lookup_host(d.address.as_str())
+            .await
+            .map_err(err)?
+            .next()
+            .ok_or_else(|| Error("no address".into()))?;
+        soor_dr::admin_cli::Conn::connect_as(&self.key, addr, node_id(&d.node_id)?)
+            .await
+            .map_err(err)
+    }
+
+    pub(crate) async fn conn(&self, cluster: &str) -> Result<soor_dr::admin_cli::Conn, Error> {
         let c = self
             .clusters
             .iter()
@@ -733,7 +785,11 @@ pub async fn handle(m: Arc<Mgmt>, req: Request<Incoming>) -> Response<Body> {
             &format!("soor_token={token}; HttpOnly; Secure; SameSite=Strict; Path=/"),
         );
     }
-    let caller = if let Some(s) = cookie(&req, "soor_session").and_then(|id| m.session(&id)) {
+    let session = match cookie(&req, "soor_session") {
+        Some(id) => m.current_session(&id).await,
+        None => None,
+    };
+    let caller = if let Some(s) = session {
         Some(Caller::Session(s))
     } else {
         token_of(&req).and_then(|t| m.token(&t)).map(Caller::Token)
