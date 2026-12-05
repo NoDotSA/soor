@@ -763,6 +763,18 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
                 )
             },
         ),
+        types::SNAPSHOT_REKEYED => pb::SnapshotRekeyed::decode(payload).map_or_else(
+            |_| "malformed".into(),
+            |r| {
+                format!(
+                    "swap snapshot {} to {} copies re-sealed under key {} (staged on DR {}); its old copies are then removed",
+                    hex::encode(&r.snapshot_id),
+                    r.manifest_chunks,
+                    r.key_id,
+                    hex::encode(r.staged_on.get(..8).unwrap_or_default())
+                )
+            },
+        ),
         types::REQUEST_CREATED => pb::RequestCreated::decode(payload).map_or_else(
             |_| "malformed".into(),
             |r| {

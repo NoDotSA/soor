@@ -99,6 +99,59 @@ impl Viewer {
         })
     }
 
+    /// Signs an entry with the admin key and submits it (as a request
+    /// when `request`: Quorum mode). Returns the logged entry's sequence.
+    pub async fn submit(
+        &self,
+        kind: &str,
+        payload: Vec<u8>,
+        request: bool,
+        reason: &str,
+    ) -> Result<u64, Error> {
+        let admin = self
+            .admin
+            .as_ref()
+            .ok_or_else(|| Error::Usage("an admin key file is needed (--admin-key)".into()))?;
+        let (kind, payload) = if request {
+            let mut id = [0u8; 16];
+            getrandom::fill(&mut id).map_err(|_| Error::Core(soor_core::Error::Random))?;
+            let p = prost::Message::encode_to_vec(&soor_log::pb::RequestCreated {
+                request_id: id.to_vec(),
+                entry_type: kind.to_owned(),
+                payload,
+                reason: reason.to_owned(),
+            });
+            (soor_log::entry::types::REQUEST_CREATED, p)
+        } else {
+            (kind, payload)
+        };
+        let requester = soor_auth::action::admin_id(&admin.verifying_key().to_bytes());
+        let action = soor_auth::action::Action::new(
+            kind,
+            Vec::new(),
+            &payload,
+            requester,
+            crate::client::now_ms(),
+            5 * 60_000,
+        )
+        .map_err(|e| Error::Usage(e.to_string()))?;
+        let sig = prost::Message::encode_to_vec(&soor_auth::action::sign(admin, &action));
+        let r = self
+            .client()
+            .await?
+            .submit(soor_proto::v1::SubmitReq {
+                entry_type: kind.to_owned(),
+                payload: payload.to_vec(),
+                admin_sigs: vec![sig],
+                setup_code: String::new(),
+                join_code: String::new(),
+            })
+            .await
+            .map_err(status)?
+            .into_inner();
+        Ok(r.seq)
+    }
+
     async fn client(&self) -> Result<ControlClient<Channel>, Error> {
         Ok(ControlClient::new(channel(self.dr, self.dr_id).await?)
             .max_decoding_message_size(soor_proto::MAX_GRPC_MESSAGE))

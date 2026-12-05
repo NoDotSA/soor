@@ -85,6 +85,10 @@ service Backup {
   rpc GetChunks(GetChunksReq) returns (stream GotChunk);
   rpc StageManifest(stream ManifestPart) returns (Ack);
   rpc CommitSnapshot(CommitReq) returns (CommitResp);
+  // A chunk list re-sealed under the current key for a committed snapshot
+  // (any machine's), uploaded in this session: staged until an admin's
+  // SnapshotRekeyed names it. Closes the session.
+  rpc StageRekey(StageRekeyReq) returns (StageRekeyResp);
   rpc ListSnapshots(ListSnapshotsReq) returns (ListSnapshotsResp);
   rpc RestorePrepare(RestorePrepareReq) returns (stream RestoreStatus);
   // A restore test's result, logged by the DR (RestoreVerified).
@@ -165,6 +169,18 @@ message CommitReq {
   RetentionPolicy retention = 12;  // the group's policy
 }
 message CommitResp { bytes snapshot_id = 1; Hlc committed_at = 2; }
+message StageRekeyReq {
+  bytes session_id = 1;
+  bytes snapshot_id = 2;
+  ChunkPtr root = 3;               // the record for a database log segment
+  ChunkPtr snapshot_record = 4;
+  repeated ChunkPtr all_chunks = 5; // added to what the session staged
+}
+message StageRekeyResp {
+  bytes manifest_hash = 1;         // what SnapshotRekeyed names
+  uint64 manifest_chunks = 2;
+  bytes staged_on = 3;             // this DR's node ID
+}
 
 message ListSnapshotsReq { NodeId agent = 1; }
 message SnapshotInfo {

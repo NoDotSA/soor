@@ -123,6 +123,58 @@ pub(crate) struct RestoreProgress {
     pub at_ms: u64,
 }
 
+/// Swaps snapshots an admin rekeyed, when the list staged here (or what a
+/// snapshot already references) matches the entry. Problems are logged;
+/// the next tick or a peer pull tries again.
+pub(crate) fn apply_local_rekeys(s: &mut Store, c: &soor_log::cluster::Cluster, immutable: bool) {
+    for (id, rk) in &c.rekeys {
+        let r = (|| -> Result<bool, soor_store::Error> {
+            let Some(m) = s.snapshot(id)? else {
+                return Ok(false);
+            };
+            if m.root == rk.root && m.snapshot_record == rk.snapshot_record {
+                return Ok(false);
+            }
+            let want = (rk.manifest_hash, rk.manifest_chunks);
+            let chunks = if s.manifest_list_hash(id)? == Some(want) {
+                // The list is already this one (an index restored from before
+                // the swap): only the root and record are behind.
+                s.manifest(id)?.unwrap_or_default()
+            } else {
+                match s.staged_rekey(id)? {
+                    Some(st)
+                        if st.root == rk.root
+                            && st.snapshot_record == rk.snapshot_record
+                            && soor_store::store::list_hash(&st.chunks) == want =>
+                    {
+                        st.chunks
+                    }
+                    _ => return Ok(false),
+                }
+            };
+            s.rekey_snapshot(
+                id,
+                rk.root,
+                rk.snapshot_record,
+                &chunks,
+                rk.manifest_hash,
+                rk.manifest_chunks,
+                immutable,
+            )?;
+            Ok(true)
+        })();
+        match r {
+            Ok(true) => {
+                tracing::warn!(snapshot = %hex::encode(id), key_id = rk.key_id, "snapshot swapped to re-sealed copies");
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(snapshot = %hex::encode(id), error = %e, "could not swap a rekeyed snapshot yet");
+            }
+        }
+    }
+}
+
 /// How long a restore hold lasts; agents renew it while they restore.
 pub const RESTORE_HOLD_MS: u64 = 24 * 60 * 60 * 1000;
 /// How often restore mode reports, and how long it waits for a snapshot to
@@ -440,6 +492,14 @@ impl Dr {
                 if s.has_snapshot(&id).map_err(store_status)? {
                     s.legal_delete(&id, now).map_err(store_status)?;
                 }
+            }
+            // Snapshots swapped to re-sealed copies, where this DR can do it
+            // alone (others are pulled from peers that swapped).
+            {
+                let c = s.cluster().map_err(store_status)?;
+                let immutable = c.is_immutable(&key.node_id(), now);
+                apply_local_rekeys(s, &c, immutable);
+                s.tidy_rekeys(immutable, now).map_err(store_status)?;
             }
             // Slow track: say so once this DR's clock passed a pending
             // request's deadline (not while catching up with its peers).
@@ -1191,6 +1251,29 @@ impl Backup for Dr {
         Ok(Response::new(CommitResp {
             snapshot_id: meta.snapshot_id.to_vec(),
             committed_at: Some(pb_hlc(meta.committed_at)),
+        }))
+    }
+
+    async fn stage_rekey(
+        &self,
+        req: Request<soor_proto::v1::StageRekeyReq>,
+    ) -> Result<Response<soor_proto::v1::StageRekeyResp>, Status> {
+        let agent = self.enrolled(Caller::of(&req)).await?;
+        let r = req.into_inner();
+        let input = soor_store::store::RekeyInput {
+            session: session_of(&r.session_id)?,
+            snapshot_id: id16(&r.snapshot_id, "snapshot_id")?,
+            root: chunk_ptr(r.root.as_ref(), "root")?,
+            snapshot_record: chunk_ptr(r.snapshot_record.as_ref(), "snapshot_record")?,
+            all_chunks: chunk_ptrs(&r.all_chunks)?,
+        };
+        let (hash, count) = self
+            .with_store(move |s, now| s.stage_rekey(agent, &input, now).map_err(store_status))
+            .await?;
+        Ok(Response::new(soor_proto::v1::StageRekeyResp {
+            manifest_hash: hash.to_vec(),
+            manifest_chunks: count,
+            staged_on: self.key.node_id().to_vec(),
         }))
     }
 

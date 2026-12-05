@@ -259,10 +259,18 @@ impl Dr {
                 if removed_at.is_some_and(|r| e.hlc > r) {
                     continue;
                 }
-                if let Some(a) = soor_store::store::announced(&e).map_err(Error::Store)?
+                if let Some(mut a) = soor_store::store::announced(&e).map_err(Error::Store)?
                     && !cluster.deletions.contains_key(&a.meta.snapshot_id)
                     && !cluster.legal.contains_key(&a.meta.snapshot_id)
                 {
+                    // Swapped to re-sealed copies since: replicated as it
+                    // is now (the old copies may be gone everywhere).
+                    if let Some(rk) = cluster.rekeys.get(&a.meta.snapshot_id) {
+                        a.meta.root = rk.root;
+                        a.meta.snapshot_record = rk.snapshot_record;
+                        a.manifest_hash = rk.manifest_hash;
+                        a.manifest_chunks = rk.manifest_chunks;
+                    }
                     todo.push((owner, a));
                 }
             }
@@ -321,7 +329,109 @@ impl Dr {
                 self.set_cursor(log.owner, done).await?;
             }
         }
+        for (id, rk) in &cluster.rekeys {
+            if self.pull_rekey(client, peer, id, rk, &mut sync).await? {
+                sync.snapshots += 1;
+            }
+        }
         Ok(sync)
+    }
+
+    /// Swaps a snapshot held here to the re-sealed copies an admin named,
+    /// taking the chunk list (and what is missing) from `peer` once it has
+    /// swapped. Whether it was swapped now.
+    async fn pull_rekey(
+        &self,
+        client: &mut ClusterClient<Channel>,
+        peer: [u8; 32],
+        id: &[u8; 16],
+        rk: &soor_log::cluster::Rekey,
+        sync: &mut SnapshotSync,
+    ) -> Result<bool, Error> {
+        let (sid, want) = (*id, (rk.manifest_hash, rk.manifest_chunks));
+        let me = self.key.node_id();
+        let (meta, staged_here, immutable) = self
+            .with_store(move |s, now| {
+                let staged = s
+                    .staged_rekey(&sid)
+                    .map_err(store_status)?
+                    .is_some_and(|st| soor_store::store::list_hash(&st.chunks) == want);
+                let immutable = s.cluster().map_err(store_status)?.is_immutable(&me, now);
+                Ok((s.snapshot(&sid).map_err(store_status)?, staged, immutable))
+            })
+            .await
+            .map_err(peer_err)?;
+        // Not here, already swapped, or swapped from the list staged here.
+        let Some(meta) = meta else { return Ok(false) };
+        if (meta.root == rk.root && meta.snapshot_record == rk.snapshot_record) || staged_here {
+            return Ok(false);
+        }
+        let Some(chunks) = self.fetch_manifest(client, id).await? else {
+            return Ok(false);
+        };
+        // A peer that has not swapped yet still sends the old list.
+        if soor_store::store::list_hash(&chunks) != want {
+            return Ok(false);
+        }
+        if !self
+            .pull_chunks(
+                client,
+                peer,
+                &chunks,
+                [rk.snapshot_record, rk.root],
+                meta.priority,
+                sync,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        let rk = *rk;
+        self.with_store(move |s, _| {
+            s.rekey_snapshot(
+                &sid,
+                rk.root,
+                rk.snapshot_record,
+                &chunks,
+                rk.manifest_hash,
+                rk.manifest_chunks,
+                immutable,
+            )
+            .map_err(store_status)
+        })
+        .await
+        .map_err(peer_err)?;
+        tracing::warn!(snapshot = %hex::encode(id), key_id = rk.key_id, "snapshot swapped to re-sealed copies");
+        Ok(true)
+    }
+
+    /// A snapshot's chunk list from `client` (`None`: it has no such
+    /// snapshot).
+    async fn fetch_manifest(
+        &self,
+        client: &mut ClusterClient<Channel>,
+        id: &[u8; 16],
+    ) -> Result<Option<Vec<soor_core::ChunkPtr>>, Error> {
+        let mut stream = match client
+            .get_manifest(soor_proto::v1::GetManifestReq {
+                snapshot_id: id.to_vec(),
+            })
+            .await
+        {
+            Ok(s) => s.into_inner(),
+            Err(s) if s.code() == tonic::Code::NotFound => return Ok(None),
+            Err(s) => return Err(peer_err(s)),
+        };
+        let mut chunks = Vec::new();
+        while let Some(part) = stream.message().await.map_err(peer_err)? {
+            for c in &part.chunks {
+                chunks.push(
+                    soor_core::ChunkPtr::try_from(c)
+                        .map_err(|_| Error::Cluster("malformed manifest from peer"))?,
+                );
+            }
+        }
+        Ok(Some(chunks))
     }
 
     async fn set_cursor(&self, owner: [u8; 32], seq: u64) -> Result<(), Error> {
@@ -346,31 +456,25 @@ impl Dr {
             return Ok(Pulled::Done);
         }
         // The chunk list, checked against the signed entry before use.
-        let mut stream = match client
-            .get_manifest(soor_proto::v1::GetManifestReq {
-                snapshot_id: id.to_vec(),
-            })
-            .await
-        {
-            Ok(s) => s.into_inner(),
-            Err(s) if s.code() == tonic::Code::NotFound => return Ok(Pulled::NotThere),
-            Err(s) => return Err(peer_err(s)),
+        let Some(chunks) = self.fetch_manifest(client, &id).await? else {
+            return Ok(Pulled::NotThere);
         };
-        let mut chunks = Vec::new();
-        while let Some(part) = stream.message().await.map_err(peer_err)? {
-            for c in &part.chunks {
-                chunks.push(
-                    soor_core::ChunkPtr::try_from(c)
-                        .map_err(|_| Error::Cluster("malformed manifest from peer"))?,
-                );
-            }
-        }
         let mut keys: Vec<[u8; 64]> = chunks.iter().map(soor_core::ChunkPtr::key).collect();
         keys.sort_unstable();
         keys.dedup();
         if keys.len() as u64 != a.manifest_chunks
             || soor_log::entry::manifest_hash(&keys) != a.manifest_hash
         {
+            // A rekeyed snapshot: the peer may not have swapped yet.
+            let rekeyed = self
+                .with_store(move |s, _| {
+                    Ok(s.cluster().map_err(store_status)?.rekeys.contains_key(&id))
+                })
+                .await
+                .map_err(peer_err)?;
+            if rekeyed {
+                return Ok(Pulled::NotThere);
+            }
             let _ = self
                 .raise_alert(
                     "dr.bad_manifest",
@@ -384,8 +488,39 @@ impl Dr {
             sync.rejected += 1;
             return Ok(Pulled::NotThere);
         }
+        if !self
+            .pull_chunks(
+                client,
+                peer,
+                &chunks,
+                [a.meta.snapshot_record, a.meta.root],
+                a.meta.priority,
+                sync,
+            )
+            .await?
+        {
+            return Ok(Pulled::NotThere);
+        }
+        let a = a.clone();
+        self.with_store(move |s, now| s.import_snapshot(&a, &chunks, now).map_err(store_status))
+            .await
+            .map_err(peer_err)?;
+        Ok(Pulled::Done)
+    }
+
+    /// Pulls the copies of `chunks` missing here from `peer`, checking
+    /// every one (`first` before the rest). `false`: the peer lacks some.
+    async fn pull_chunks(
+        &self,
+        client: &mut ClusterClient<Channel>,
+        peer: [u8; 32],
+        chunks: &[soor_core::ChunkPtr],
+        first: [soor_core::ChunkPtr; 2],
+        priority: u8,
+        sync: &mut SnapshotSync,
+    ) -> Result<bool, Error> {
         // Pull what is missing here, checking every copy.
-        let want = chunks.clone();
+        let want = chunks.to_vec();
         let have = self
             .with_store(move |s, _| s.has(&want).map_err(store_status))
             .await
@@ -397,9 +532,7 @@ impl Dr {
             .map(|(c, _)| *c)
             .collect();
         // The snapshot record and the root tree first.
-        let first = [a.meta.snapshot_record, a.meta.root];
         missing.sort_by_key(|c| !first.contains(c));
-        let priority = a.meta.priority;
         let rate = {
             let tz = self
                 .with_store(|s, _| Ok(s.time_zone().clone()))
@@ -427,7 +560,7 @@ impl Dr {
                     .as_ref()
                     .and_then(|c| soor_core::ChunkPtr::try_from(c).ok());
                 if got.missing {
-                    return Ok(Pulled::NotThere);
+                    return Ok(false);
                 }
                 if asked.is_none() || soor_core::ChunkPtr::of_framed(&got.framed).ok() != asked {
                     let _ = self
@@ -441,7 +574,7 @@ impl Dr {
                         )
                         .await;
                     sync.rejected += 1;
-                    return Ok(Pulled::NotThere);
+                    return Ok(false);
                 }
                 pace.took(got.framed.len() as u64).await;
                 frames.push(got.framed);
@@ -457,11 +590,7 @@ impl Dr {
             .await
             .map_err(peer_err)?;
         }
-        let a = a.clone();
-        self.with_store(move |s, now| s.import_snapshot(&a, &chunks, now).map_err(store_status))
-            .await
-            .map_err(peer_err)?;
-        Ok(Pulled::Done)
+        Ok(true)
     }
 
     /// Pulls logs, then snapshots, from every current peer.

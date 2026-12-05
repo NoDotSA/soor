@@ -36,6 +36,7 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 soor-auth = { version = "0.1.0", path = "../soor-auth" }
 soor-core = { version = "0.1.0", path = "../soor-core" }
+soor-log = { version = "0.1.0", path = "../soor-log" }
 soor-proto = { version = "0.1.0", path = "../soor-proto" }
 thiserror = "=2.0.21"
 tracing = "=0.1.44"
@@ -62,7 +63,6 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Secu
 
 [dev-dependencies]
 soor-dr = { version = "0.1.0", path = "../soor-dr" }
-soor-log = { version = "0.1.0", path = "../soor-log" }
 soor-store = { version = "0.1.0", path = "../soor-store" }
 tempfile = "=3.27.0"
 

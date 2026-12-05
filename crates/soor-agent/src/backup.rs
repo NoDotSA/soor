@@ -53,13 +53,13 @@ pub struct GroupReport {
 
 /// Uploads through a session: buffers chunk IDs, asks HaveChunks (which
 /// also pins what the DR has), and sends only copies the DR lacks.
-struct Uploader {
+pub(crate) struct Uploader {
     rt: Handle,
     rpc: Backup,
     addr: String,
     session: Vec<u8>,
     /// Every chunk the snapshot references.
-    all: Vec<ChunkPtr>,
+    pub(crate) all: Vec<ChunkPtr>,
     seen: HashSet<ChunkPtr>,
     data: Vec<(Sealed, u32)>,
     data_bytes: usize,
@@ -80,7 +80,7 @@ struct Uploader {
 }
 
 impl Uploader {
-    fn limited(
+    pub(crate) fn limited(
         rt: Handle,
         rpc: Backup,
         addr: String,
@@ -268,7 +268,7 @@ impl Uploader {
     }
 
     /// Sends everything buffered: data first, catalogue last.
-    fn finish(&mut self) -> Result<(), Error> {
+    pub(crate) fn finish(&mut self) -> Result<(), Error> {
         self.flush_data()?;
         self.flush_reuse()?;
         self.flush_catalogue()

@@ -986,3 +986,91 @@ fn an_update_publication_needs_the_release_key_and_matching_names() {
     .unwrap();
     assert_eq!(c.updates.len(), 1);
 }
+
+fn rekeyed(snap: u8, chunks: u64) -> Vec<u8> {
+    let p = |n: u8| soor_core::catalogue::pb::ChunkPtr {
+        id: Some(soor_core::catalogue::pb::ChunkId { id: vec![n; 32] }),
+        hash: vec![n; 32],
+    };
+    pb::SnapshotRekeyed {
+        snapshot_id: vec![snap; 16],
+        root: Some(p(1)),
+        snapshot_record: Some(p(2)),
+        manifest_hash: vec![3; 32],
+        manifest_chunks: chunks,
+        key_id: 2,
+        staged_on: dr(1).node_id().to_vec(),
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn a_rekey_swap_is_an_admin_action_and_a_quorum_action() {
+    let mut c = three_admins();
+    // Not signed by an admin, or malformed: refused.
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 10,
+            types::SNAPSHOT_REKEYED,
+            rekeyed(5, 9),
+            None
+        ))
+        .is_err()
+    );
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 11,
+            types::SNAPSHOT_REKEYED,
+            rekeyed(5, 0),
+            Some(&admin(10))
+        ))
+        .is_err()
+    );
+    c.apply(&entry(
+        &dr(1),
+        T + 12,
+        types::SNAPSHOT_REKEYED,
+        rekeyed(5, 9),
+        Some(&admin(10)),
+    ))
+    .unwrap();
+    let r = c.rekeys[&[5; 16]];
+    assert_eq!(
+        (r.manifest_chunks, r.key_id, r.staged_on),
+        (9, 2, dr(1).node_id())
+    );
+
+    // In Quorum mode it goes through a request another admin approves.
+    quorum_on(&mut c, T + 20);
+    assert!(c.is_quorum_action(types::SNAPSHOT_REKEYED, &rekeyed(6, 9)));
+    assert!(
+        c.apply(&entry(
+            &dr(1),
+            T + 30,
+            types::SNAPSHOT_REKEYED,
+            rekeyed(6, 9),
+            Some(&admin(10))
+        ))
+        .is_err()
+    );
+    ask(
+        &mut c,
+        T + 31,
+        40,
+        types::SNAPSHOT_REKEYED,
+        rekeyed(6, 9),
+        10,
+    );
+    assert!(!c.rekeys.contains_key(&[6; 16]));
+    c.apply(&entry(
+        &dr(1),
+        T + 32,
+        types::REQUEST_APPROVED,
+        approve(40),
+        Some(&admin(11)),
+    ))
+    .unwrap();
+    assert!(c.rekeys.contains_key(&[6; 16]), "carried out once approved");
+}

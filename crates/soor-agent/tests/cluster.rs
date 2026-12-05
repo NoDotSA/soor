@@ -1514,3 +1514,170 @@ async fn request_restore(
         .unwrap();
     id
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_key_leak_snapshots_are_re_sealed_and_swapped_on_every_dr() {
+    use soor_auth::ringfile::{self, Reason, Unlock};
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let (data2, peers2) = join(&dr1).await;
+    let dr2 = Node::start(data2, peers2, cfg(30 * 24 * 3_600_000)).await;
+    let k = admin_with_licence(&dr1).await;
+    let a = Agent::new(&[dr1.agent_addr]);
+    approve_agent(&dr1, &k, &a).await;
+    a.write("one.txt", b"written under the leaked key");
+    a.write("deep/big.bin", &noise(3_000_000, 5));
+    a.backup(0);
+
+    // The key leaks: a compromise rotation, then a backup under key 2.
+    let key_file = a.dir.path().join("state/keyfile.soor");
+    let file = std::fs::read(&key_file).unwrap();
+    let mut opened = ringfile::open(&file, Unlock::Passphrase("test key passphrase")).unwrap();
+    let repo = opened.ring.master_key_id();
+    let p = cli::key_file_published(&repo, 1, file.clone());
+    let sig = cli::sign(&k, types::KEY_RING_UPDATED, vec![], &p).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::KEY_RING_UPDATED, p, vec![sig], "", "")
+        .await
+        .unwrap();
+    let info = control(&dr1).await.key_ring_info().await.unwrap();
+    let (_, payload) = cli::rotation(&mut opened, &file, Reason::Compromise, &info.agents).unwrap();
+    let sig = cli::sign(&k, types::KEY_RING_UPDATED, vec![], &payload).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::KEY_RING_UPDATED, payload, vec![sig], "", "")
+        .await
+        .unwrap();
+    a.write("two.txt", b"after the rotation");
+    a.backup(0);
+    assert_eq!(key_show(&a.cfg(0))["current_key_id"], 2);
+    eventually("DR2 to get both snapshots", async || {
+        dr2.dr.pull_all().await;
+        dr2.snapshots().await == 2
+    })
+    .await;
+    let snaps = dr1
+        .dr
+        .with_store(|s, _| Ok(s.list_snapshots(None).unwrap()))
+        .await
+        .unwrap();
+    let (first, second) = (snaps[0].clone(), snaps[1].clone());
+    assert!(key_ids(&dr1, first.snapshot_id).await.contains(&1));
+
+    // The job: the first snapshot is re-sealed, the second already is.
+    let dr_id = soor_dr::NodeKey::load(dr1.data.path()).unwrap().node_id();
+    let (peer, cfg_path, state) = (dr1.peer_addr, a.cfg(0), a.dir.path().join("state"));
+    let (k2, run) = (k.clone(), move |k: ed25519_dalek::SigningKey| {
+        let c =
+            soor_agent::config::load(Path::new(&cfg_path), soor_agent::config::Options::default())
+                .config
+                .unwrap();
+        let sd = soor_agent::state::StateDir::open(&state).unwrap();
+        let id = soor_agent::client::Identity::load(&c, &sd).unwrap();
+        let v = std::sync::Arc::new(
+            soor_agent::ui::Viewer::new(
+                peer.to_string(),
+                peer,
+                dr_id,
+                Some(k),
+                sd.key_ring().unwrap(),
+            )
+            .unwrap(),
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut out = Vec::new();
+        let r = soor_agent::rekey::run(&c, &id, &v, &rt, &Default::default(), &mut out).unwrap();
+        (r, String::from_utf8(out).unwrap())
+    });
+    let run2 = run.clone();
+    let (r, out) = tokio::task::spawn_blocking(move || run(k2)).await.unwrap();
+    assert_eq!((r.snapshots, r.submitted, r.unchanged), (2, 1, 1), "{out}");
+    assert!(r.failed.is_empty() && r.resealed > 0, "{out}");
+
+    // DR1 swaps from the list staged on it; DR2 pulls it from DR1.
+    dr1.dr.maintain(false).await.unwrap();
+    let swapped = dr1
+        .dr
+        .with_store(move |s, _| Ok(s.snapshot(&first.snapshot_id).unwrap().unwrap()))
+        .await
+        .unwrap();
+    assert_ne!(swapped.root, first.root);
+    assert_eq!(swapped.committed_at, first.committed_at);
+    assert_eq!(
+        key_ids(&dr1, first.snapshot_id).await,
+        [2].into_iter().collect()
+    );
+    eventually("DR2 to swap too", async || {
+        dr2.dr.pull_all().await;
+        dr2.dr
+            .with_store(move |s, _| Ok(s.snapshot(&first.snapshot_id).unwrap().unwrap().root))
+            .await
+            .unwrap()
+            == swapped.root
+    })
+    .await;
+    assert_eq!(
+        key_ids(&dr2, first.snapshot_id).await,
+        [2].into_iter().collect()
+    );
+
+    // The old snapshot restores from its new copies.
+    let out = tempfile::tempdir().unwrap();
+    let (code, msg) = soor(
+        &[
+            "restore",
+            "--snapshot",
+            &hex::encode(first.snapshot_id),
+            "--target",
+            out.path().to_str().unwrap(),
+            "--config",
+            &a.cfg(0),
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{msg}");
+    assert_eq!(
+        std::fs::read(under(out.path(), &a.data().join("one.txt"))).unwrap(),
+        b"written under the leaked key"
+    );
+    assert!(!under(out.path(), &a.data().join("two.txt")).exists());
+
+    // Nothing references a copy under the leaked key any more (garbage
+    // collection takes them; tested with the store).
+    for snap in [first.snapshot_id, second.snapshot_id] {
+        assert_eq!(key_ids(&dr1, snap).await, [2].into_iter().collect());
+    }
+
+    // Again: nothing left to do.
+    let (r, out) = tokio::task::spawn_blocking(move || run2(k)).await.unwrap();
+    assert_eq!((r.submitted, r.unchanged), (0, 2), "{out}");
+    dr2.stop().await;
+    dr1.stop().await;
+}
+
+/// The key IDs sealing the copies a snapshot references on `n`.
+async fn key_ids(n: &Node, id: [u8; 16]) -> std::collections::BTreeSet<u32> {
+    n.dr.with_store(move |s, _| {
+        Ok(s.manifest(&id)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                soor_core::format::parse_framed(&s.get(p).unwrap().unwrap())
+                    .unwrap()
+                    .key_id
+            })
+            .collect())
+    })
+    .await
+    .unwrap()
+}

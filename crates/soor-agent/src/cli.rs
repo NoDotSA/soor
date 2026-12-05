@@ -351,6 +351,30 @@ enum KeyCmd {
         #[arg(long)]
         json: bool,
     },
+    /// After a key leak (and a rotation with `--compromise`): re-seal every
+    /// snapshot's chunks with the current key and swap the snapshots over,
+    /// so the leaked key no longer opens what the DRs keep. Run by an admin
+    /// on a trusted machine; reads under read grants signed with the admin
+    /// key file. Long: every chunk is read and written once.
+    Reencrypt {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// A DR's peer address (host:port).
+        #[arg(long)]
+        dr: String,
+        /// Its node ID (64 hex).
+        #[arg(long)]
+        dr_id: String,
+        /// Your admin key file (passphrase: `SOOR_ADMIN_PASSPHRASE` or asked).
+        #[arg(long)]
+        admin_key: PathBuf,
+        /// Only these machines (node ID, 64 hex; repeatable). Default: all.
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        /// Ask for each swap as a request (Quorum mode).
+        #[arg(long)]
+        request: bool,
+    },
     /// Change the key file's passphrase (the recovery code stays).
     Passphrase {
         #[arg(long)]
@@ -2129,6 +2153,74 @@ fn key(cmd: KeyCmd, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<(), 
                 if let Some(s) = sealing {
                     let _ = writeln!(out, "stored: {}", s.describe());
                 }
+            }
+        }
+        KeyCmd::Reencrypt {
+            config,
+            dr,
+            dr_id,
+            admin_key,
+            agents,
+            request,
+        } => {
+            let m = machine(config.as_deref())?;
+            let hex32 = |s: &str, what: &str| -> Result<[u8; 32], Error> {
+                let mut b = [0u8; 32];
+                hex::decode_to_slice(s.trim(), &mut b)
+                    .map_err(|_| Error::Usage(format!("{what} must be 64 hex characters")))?;
+                Ok(b)
+            };
+            let dr_id = hex32(&dr_id, "--dr-id")?;
+            let agents = agents
+                .iter()
+                .map(|a| hex32(a, "--agent"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let pass = secret_line("SOOR_ADMIN_PASSPHRASE", "admin key passphrase", input)?;
+            let adm = std::fs::read(&admin_key).map_err(|e| Error::Io(admin_key.clone(), e))?;
+            let admin =
+                soor_auth::keyfile::unlock(&adm, &pass).map_err(|e| Error::Key(e.to_string()))?;
+            let ring = m.state.key_ring()?;
+            let rt = runtime()?;
+            let addr = rt
+                .block_on(tokio::net::lookup_host(dr.as_str()))
+                .map_err(|e| Error::Unreachable(format!("{dr}: {e}")))?
+                .next()
+                .ok_or_else(|| Error::Unreachable(format!("{dr}: no address")))?;
+            let viewer = std::sync::Arc::new(crate::ui::Viewer::new(
+                dr.clone(),
+                addr,
+                dr_id,
+                Some(admin),
+                ring,
+            )?);
+            let r = crate::rekey::run(
+                &m.cfg,
+                &m.id,
+                &viewer,
+                &rt,
+                &crate::rekey::Options { agents, request },
+                out,
+            )?;
+            let _ = writeln!(
+                out,
+                "{} snapshots: {} {}, {} already under key {}, {} failed; {} chunks re-sealed",
+                r.snapshots,
+                r.submitted,
+                if request {
+                    "swaps requested"
+                } else {
+                    "swapped"
+                },
+                r.unchanged,
+                viewer.ring.current_key_id(),
+                r.failed.len(),
+                r.resealed
+            );
+            if !r.failed.is_empty() {
+                return Err(Error::Restore(format!(
+                    "{} snapshots could not be re-encrypted; run it again",
+                    r.failed.len()
+                )));
             }
         }
         KeyCmd::Passphrase { config, recovery } => {
