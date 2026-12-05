@@ -17,7 +17,7 @@ pub mod helper;
 pub mod hooks;
 pub mod keys;
 pub mod keystore;
-pub mod lane;
+pub use soor_lane as lane;
 pub mod limits;
 pub mod meta;
 pub mod pg;

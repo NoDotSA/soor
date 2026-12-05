@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tonic::Status;
 
-use crate::service::{Caller, Dr, store_group};
+use crate::service::{Caller, Dr, Upload, store_group};
 
 /// Chunks stored per batch (one write and sync each), as on the control
 /// lane.
@@ -19,9 +19,7 @@ const BATCH_BYTES: usize = 16 << 20;
 
 /// One stream's batch waiting to be stored with others.
 pub struct Job {
-    agent: [u8; 32],
-    session: [u8; 16],
-    frames: Vec<Vec<u8>>,
+    upload: Upload,
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
 }
 
@@ -33,23 +31,21 @@ const GROUP_BYTES: usize = 256 << 20;
 /// waiting when the store is free goes in one write (group commit).
 pub async fn ingest(dr: Dr, mut rx: mpsc::Receiver<Job>) {
     while let Some(first) = rx.recv().await {
-        let mut chunks = first.frames.len();
-        let mut bytes: usize = first.frames.iter().map(Vec::len).sum();
+        let mut chunks = first.upload.frames.len();
+        let mut bytes: usize = first.upload.frames.iter().map(Vec::len).sum();
         let mut jobs = vec![first];
         while chunks < GROUP_CHUNKS && bytes < GROUP_BYTES {
             match rx.try_recv() {
                 Ok(j) => {
-                    chunks += j.frames.len();
-                    bytes += j.frames.iter().map(Vec::len).sum::<usize>();
+                    chunks += j.upload.frames.len();
+                    bytes += j.upload.frames.iter().map(Vec::len).sum::<usize>();
                     jobs.push(j);
                 }
                 Err(_) => break,
             }
         }
-        let (data, replies): (Vec<_>, Vec<_>) = jobs
-            .into_iter()
-            .map(|j| ((j.agent, j.session, j.frames), j.reply))
-            .unzip();
+        let (data, replies): (Vec<_>, Vec<_>) =
+            jobs.into_iter().map(|j| (j.upload, j.reply)).unzip();
         let results = dr
             .with_store(move |s, now| Ok(store_group(s, &data, now)))
             .await;
@@ -134,8 +130,8 @@ async fn connection(dr: Dr, tcp: TcpStream, sec: Security) -> Result<(), String>
             (kernel_tls(tls), Caller::Tls(chain))
         }
     };
-    let agent = match dr.enrolled(caller).await {
-        Ok(a) => a,
+    let who = match who(&dr, caller).await {
+        Ok(w) => w,
         Err(s) => {
             let mut io = io;
             let _ = lane::write(
@@ -146,12 +142,48 @@ async fn connection(dr: Dr, tcp: TcpStream, sec: Security) -> Result<(), String>
             return Err(s.message().to_owned());
         }
     };
-    serve_io(dr, agent, io, true).await
+    serve_io(dr, who, io, true).await
+}
+
+/// Who a lane connection serves: an enrolled agent, or a peer DR (which
+/// only reads).
+#[derive(Clone, Copy)]
+enum Who {
+    Agent([u8; 32]),
+    Peer,
+}
+
+/// An enrolled agent, else a current member of the cluster (by the node
+/// key its certificate proves).
+async fn who(dr: &Dr, caller: Caller) -> Result<Who, Status> {
+    let leaf = match &caller {
+        Caller::Tls(chain) => chain.first().cloned(),
+        Caller::Header(_) => None,
+    };
+    match dr.enrolled(caller).await {
+        Ok(a) => Ok(Who::Agent(a)),
+        Err(e) => {
+            let Some(node) = leaf
+                .as_deref()
+                .and_then(|l| soor_auth::tls::node_of(&rustls::pki_types::CertificateDer::from(l)))
+            else {
+                return Err(e);
+            };
+            let member = dr
+                .with_store(move |s, _| {
+                    Ok(s.cluster()
+                        .map_err(crate::service::store_status)?
+                        .is_member(&node))
+                })
+                .await?;
+            if member { Ok(Who::Peer) } else { Err(e) }
+        }
+    }
 }
 
 /// Serves frames on one stream: a TCP connection (which says `READY`
 /// first) or a QUIC stream (which starts with the client's frames).
-async fn serve_io(dr: Dr, agent: [u8; 32], io: Box<dyn Io>, ready: bool) -> Result<(), String> {
+async fn serve_io(dr: Dr, who: Who, io: Box<dyn Io>, ready: bool) -> Result<(), String> {
     let (r, w) = tokio::io::split(io);
     let mut w = BufWriter::new(w);
     if ready {
@@ -170,7 +202,7 @@ async fn serve_io(dr: Dr, agent: [u8; 32], io: Box<dyn Io>, ready: bool) -> Resu
             }
         }
     });
-    let result = serve_frames(&dr, agent, &mut rx, &mut w).await;
+    let result = serve_frames(&dr, who, &mut rx, &mut w).await;
     reader.abort();
     if let Err(e) = &result {
         let _ = lane::write(
@@ -254,7 +286,7 @@ fn msg(s: &Status) -> String {
 
 async fn serve_frames<W: AsyncWrite + Unpin>(
     dr: &Dr,
-    agent: [u8; 32],
+    who: Who,
     rx: &mut mpsc::Receiver<Frame>,
     w: &mut W,
 ) -> Result<(), String> {
@@ -269,6 +301,9 @@ async fn serve_frames<W: AsyncWrite + Unpin>(
         };
         match f.kind {
             Type::Put => {
+                let Who::Agent(agent) = who else {
+                    return Err("peers only read on the data lane".into());
+                };
                 // This PUT and those already waiting for the same session.
                 let session = f.session;
                 let mut bodies = vec![f.body];
@@ -286,18 +321,22 @@ async fn serve_frames<W: AsyncWrite + Unpin>(
                         Err(_) => break,
                     }
                 }
-                let keys: Vec<[u8; 64]> = bodies
+                // Hashed here, on this stream's task: streams hash in
+                // parallel; the ingest task only writes.
+                let upload = Upload::new(agent, session, bodies);
+                let keys: Vec<[u8; 64]> = upload
+                    .ptrs
                     .iter()
-                    .map(|b| lane::key_of(b).unwrap_or([0; 64]))
+                    .zip(&upload.frames)
+                    .map(|(p, b)| {
+                        p.map(|p| p.key())
+                            .or_else(|| lane::key_of(b))
+                            .unwrap_or([0; 64])
+                    })
                     .collect();
                 let (reply, wait) = tokio::sync::oneshot::channel();
                 ingest_queue(dr)
-                    .send(Job {
-                        agent,
-                        session,
-                        frames: bodies,
-                        reply,
-                    })
+                    .send(Job { upload, reply })
                     .await
                     .map_err(|_| "the DR is shutting down".to_owned())?;
                 let statuses = wait
@@ -385,8 +424,8 @@ pub async fn serve_quic(dr: Dr, endpoint: quinn::Endpoint) {
                 })
                 .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
                 .unwrap_or_default();
-            let agent = match dr.enrolled(Caller::Tls(chain)).await {
-                Ok(a) => a,
+            let who = match who(&dr, Caller::Tls(chain)).await {
+                Ok(w) => w,
                 Err(s) => {
                     conn.close(quinn::VarInt::from_u32(1), s.message().as_bytes());
                     return;
@@ -396,7 +435,7 @@ pub async fn serve_quic(dr: Dr, endpoint: quinn::Endpoint) {
                 let dr = dr.clone();
                 tokio::spawn(async move {
                     let io: Box<dyn Io> = Box::new(tokio::io::join(recv, send));
-                    if let Err(e) = serve_io(dr, agent, io, false).await {
+                    if let Err(e) = serve_io(dr, who, io, false).await {
                         tracing::debug!(error = %e, "data lane stream ended");
                     }
                 });

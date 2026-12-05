@@ -981,7 +981,25 @@ impl Store {
         priority: u8,
         now_ms: u64,
     ) -> Result<Vec<PutResult>, Error> {
-        self.put_inner(chunks, priority, now_ms, false)
+        let ptrs = chunks.iter().map(|c| ChunkPtr::of_framed(c)).collect();
+        self.put_inner(chunks, ptrs, priority, now_ms, false)
+    }
+
+    /// Like [`Store::put_batch`] for chunks whose pointers the caller
+    /// already worked out with [`ChunkPtr::of_framed`] (outside the store
+    /// lock, in parallel): `ptrs[i]` must be that of `chunks[i]`.
+    pub fn put_batch_known(
+        &mut self,
+        chunks: &[&[u8]],
+        ptrs: &[ChunkPtr],
+        priority: u8,
+        now_ms: u64,
+    ) -> Result<Vec<PutResult>, Error> {
+        if chunks.len() != ptrs.len() {
+            return Err(Error::Corrupt("one pointer per chunk"));
+        }
+        let ptrs = ptrs.iter().copied().map(Ok).collect();
+        self.put_inner(chunks, ptrs, priority, now_ms, false)
     }
 
     /// Like [`Store::put_batch`], but writes every copy even when the index
@@ -993,19 +1011,19 @@ impl Store {
         priority: u8,
         now_ms: u64,
     ) -> Result<Vec<PutResult>, Error> {
-        self.put_inner(chunks, priority, now_ms, true)
+        let ptrs = chunks.iter().map(|c| ChunkPtr::of_framed(c)).collect();
+        self.put_inner(chunks, ptrs, priority, now_ms, true)
     }
 
     fn put_inner(
         &mut self,
         chunks: &[&[u8]],
+        ptrs: Vec<Result<ChunkPtr, soor_core::Error>>,
         priority: u8,
         now_ms: u64,
         replace: bool,
     ) -> Result<Vec<PutResult>, Error> {
         let slot = check_priority(priority)?;
-        let ptrs: Vec<Result<ChunkPtr, soor_core::Error>> =
-            chunks.iter().map(|c| ChunkPtr::of_framed(c)).collect();
         let known: HashSet<ChunkPtr> = {
             let tx = self.db.begin_read()?;
             let t = tx.open_table(CHUNKS)?;

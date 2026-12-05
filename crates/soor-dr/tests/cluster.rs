@@ -23,6 +23,7 @@ struct Node {
     data: tempfile::TempDir,
     peer_addr: SocketAddr,
     admin_addr: SocketAddr,
+    lane_addr: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
     dr: soor_dr::Dr,
@@ -38,6 +39,12 @@ impl Node {
     }
 
     async fn start(data: tempfile::TempDir, peers: TcpListener) -> Self {
+        Self::start_with(data, peers, false).await
+    }
+
+    /// With `tls`, agents and the data lane use TLS (the node's own
+    /// certificate until it has one from the cluster).
+    async fn start_with(data: tempfile::TempDir, peers: TcpListener, tls: bool) -> Self {
         let peer_addr = peers.local_addr().unwrap();
         let cfg = StoreConfig {
             reserve: Some(0),
@@ -49,6 +56,8 @@ impl Node {
         let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let admin_addr = admin.local_addr().unwrap();
+        let lane = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lane_addr = lane.local_addr().unwrap();
         let (tx, rx) = oneshot::channel::<()>();
         let path = data.path().to_path_buf();
         let task = tokio::spawn(async move {
@@ -56,8 +65,8 @@ impl Node {
                 dr,
                 Listeners {
                     backup,
-                    agent_tls: false,
-                    data: None,
+                    agent_tls: tls,
+                    data: Some(lane),
                     peers: Some(peers),
                     admin: Some((admin, path)),
                 },
@@ -72,6 +81,7 @@ impl Node {
             data,
             peer_addr,
             admin_addr,
+            lane_addr,
             stop: Some(tx),
             task: Some(task),
             dr: handle,
@@ -102,10 +112,14 @@ fn node_id(data: &Path) -> [u8; 32] {
 
 /// A founded, running DR1.
 async fn founder() -> Node {
+    founder_with(false).await
+}
+
+async fn founder_with(tls: bool) -> Node {
     let (data, peers) = Node::prepare().await;
     let addr = peers.local_addr().unwrap().to_string();
     cluster::init(data.path(), &addr, soor_dr::system_now()()).unwrap();
-    Node::start(data, peers).await
+    Node::start_with(data, peers, tls).await
 }
 
 /// Joins a new DR through `member`, typing `codes` (None = the right one)
@@ -265,11 +279,70 @@ fn chunk(n: u32) -> (soor_core::ChunkPtr, Vec<u8>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_committed_on_one_dr_reaches_the_other() {
-    use soor_store::store::{CommitInput, SessionKind};
-    let dr1 = founder().await;
+    snapshot_reaches_the_other(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_pull_chunks_over_the_data_lane_with_tls() {
+    snapshot_reaches_the_other(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_the_data_lane_peers_only_read_and_strangers_are_refused() {
+    let dr1 = founder_with(true).await;
     let (r, data2, peers2) = join(&dr1, &[None]).await;
     r.unwrap();
-    let dr2 = Node::start(data2, peers2).await;
+    let (c, framed) = chunk(1);
+    dr1.dr
+        .with_store(move |s, now| {
+            s.put_batch(&[framed.as_slice()], 1, now).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let dr1_id = node_id(dr1.data.path());
+    let lane = |key: &ed25519_dalek::SigningKey| {
+        let cfg = soor_auth::tls::client_config(key, dr1_id).unwrap();
+        soor_lane::Security::Tls(Arc::new(soor_auth::tls::lane_client_config(cfg)))
+    };
+    let at = dr1.lane_addr.to_string();
+    // A member reads, but may not store.
+    let member = ed25519_dalek::SigningKey::from_bytes(
+        &soor_dr::NodeKey::load(data2.path())
+            .unwrap()
+            .into_inner()
+            .seed(),
+    );
+    let mut l = soor_lane::Lane::connect(&at, &lane(&member), 2)
+        .await
+        .unwrap();
+    let got = l.get(&[c]).await.unwrap();
+    assert_eq!(
+        soor_core::ChunkPtr::of_framed(got[0].as_ref().unwrap()).unwrap(),
+        c
+    );
+    let (_, other) = chunk(2);
+    assert!(l.put([1; 16], vec![other]).await.is_err());
+    // Anyone else is turned away.
+    let stranger = admin_key(77);
+    assert!(
+        match soor_lane::Lane::connect(&at, &lane(&stranger), 1).await {
+            Err(_) => true,
+            Ok(mut l) => l.get(&[c]).await.is_err(),
+        }
+    );
+    drop(peers2);
+    dr1.stop().await;
+}
+
+/// A snapshot committed on DR1 reaches DR2, its chunks over DR1's data
+/// lane.
+async fn snapshot_reaches_the_other(tls: bool) {
+    use soor_store::store::{CommitInput, SessionKind};
+    let dr1 = founder_with(tls).await;
+    let (r, data2, peers2) = join(&dr1, &[None]).await;
+    r.unwrap();
+    let dr2 = Node::start_with(data2, peers2, tls).await;
 
     // An agent backs up to DR1.
     let chunks: Vec<_> = (0..40).map(chunk).collect();
@@ -338,6 +411,8 @@ async fn a_snapshot_committed_on_one_dr_reaches_the_other() {
     for ((_, f), c) in chunks.iter().zip(&copies) {
         assert_eq!(f, c, "byte-identical copies");
     }
+    // Sent on DR1's data lane, not over gRPC.
+    assert!(dr1.dr.lane_chunks().1 >= 38, "{:?}", dr1.dr.lane_chunks());
     dr2.stop().await;
     dr1.stop().await;
 }

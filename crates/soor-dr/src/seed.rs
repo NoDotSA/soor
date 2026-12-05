@@ -44,7 +44,11 @@ impl Dr {
             if frames.is_empty() {
                 continue;
             }
-            let jobs = vec![(seed.agent, seed.session, frames)];
+            let jobs = vec![crate::service::Upload::new(
+                seed.agent,
+                seed.session,
+                frames,
+            )];
             let r = self
                 .with_store(move |s, now| Ok(store_group(s, &jobs, now)))
                 .await?

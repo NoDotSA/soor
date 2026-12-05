@@ -28,6 +28,67 @@ pub struct LogSync {
     pub removed: bool,
     /// Entries the peer holds that this DR still lacks afterwards.
     pub remaining: u64,
+    /// The peer's data lane port (0: none) and transports.
+    pub data_port: u32,
+    pub data_transports: u32,
+}
+
+/// Data lane streams to a peer.
+const PEER_LANE_STREAMS: usize = 4;
+/// Chunks fetched at once from a peer whose link has a rate limit (so
+/// pacing stays smooth).
+const PACED_BATCH: usize = 16;
+
+/// A peer being pulled from: its gRPC client and, when it offers one and
+/// it opened, its data lane.
+pub struct Peer {
+    pub rpc: ClusterClient<Channel>,
+    pub lane: Option<soor_lane::Lane>,
+}
+
+impl Peer {
+    pub fn new(rpc: ClusterClient<Channel>) -> Self {
+        Self { rpc, lane: None }
+    }
+
+    /// Copies of `ids`, in order (`None`: the peer lacks it). Over the
+    /// data lane while it works; after a lane failure, over gRPC.
+    async fn fetch(&mut self, ids: &[soor_core::ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+        if let Some(l) = &mut self.lane {
+            match l.get(ids).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    tracing::warn!(error = %e, "data lane to a peer failed; gRPC from now on");
+                    self.lane = None;
+                }
+            }
+        }
+        let mut stream = self
+            .rpc
+            .get_chunks(soor_proto::v1::GetChunksReq {
+                chunks: ids.iter().map(|c| (*c).into()).collect(),
+            })
+            .await
+            .map_err(peer_err)?
+            .into_inner();
+        let mut out = Vec::with_capacity(ids.len());
+        while let Some(got) = stream.message().await.map_err(peer_err)? {
+            let asked = got
+                .chunk
+                .as_ref()
+                .and_then(|c| soor_core::ChunkPtr::try_from(c).ok());
+            if asked.is_none() || asked != ids.get(out.len()).copied() {
+                return Err(Error::Peer(
+                    "peer".into(),
+                    "a reply does not match the chunk asked for".into(),
+                ));
+            }
+            out.push((!got.missing).then_some(got.framed));
+        }
+        // Cut short: the rest counts as missing.
+        out.resize(ids.len(), None);
+        Ok(out)
+    }
 }
 
 fn peer_err(s: tonic::Status) -> Error {
@@ -74,7 +135,11 @@ impl Dr {
             .await
             .map_err(peer_err)?;
         }
-        let mut sync = LogSync::default();
+        let mut sync = LogSync {
+            data_port: reply.data_port,
+            data_transports: reply.data_transports,
+            ..LogSync::default()
+        };
         if reply.removed {
             // Only believe a removal signed by a member that names us.
             let framed = reply.removal;
@@ -224,7 +289,7 @@ impl Dr {
     /// entries fully acted on.
     pub async fn replicate_snapshots(
         &self,
-        client: &mut ClusterClient<Channel>,
+        p: &mut Peer,
         peer: [u8; 32],
     ) -> Result<SnapshotSync, Error> {
         let me = self.key.node_id();
@@ -305,7 +370,7 @@ impl Dr {
         let mut blocked: std::collections::HashMap<[u8; 32], u64> =
             std::collections::HashMap::new();
         for (owner, a) in &order {
-            match self.pull_snapshot(client, peer, a, &mut sync).await? {
+            match self.pull_snapshot(p, peer, a, &mut sync).await? {
                 Pulled::Done => sync.snapshots += 1,
                 Pulled::NotThere => {
                     sync.waiting += 1;
@@ -330,7 +395,7 @@ impl Dr {
             }
         }
         for (id, rk) in &cluster.rekeys {
-            if self.pull_rekey(client, peer, id, rk, &mut sync).await? {
+            if self.pull_rekey(p, peer, id, rk, &mut sync).await? {
                 sync.snapshots += 1;
             }
         }
@@ -342,7 +407,7 @@ impl Dr {
     /// swapped. Whether it was swapped now.
     async fn pull_rekey(
         &self,
-        client: &mut ClusterClient<Channel>,
+        p: &mut Peer,
         peer: [u8; 32],
         id: &[u8; 16],
         rk: &soor_log::cluster::Rekey,
@@ -366,7 +431,7 @@ impl Dr {
         if (meta.root == rk.root && meta.snapshot_record == rk.snapshot_record) || staged_here {
             return Ok(false);
         }
-        let Some(chunks) = self.fetch_manifest(client, id).await? else {
+        let Some(chunks) = self.fetch_manifest(p, id).await? else {
             return Ok(false);
         };
         // A peer that has not swapped yet still sends the old list.
@@ -375,7 +440,7 @@ impl Dr {
         }
         if !self
             .pull_chunks(
-                client,
+                p,
                 peer,
                 &chunks,
                 [rk.snapshot_record, rk.root],
@@ -409,10 +474,11 @@ impl Dr {
     /// snapshot).
     async fn fetch_manifest(
         &self,
-        client: &mut ClusterClient<Channel>,
+        p: &mut Peer,
         id: &[u8; 16],
     ) -> Result<Option<Vec<soor_core::ChunkPtr>>, Error> {
-        let mut stream = match client
+        let mut stream = match p
+            .rpc
             .get_manifest(soor_proto::v1::GetManifestReq {
                 snapshot_id: id.to_vec(),
             })
@@ -442,7 +508,7 @@ impl Dr {
 
     async fn pull_snapshot(
         &self,
-        client: &mut ClusterClient<Channel>,
+        p: &mut Peer,
         peer: [u8; 32],
         a: &soor_store::store::Announced,
         sync: &mut SnapshotSync,
@@ -456,7 +522,7 @@ impl Dr {
             return Ok(Pulled::Done);
         }
         // The chunk list, checked against the signed entry before use.
-        let Some(chunks) = self.fetch_manifest(client, &id).await? else {
+        let Some(chunks) = self.fetch_manifest(p, &id).await? else {
             return Ok(Pulled::NotThere);
         };
         let mut keys: Vec<[u8; 64]> = chunks.iter().map(soor_core::ChunkPtr::key).collect();
@@ -490,7 +556,7 @@ impl Dr {
         }
         if !self
             .pull_chunks(
-                client,
+                p,
                 peer,
                 &chunks,
                 [a.meta.snapshot_record, a.meta.root],
@@ -512,7 +578,7 @@ impl Dr {
     /// every one (`first` before the rest). `false`: the peer lacks some.
     async fn pull_chunks(
         &self,
-        client: &mut ClusterClient<Channel>,
+        p: &mut Peer,
         peer: [u8; 32],
         chunks: &[soor_core::ChunkPtr],
         first: [soor_core::ChunkPtr; 2],
@@ -544,25 +610,20 @@ impl Dr {
                     .to_zoned_datetime(tz);
             self.links.lock().ok().and_then(|l| l.rate(&peer, &now))
         };
+        let batch_size = if rate.is_some() {
+            PACED_BATCH
+        } else {
+            PULL_BATCH
+        };
         let mut pace = crate::links::Pace::new(rate);
-        for batch in missing.chunks(PULL_BATCH) {
-            let mut stream = client
-                .get_chunks(soor_proto::v1::GetChunksReq {
-                    chunks: batch.iter().map(|c| (*c).into()).collect(),
-                })
-                .await
-                .map_err(peer_err)?
-                .into_inner();
+        for batch in missing.chunks(batch_size) {
+            let got = p.fetch(batch).await?;
             let mut frames = Vec::new();
-            while let Some(got) = stream.message().await.map_err(peer_err)? {
-                let asked = got
-                    .chunk
-                    .as_ref()
-                    .and_then(|c| soor_core::ChunkPtr::try_from(c).ok());
-                if got.missing {
+            for (asked, framed) in batch.iter().zip(got) {
+                let Some(framed) = framed else {
                     return Ok(false);
-                }
-                if asked.is_none() || soor_core::ChunkPtr::of_framed(&got.framed).ok() != asked {
+                };
+                if soor_core::ChunkPtr::of_framed(&framed).ok() != Some(*asked) {
                     let _ = self
                         .raise_alert(
                             "dr.bad_chunk",
@@ -576,8 +637,8 @@ impl Dr {
                     sync.rejected += 1;
                     return Ok(false);
                 }
-                pace.took(got.framed.len() as u64).await;
-                frames.push(got.framed);
+                pace.took(framed.len() as u64).await;
+                frames.push(framed);
             }
             sync.chunks += frames.len() as u64;
             self.with_store(move |s, now| {
@@ -670,14 +731,42 @@ impl Dr {
             .map_err(|e| Error::Peer(address.to_owned(), e.to_string()))?
             .next()
             .ok_or_else(|| Error::Peer(address.to_owned(), "no address".into()))?;
-        let mut client = crate::peer::connect(&self.key, addr, node).await?;
-        let logs = self.sync_logs(&mut client, cluster_id).await?;
+        let mut p = Peer::new(crate::peer::connect(&self.key, addr, node).await?);
+        let logs = self.sync_logs(&mut p.rpc, cluster_id).await?;
         if logs.removed {
             return Ok((logs, SnapshotSync::default()));
         }
-        let snaps = self.replicate_snapshots(&mut client, node).await?;
-        self.repair_from(&mut client).await?;
+        p.lane = self.peer_lane(addr, node, &logs).await;
+        let snaps = self.replicate_snapshots(&mut p, node).await?;
+        self.repair_from(&mut p).await?;
         Ok((logs, snaps))
+    }
+
+    /// The data lane to a peer that offers one over TCP, if it opens.
+    async fn peer_lane(
+        &self,
+        addr: std::net::SocketAddr,
+        node: [u8; 32],
+        logs: &LogSync,
+    ) -> Option<soor_lane::Lane> {
+        let port = u16::try_from(logs.data_port).ok().filter(|p| *p != 0)?;
+        if logs.data_transports & soor_proto::lane::TRANSPORT_TCP == 0 {
+            return None;
+        }
+        let sec = if self.agent_cert.get().is_some() {
+            let cfg = crate::tls::client_config(&self.key, node).ok()?;
+            soor_lane::Security::Tls(std::sync::Arc::new(soor_auth::tls::lane_client_config(cfg)))
+        } else {
+            soor_lane::Security::InsecureDev(self.key.node_id())
+        };
+        let at = std::net::SocketAddr::new(addr.ip(), port).to_string();
+        match soor_lane::Lane::connect(&at, &sec, PEER_LANE_STREAMS).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::debug!(peer = %hex::encode(node), error = %e, "no data lane to the peer; gRPC");
+                None
+            }
+        }
     }
 
     /// Tells every current peer that this DR's log has new entries.
@@ -740,7 +829,7 @@ impl Dr {
     /// Fetches the copies of segments lost beyond their parity from a peer,
     /// stores them again and retires the segments once nothing points at
     /// them.
-    pub async fn repair_from(&self, client: &mut ClusterClient<Channel>) -> Result<u64, Error> {
+    pub async fn repair_from(&self, p: &mut Peer) -> Result<u64, Error> {
         let segs: Vec<_> = self
             .needs_repair
             .lock()
@@ -753,26 +842,14 @@ impl Dr {
                 .await
                 .map_err(peer_err)?;
             for batch in ptrs.chunks(PULL_BATCH) {
-                let mut stream = client
-                    .get_chunks(soor_proto::v1::GetChunksReq {
-                        chunks: batch.iter().map(|c| (*c).into()).collect(),
+                let got = p.fetch(batch).await?;
+                let frames: Vec<Vec<u8>> = batch
+                    .iter()
+                    .zip(got)
+                    .filter_map(|(asked, framed)| {
+                        framed.filter(|f| soor_core::ChunkPtr::of_framed(f).ok() == Some(*asked))
                     })
-                    .await
-                    .map_err(peer_err)?
-                    .into_inner();
-                let mut frames = Vec::new();
-                while let Some(got) = stream.message().await.map_err(peer_err)? {
-                    let asked = got
-                        .chunk
-                        .as_ref()
-                        .and_then(|c| soor_core::ChunkPtr::try_from(c).ok());
-                    if !got.missing
-                        && asked.is_some()
-                        && soor_core::ChunkPtr::of_framed(&got.framed).ok() == asked
-                    {
-                        frames.push(got.framed);
-                    }
-                }
+                    .collect();
                 repaired += frames.len() as u64;
                 self.with_store(move |s, now| {
                     for f in frames.chunks(64) {

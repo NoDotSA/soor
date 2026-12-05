@@ -819,24 +819,19 @@ pub(crate) fn snapshot_info(m: SnapshotMeta) -> SnapshotInfo {
 
 /// Writes one batch of uploaded frames, pins what is now stored to the
 /// session, and returns (accepted, rejected IDs).
-fn store_batch(
-    s: &mut Store,
-    agent: Agent,
-    session: &[u8; 16],
-    frames: &[Vec<u8>],
-    now: u64,
-) -> Result<(u64, Vec<ChunkId>), Status> {
+fn store_batch(s: &mut Store, upload: Upload, now: u64) -> Result<(u64, Vec<ChunkId>), Status> {
     use soor_proto::lane::{FULL, STORED};
-    let jobs = [(agent, *session, frames.to_vec())];
+    let jobs = [upload];
     let statuses = store_group(s, &jobs, now)
         .pop()
         .unwrap_or_else(|| Err(Status::internal("no result")))?;
+    let [Upload { frames, .. }] = jobs;
     if statuses.contains(&FULL) {
         return Err(store_status(soor_store::Error::Full));
     }
     let mut accepted = 0u64;
     let mut rejected = Vec::new();
-    for (st, f) in statuses.iter().zip(frames) {
+    for (st, f) in statuses.iter().zip(&frames) {
         if *st == STORED {
             accepted += 1;
         } else {
@@ -855,8 +850,27 @@ fn store_batch(
     Ok((accepted, rejected))
 }
 
-/// One upload to store: agent, session and framed chunks.
-pub(crate) type Upload = ([u8; 32], [u8; 16], Vec<Vec<u8>>);
+/// One upload to store: agent, session and framed chunks, with each
+/// chunk's pointer (`None`: malformed) worked out before the store lock is
+/// taken, so uploads hash in parallel.
+pub(crate) struct Upload {
+    pub agent: [u8; 32],
+    pub session: [u8; 16],
+    pub frames: Vec<Vec<u8>>,
+    pub ptrs: Vec<Option<ChunkPtr>>,
+}
+
+impl Upload {
+    pub fn new(agent: [u8; 32], session: [u8; 16], frames: Vec<Vec<u8>>) -> Self {
+        let ptrs = frames.iter().map(|f| ChunkPtr::of_framed(f).ok()).collect();
+        Self {
+            agent,
+            session,
+            frames,
+            ptrs,
+        }
+    }
+}
 
 /// Stores the chunks of several uploads together, one status per frame of
 /// each (data lane `ACK`): one write and sync for all chunks of a priority,
@@ -870,13 +884,13 @@ pub(crate) fn store_group(
     use soor_proto::lane::{FULL, REJECTED, STORED};
     let mut out: Vec<Result<Vec<u8>, Status>> = jobs
         .iter()
-        .map(|(_, _, f)| Ok(vec![REJECTED; f.len()]))
+        .map(|u| Ok(vec![REJECTED; u.frames.len()]))
         .collect();
     // (job, frame) of each frame to store, by priority.
     let mut by_priority: std::collections::BTreeMap<u8, Vec<(usize, usize)>> =
         std::collections::BTreeMap::new();
-    for (j, (agent, session, frames)) in jobs.iter().enumerate() {
-        let info = match s.check_session(*agent, session, now) {
+    for (j, u) in jobs.iter().enumerate() {
+        let info = match s.check_session(u.agent, &u.session, now) {
             Ok(i) => i,
             Err(e) => {
                 if let Some(o) = out.get_mut(j) {
@@ -885,8 +899,8 @@ pub(crate) fn store_group(
                 continue;
             }
         };
-        for (i, f) in frames.iter().enumerate() {
-            if f.len() > MAX_FRAMED_ON_WIRE {
+        for (i, (f, p)) in u.frames.iter().zip(&u.ptrs).enumerate() {
+            if f.len() > MAX_FRAMED_ON_WIRE || p.is_none() {
                 continue;
             }
             match format::parse_framed(f) {
@@ -897,11 +911,14 @@ pub(crate) fn store_group(
     }
     let mut pins: Vec<Vec<ChunkPtr>> = vec![Vec::new(); jobs.len()];
     for (priority, list) in by_priority {
-        let refs: Vec<&[u8]> = list
+        let (refs, ptrs): (Vec<&[u8]>, Vec<ChunkPtr>) = list
             .iter()
-            .filter_map(|(j, i)| jobs.get(*j).and_then(|x| x.2.get(*i)).map(Vec::as_slice))
-            .collect();
-        match s.put_batch(&refs, priority, now) {
+            .filter_map(|(j, i)| {
+                let u = jobs.get(*j)?;
+                Some((u.frames.get(*i)?.as_slice(), (*u.ptrs.get(*i)?)?))
+            })
+            .unzip();
+        match s.put_batch_known(&refs, &ptrs, priority, now) {
             Ok(results) => {
                 for (r, (j, i)) in results.into_iter().zip(list) {
                     if let PutResult::Stored(id) | PutResult::Duplicate(id) = r {
@@ -942,7 +959,7 @@ pub(crate) fn store_group(
         .zip(pins)
         .zip(&out)
         .filter(|(_, o)| o.is_ok())
-        .map(|(((a, sid, _), p), _)| (*a, *sid, p))
+        .map(|((u, p), _)| (u.agent, u.session, p))
         .collect();
     if let Err(e) = s.pin_many(&items, now) {
         let st = store_status(e);
@@ -1138,8 +1155,9 @@ impl Backup for Dr {
             if flush && let Some(sid) = session {
                 let frames = std::mem::take(&mut batch);
                 batch_bytes = 0;
+                let upload = Upload::new(agent, sid, frames);
                 let (a, r) = self
-                    .with_store(move |s, now| store_batch(s, agent, &sid, &frames, now))
+                    .with_store(move |s, now| store_batch(s, upload, now))
                     .await?;
                 accepted += a;
                 rejected.extend(r);

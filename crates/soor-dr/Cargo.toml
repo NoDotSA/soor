@@ -29,6 +29,7 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 soor-auth = { version = "0.1.0", path = "../soor-auth" }
 soor-core = { version = "0.1.0", path = "../soor-core" }
+soor-lane = { version = "0.1.0", path = "../soor-lane" }
 soor-log = { version = "0.1.0", path = "../soor-log" }
 soor-proto = { version = "0.1.0", path = "../soor-proto" }
 soor-store = { version = "0.1.0", path = "../soor-store" }

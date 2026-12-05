@@ -1,0 +1,23 @@
+[package]
+name = "soor-lane"
+description = "SOOR data lane client: chunks to and from a DR outside gRPC."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+soor-core = { version = "0.1.0", path = "../soor-core" }
+soor-proto = { version = "0.1.0", path = "../soor-proto" }
+tokio = { version = "=1.54.1", features = ["rt", "net", "time", "io-util"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+soor-auth = { version = "0.1.0", path = "../soor-auth" }

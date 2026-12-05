@@ -304,37 +304,78 @@ impl Lane {
     }
 
     /// Fetches chunks by key, in order; `None` for chunks the DR lacks.
+    /// Large requests are spread over the streams.
     pub async fn get(&mut self, ids: &[ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, String> {
-        let s = self
+        let n = self
             .streams
-            .first_mut()
-            .and_then(Option::as_mut)
-            .ok_or_else(|| err("no stream"))?;
-        let mut out = Vec::with_capacity(ids.len());
-        for part in ids.chunks(soor_proto::MAX_HAVE_IDS) {
-            let body: Vec<u8> = part.iter().flat_map(ChunkPtr::key).collect();
-            lane::write(&mut s.w, &Frame::new(Type::Get, [0; 16], body))
-                .await
-                .map_err(err)?;
-            s.w.flush().await.map_err(err)?;
-            for id in part {
-                let f = lane::read(&mut s.r)
-                    .await
-                    .map_err(err)?
-                    .ok_or_else(|| err("the DR closed the stream"))?;
-                let key = id.key();
-                match f.kind {
-                    Type::Chunk if f.body.get(..64) == Some(&key[..]) => {
-                        out.push(Some(f.body.get(64..).unwrap_or(&[]).to_vec()));
+            .len()
+            .clamp(1, ids.len().div_ceil(GET_SPREAD).max(1));
+        let per = ids.len().div_ceil(n).max(1);
+        let mut tasks = tokio::task::JoinSet::new();
+        for (i, part) in ids.chunks(per).enumerate() {
+            let mut s = self
+                .streams
+                .get_mut(i)
+                .and_then(Option::take)
+                .ok_or_else(|| err("stream lost"))?;
+            let part = part.to_vec();
+            tasks.spawn(async move {
+                let r = get_on(&mut s, &part).await;
+                (i, s, r)
+            });
+        }
+        let mut parts: Vec<Option<Vec<Option<Vec<u8>>>>> = vec![None; ids.chunks(per).len()];
+        let mut failed = None;
+        while let Some(j) = tasks.join_next().await {
+            let (i, s, r) = j.map_err(err)?;
+            if let Some(slot) = self.streams.get_mut(i) {
+                *slot = Some(s);
+            }
+            match r {
+                Ok(got) => {
+                    if let Some(p) = parts.get_mut(i) {
+                        *p = Some(got);
                     }
-                    Type::Missing if f.body == key => out.push(None),
-                    Type::Error => return Err(err(String::from_utf8_lossy(&f.body))),
-                    _ => return Err(err("reply does not match the chunk asked for")),
                 }
+                Err(e) => failed = Some(e),
             }
         }
-        Ok(out)
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        Ok(parts.into_iter().flatten().flatten().collect())
     }
+}
+
+/// Chunks per stream below which a GET stays on fewer streams.
+const GET_SPREAD: usize = 64;
+
+/// Fetches chunks on one stream, in order.
+async fn get_on(s: &mut Stream, ids: &[ChunkPtr]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let mut out = Vec::with_capacity(ids.len());
+    for part in ids.chunks(soor_proto::MAX_HAVE_IDS) {
+        let body: Vec<u8> = part.iter().flat_map(ChunkPtr::key).collect();
+        lane::write(&mut s.w, &Frame::new(Type::Get, [0; 16], body))
+            .await
+            .map_err(err)?;
+        s.w.flush().await.map_err(err)?;
+        for id in part {
+            let f = lane::read(&mut s.r)
+                .await
+                .map_err(err)?
+                .ok_or_else(|| err("the DR closed the stream"))?;
+            let key = id.key();
+            match f.kind {
+                Type::Chunk if f.body.get(..64) == Some(&key[..]) => {
+                    out.push(Some(f.body.get(64..).unwrap_or(&[]).to_vec()));
+                }
+                Type::Missing if f.body == key => out.push(None),
+                Type::Error => return Err(err(String::from_utf8_lossy(&f.body))),
+                _ => return Err(err("reply does not match the chunk asked for")),
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// QUIC flow-control windows for bulk transfer (as the DR's).
