@@ -77,6 +77,7 @@ pub async fn run(
         tasks.spawn(group_loop(Arc::clone(&shared), priority, schedules));
     }
     tasks.spawn(alert_loop(Arc::clone(&shared)));
+    tasks.spawn(restore_loop(Arc::clone(&shared)));
     if shared.cfg.verify.every_ms.is_some() {
         tasks.spawn(verify_loop(Arc::clone(&shared)));
     }
@@ -97,6 +98,25 @@ pub async fn run(
     }
     tasks.abort_all();
     Ok(())
+}
+
+/// Carries out restores admins requested, checking every minute (each on
+/// its own thread: a restore runs its own runtime).
+async fn restore_loop(sh: Arc<Shared>) -> Result<(), Error> {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let cfg = sh.cfg.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::remote::run_once(&cfg));
+        });
+        match rx.await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => tracing::info!(restores = n, "requested restores carried out"),
+            Ok(Err(e)) => tracing::warn!(error = %e, "could not check for requested restores"),
+            Err(_) => tracing::error!("requested restore stopped"),
+        }
+    }
 }
 
 /// Sends queued alerts every minute: to a DR, or the agent's own webhook

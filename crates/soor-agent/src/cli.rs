@@ -1201,6 +1201,69 @@ fn restore_cmd(
     out: &mut dyn Write,
 ) -> Result<bool, Error> {
     let m = machine(path)?;
+    restore_on(&m, a, input, out).map(|(ok, _, _)| ok)
+}
+
+/// A restore admins requested through the cluster log, run here:
+/// (ok, files restored, files failed, the report text).
+pub(crate) fn remote_restore(
+    cfg: &Config,
+    job: &soor_proto::v1::RequestedRestore,
+) -> Result<(bool, u64, u64, String), Error> {
+    let target = if job.target.is_empty() {
+        if !cfg.allow_remote_original {
+            return Err(Error::Usage(
+                "this machine does not allow remote restores to the original location (`allow_remote_original`)".into(),
+            ));
+        }
+        restore::Target::Original
+    } else {
+        let t = PathBuf::from(&job.target);
+        if !t.is_absolute() {
+            return Err(Error::Usage(
+                "the target must be an absolute directory".into(),
+            ));
+        }
+        restore::Target::Into(t)
+    };
+    let state = StateDir::open(&cfg.state_dir.value)?;
+    let id = crate::client::Identity::load(cfg, &state)?;
+    let m = Machine {
+        cfg: cfg.clone(),
+        state,
+        id,
+    };
+    let a = RestoreArgs {
+        snapshot: hex::encode(&job.snapshot_id),
+        priority: None,
+        paths: job.paths.iter().map(PathBuf::from).collect(),
+        target,
+        existing: if job.existing.is_empty() {
+            "skip".into()
+        } else {
+            job.existing.clone()
+        },
+        dry_run: false,
+        yes: true,
+        numeric_ids: false,
+        from_disk: None,
+    };
+    let mut out = Vec::new();
+    let (ok, restored, failed) = restore_on(&m, &a, &mut std::io::empty(), &mut out)?;
+    Ok((
+        ok,
+        restored,
+        failed,
+        String::from_utf8_lossy(&out).into_owned(),
+    ))
+}
+
+fn restore_on(
+    m: &Machine,
+    a: &RestoreArgs,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(bool, u64, u64), Error> {
     let ring = m.state.key_ring()?;
     let existing: restore::Existing = a.existing.parse().map_err(Error::Usage)?;
     let priority = a.priority.as_deref().map(parse_priority).transpose()?;
@@ -1293,7 +1356,7 @@ fn restore_cmd(
             );
         }
         if a.dry_run {
-            return Ok(plan.failed.is_empty());
+            return Ok((plan.failed.is_empty(), 0, plan.failed.len() as u64));
         }
         if plan.replaced > 0 {
             let _ = write!(out, "Replace {} files? [y/N] ", plan.replaced);
@@ -1302,7 +1365,7 @@ fn restore_cmd(
             let _ = input.read_line(&mut answer);
             if !matches!(answer.trim(), "y" | "Y" | "yes") {
                 let _ = writeln!(out, "nothing restored");
-                return Ok(false);
+                return Ok((false, 0, 0));
             }
         }
     }
@@ -1341,7 +1404,7 @@ fn restore_cmd(
             let _ = writeln!(out, "    {}", p.display());
         }
     }
-    Ok(r.failed.is_empty())
+    Ok((r.failed.is_empty(), r.restored, r.failed.len() as u64))
 }
 
 fn run_daemon(path: Option<&Path>) -> Result<(), Error> {

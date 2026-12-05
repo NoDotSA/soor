@@ -19,6 +19,7 @@ pub mod lane;
 pub mod limits;
 pub mod meta;
 pub mod pg;
+pub mod remote;
 pub mod restore;
 pub mod scan;
 pub mod schedule;

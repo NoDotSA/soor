@@ -370,6 +370,7 @@ message RestoreStarted {
   NodeId agent = 2;
   bytes snapshot_id = 3;
   string target = 4;
+  bytes request_id = 5;             // the RestoreRequested it carries out
 }
 message AuditExported {
   bytes who = 1;
@@ -377,4 +378,23 @@ message AuditExported {
   uint64 from_ms = 3;
   uint64 to_ms = 4;
   uint32 entries = 5;
+}
+
+// An admin asks a machine to restore one of its snapshots (admin-signed).
+// The machine picks it up, logs RestoreStarted through its DR, and the DR
+// logs RestoreFinished with its report.
+message RestoreRequested {
+  bytes request_id = 1;             // 16 random bytes
+  NodeId agent = 2;
+  bytes snapshot_id = 3;
+  repeated string paths = 4;        // backed-up paths to restore; empty: all
+  string target = 5;                // absolute directory; empty: the original location
+  string existing = 6;              // skip (default), overwrite, keep-both, overwrite-if-newer
+}
+message RestoreFinished {
+  bytes request_id = 1;
+  bool ok = 2;
+  uint64 restored = 3;
+  uint64 failed = 4;
+  string message = 5;
 }

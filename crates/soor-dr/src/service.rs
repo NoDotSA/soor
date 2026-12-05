@@ -1289,6 +1289,82 @@ impl Backup for Dr {
         Ok(Response::new(crate::update::stream(bytes)))
     }
 
+    async fn pending_restores(
+        &self,
+        req: Request<soor_proto::v1::PendingRestoresReq>,
+    ) -> Result<Response<soor_proto::v1::PendingRestoresResp>, Status> {
+        let agent = self.enrolled(Caller::of(&req)).await?;
+        let c = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?;
+        use soor_log::cluster::RestoreState;
+        let restores = c
+            .restores
+            .values()
+            .filter(|j| j.agent == agent && !matches!(j.state, RestoreState::Finished { .. }))
+            .map(|j| soor_proto::v1::RequestedRestore {
+                request_id: j.id.to_vec(),
+                snapshot_id: j.snapshot_id.clone(),
+                paths: j.paths.clone(),
+                target: j.target.clone(),
+                existing: j.existing.clone(),
+                started: j.state == RestoreState::Running,
+            })
+            .collect();
+        Ok(Response::new(soor_proto::v1::PendingRestoresResp {
+            restores,
+        }))
+    }
+
+    async fn report_restore(
+        &self,
+        req: Request<soor_proto::v1::RestoreReport>,
+    ) -> Result<Response<Ack>, Status> {
+        let agent = self.enrolled(Caller::of(&req)).await?;
+        let r = req.into_inner();
+        let id: [u8; 16] = r
+            .request_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| Status::invalid_argument("request_id must be 16 bytes"))?;
+        let c = self
+            .with_store(|s, _| s.cluster().map_err(store_status))
+            .await?;
+        let job = c
+            .restores
+            .get(&id)
+            .filter(|j| j.agent == agent)
+            .cloned()
+            .ok_or_else(|| Status::not_found("no such restore for this machine"))?;
+        let (kind, p) = if r.finished {
+            (
+                soor_log::entry::types::RESTORE_FINISHED,
+                prost::Message::encode_to_vec(&soor_log::pb::RestoreFinished {
+                    request_id: id.to_vec(),
+                    ok: r.ok,
+                    restored: r.restored,
+                    failed: r.failed,
+                    message: r.message.chars().take(4000).collect(),
+                }),
+            )
+        } else {
+            (
+                soor_log::entry::types::RESTORE_STARTED,
+                prost::Message::encode_to_vec(&soor_log::pb::RestoreStarted {
+                    who: job.requested_by.to_vec(),
+                    agent: Some(PbNodeId { id: agent.to_vec() }),
+                    snapshot_id: job.snapshot_id.clone(),
+                    target: job.target.clone(),
+                    request_id: id.to_vec(),
+                }),
+            )
+        };
+        self.with_store(move |s, now| s.append_log(kind, p, now).map(drop).map_err(store_status))
+            .await?;
+        self.announce();
+        Ok(Response::new(Ack {}))
+    }
+
     async fn raise_alert(
         &self,
         req: Request<soor_proto::v1::AgentAlert>,

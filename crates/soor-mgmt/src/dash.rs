@@ -213,6 +213,32 @@ impl Mgmt {
                 types::REQUEST_OBJECTED,
                 cli::object(&req_id()?, &field(body, "reason")),
             ),
+            "restore" => {
+                let mut agent = [0u8; 32];
+                hex::decode_to_slice(field(body, "agent"), &mut agent)
+                    .map_err(|_| Error("agent: 64 hex characters".into()))?;
+                let snap = hex::decode(field(body, "snapshot"))
+                    .map_err(|_| Error("snapshot: hex".into()))?;
+                let paths: Vec<String> = field(body, "paths")
+                    .lines()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let existing = match field(body, "existing").as_str() {
+                    "" => "skip".to_owned(),
+                    e => e.to_owned(),
+                };
+                let (_, p) = cli::restore_requested(
+                    &agent,
+                    &snap,
+                    &paths,
+                    &field(body, "target"),
+                    &existing,
+                )
+                .map_err(err)?;
+                (types::RESTORE_REQUESTED, p)
+            }
             "raw" => {
                 let kind = field(body, "entry_type");
                 let payload = crate::unb64(&field(body, "payload"))?;
@@ -222,6 +248,7 @@ impl Mgmt {
                     types::AGENT_RETIRED => types::AGENT_RETIRED,
                     types::SETTING_CHANGED => types::SETTING_CHANGED,
                     types::REQUEST_CREATED => types::REQUEST_CREATED,
+                    types::RESTORE_REQUESTED => types::RESTORE_REQUESTED,
                     _ => return Err(Error(format!("{kind} cannot be signed from the dashboard"))),
                 };
                 (k, payload)

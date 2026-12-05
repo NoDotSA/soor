@@ -276,6 +276,8 @@ async fn http2(
 struct Passkey {
     key: ed25519_dalek::SigningKey,
     id: Vec<u8>,
+    /// Signature counter: goes up with every assertion, as authenticators do.
+    count: std::cell::Cell<u32>,
 }
 
 fn b64url(b: &[u8]) -> String {
@@ -300,6 +302,7 @@ impl Passkey {
         Self {
             key: ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
             id: vec![seed; 20],
+            count: std::cell::Cell::new(0),
         }
     }
 
@@ -332,7 +335,8 @@ impl Passkey {
         use sha2::Digest;
         let mut auth = sha2::Sha256::digest(RP.as_bytes()).to_vec();
         auth.push(0x05);
-        auth.extend([0, 0, 0, 1]);
+        self.count.set(self.count.get() + 1);
+        auth.extend(self.count.get().to_be_bytes());
         let client = format!(
             r#"{{"type":"webauthn.get","challenge":"{}","origin":"{ORIGIN}"}}"#,
             b64url(challenge)
@@ -632,6 +636,58 @@ async fn people_sign_in_with_passkeys_and_their_role_decides_what_they_may_do() 
         r["approvals"].as_u64().unwrap() >= 1 || r["state"] == "executed",
         "{r}"
     );
+
+    // A restore requested from the dashboard, signed with the passkey.
+    let agent = soor_core::NodeKey::from_seed(&[77; 32]);
+    let p = prost::Message::encode_to_vec(&soor_log::pb::AgentApproved {
+        node: Some(soor_core::catalogue::pb::NodeId {
+            id: agent.node_id().to_vec(),
+        }),
+        public_key: agent.public_key().to_vec(),
+        hostname: "fileserver".into(),
+        ..Default::default()
+    });
+    submit(types::AGENT_APPROVED, p).await.unwrap();
+    let body = serde_json::json!({
+        "action": "restore",
+        "agent": hex::encode(agent.node_id()),
+        "snapshot": "00112233445566778899aabbccddeeff",
+        "target": "/srv/restored",
+        "paths": "/srv/data
+    ",
+    })
+    .to_string();
+    let (code, _, body) = http2(
+        addr,
+        "POST",
+        "/api/v1/clusters/main/action/prepare",
+        Some(&ad),
+        &body,
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let prep: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        prep["summary"].as_str().unwrap().contains("/srv/restored"),
+        "{prep}"
+    );
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(prep["challenge"].as_str().unwrap())
+        .unwrap();
+    let mut fin = adminpk.sign(&challenge);
+    fin["action"] = prep["action"].clone();
+    let (code, _, body) = http2(
+        addr,
+        "POST",
+        "/api/v1/clusters/main/action/finish",
+        Some(&ad),
+        &fin.to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let v = m.view("main").await.unwrap();
+    assert_eq!(v["restores"][0]["state"], "requested", "{v}");
+    assert_eq!(v["restores"][0]["target"], "/srv/restored");
 
     // Signing out ends the session.
     let (code, _, _) = http2(addr, "POST", "/signout", Some(&ad), "").await;

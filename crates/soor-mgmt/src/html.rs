@@ -208,6 +208,26 @@ pub fn cluster(v: &Value, role: &str) -> String {
             esc(&name)
         ));
     }
+    b.push_str("<h2>Restores</h2>");
+    b.push_str(&table(
+        v,
+        "restores",
+        &[
+            ("request_id", "Request"),
+            ("agent", "Machine"),
+            ("snapshot_id", "Snapshot"),
+            ("target", "Into"),
+            ("state", "State"),
+            ("restored", "Restored"),
+            ("failed", "Failed"),
+        ],
+    ));
+    if role == "admin" {
+        b.push_str(&format!(
+            "<form id=\"restore\" data-cluster=\"{}\"><input name=\"agent\" placeholder=\"machine ID (hex)\" size=\"40\"> <input name=\"snapshot\" placeholder=\"snapshot ID (hex)\" size=\"34\"> <input name=\"target\" placeholder=\"absolute directory on that machine\" size=\"30\"> <select name=\"existing\"><option>skip</option><option>keep-both</option><option>overwrite</option><option>overwrite-if-newer</option></select><br><textarea name=\"paths\" rows=\"2\" cols=\"80\" placeholder=\"paths to restore, one per line (empty: all)\"></textarea><br><button>Request restore (sign with passkey)</button></form><p id=\"status\"></p>",
+            esc(&s(v, "cluster"))
+        ));
+    }
     b.push_str("<h2>Alerts</h2>");
     b.push_str(&table(
         v,
@@ -379,7 +399,22 @@ async function act(button) {
   await post(base + 'finish', Object.assign({ action: p.action }, assertionBody(cred)));
   location.reload();
 }
+async function requestRestore(form) {
+  const cluster = form.dataset.cluster;
+  const base = '/api/v1/clusters/' + encodeURIComponent(cluster) + '/action/';
+  const f = Object.fromEntries(new FormData(form).entries());
+  const p = await post(base + 'prepare', Object.assign({ action: 'restore' }, f));
+  if (!confirm('Sign: ' + p.summary + '?')) return;
+  const cred = await navigator.credentials.get({ publicKey: {
+    challenge: b64u.dec(p.challenge), rpId: p.rp_id, userVerification: 'required',
+    allowCredentials: p.allow.map((id) => ({ type: 'public-key', id: b64u.dec(id) })),
+  } });
+  await post(base + 'finish', Object.assign({ action: p.action }, assertionBody(cred)));
+  location.reload();
+}
 document.addEventListener('DOMContentLoaded', () => {
+  const rf = document.getElementById('restore');
+  if (rf) rf.addEventListener('submit', (e) => { e.preventDefault(); requestRestore(rf).catch((err) => say(String(err.message || err))); });
   const wrap = (f) => (e) => f(e.target).catch((err) => say(String(err.message || err)));
   const si = document.getElementById('signin'); if (si) si.addEventListener('click', wrap(signIn));
   const rg = document.getElementById('register'); if (rg) rg.addEventListener('click', wrap(register));

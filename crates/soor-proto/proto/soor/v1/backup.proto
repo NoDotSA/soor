@@ -91,6 +91,10 @@ service Backup {
   rpc ReportVerified(VerifiedReport) returns (Ack);
   // An alert the agent raised (the DR logs it; one DR delivers it).
   rpc RaiseAlert(AgentAlert) returns (Ack);
+  // Restores admins asked this machine to carry out, not finished yet.
+  rpc PendingRestores(PendingRestoresReq) returns (PendingRestoresResp);
+  // A requested restore started, or finished (with its report).
+  rpc ReportRestore(RestoreReport) returns (Ack);
   // The published key file and the keys sent to the caller after
   // `have_key_id`.
   rpc KeyRing(KeyRingReq) returns (KeyRingResp);
@@ -246,4 +250,23 @@ message AgentAlert {
   string details = 4;               // JSON text
   uint64 time_ms = 5;               // when the agent raised it
   bool delivered = 6;               // the agent's own webhook already got it
+}
+
+message PendingRestoresReq {}
+message RequestedRestore {
+  bytes request_id = 1;
+  bytes snapshot_id = 2;
+  repeated string paths = 3;
+  string target = 4;                // empty: the original location
+  string existing = 5;
+  bool started = 6;                 // already reported started (resumed after a restart)
+}
+message PendingRestoresResp { repeated RequestedRestore restores = 1; }
+message RestoreReport {
+  bytes request_id = 1;
+  bool finished = 2;                // false: started
+  bool ok = 3;
+  uint64 restored = 4;
+  uint64 failed = 5;
+  string message = 6;
 }

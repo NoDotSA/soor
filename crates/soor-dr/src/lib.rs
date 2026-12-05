@@ -523,6 +523,30 @@ enum AdminCmd {
         #[arg(long)]
         passkey: Vec<String>,
     },
+    /// Ask a machine to restore one of its snapshots; it picks the request
+    /// up within a minute and reports the result to the log.
+    RestoreRequest {
+        #[command(flatten)]
+        to: Target,
+        #[arg(long)]
+        key: PathBuf,
+        /// The machine's node ID (64 hex).
+        #[arg(long)]
+        agent: String,
+        /// Snapshot ID (32 hex).
+        #[arg(long)]
+        snapshot: String,
+        /// Backed-up paths to restore (repeat); all when left out.
+        #[arg(long)]
+        path: Vec<String>,
+        /// An absolute directory on that machine; the original location when
+        /// left out (only where its agent allows it).
+        #[arg(long)]
+        target: Option<String>,
+        /// skip, overwrite, keep-both or overwrite-if-newer.
+        #[arg(long, default_value = "skip")]
+        existing: String,
+    },
     /// Add a dashboard user (viewer or auditor) with their passkeys.
     UserAdd {
         #[command(flatten)]
@@ -1634,6 +1658,29 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             )
             .await?;
             println!("admin added");
+            Ok(())
+        }),
+        AdminCmd::RestoreRequest {
+            to,
+            key,
+            agent,
+            snapshot,
+            path,
+            target,
+            existing,
+        } => rt.block_on(async {
+            let agent = hex32(&agent, "--agent must be 64 hex characters")?;
+            let snap = hex16(&snapshot)?;
+            let (id, p) = admin_cli::restore_requested(
+                &agent,
+                &snap,
+                &path,
+                target.as_deref().unwrap_or(""),
+                &existing,
+            )?;
+            let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
+            send(&to, &k, types::RESTORE_REQUESTED, p, "", "").await?;
+            println!("restore {} requested", hex::encode(id));
             Ok(())
         }),
         AdminCmd::UserAdd {

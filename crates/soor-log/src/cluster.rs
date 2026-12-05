@@ -117,6 +117,8 @@ pub struct Cluster {
     pub alert_targets: BTreeMap<String, AlertTarget>,
     /// The latest alerts, oldest first (at most `RECENT_ALERTS`).
     pub alerts: std::collections::VecDeque<Alert>,
+    /// Restores admins requested, by ID.
+    pub restores: BTreeMap<[u8; 16], RestoreJob>,
     /// Dashboard users, by ID.
     pub users: BTreeMap<[u8; 16], User>,
     /// Approved management servers.
@@ -291,6 +293,33 @@ pub struct Principal {
     pub name: String,
     pub role: Role,
     pub passkeys: Vec<WebAuthnCredential>,
+}
+
+/// Where a requested restore stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreState {
+    Requested,
+    Running,
+    Finished {
+        ok: bool,
+        restored: u64,
+        failed: u64,
+        message: String,
+    },
+}
+
+/// A restore admins asked a machine to carry out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreJob {
+    pub id: [u8; 16],
+    pub agent: [u8; 32],
+    pub snapshot_id: Vec<u8>,
+    pub paths: Vec<String>,
+    pub target: String,
+    pub existing: String,
+    pub requested_by: [u8; 32],
+    pub requested: Hlc,
+    pub state: RestoreState,
 }
 
 /// A management server admins approved.
@@ -1506,6 +1535,76 @@ impl Cluster {
                 });
                 while self.alerts.len() > RECENT_ALERTS {
                     self.alerts.pop_front();
+                }
+                Ok(())
+            }
+            types::RESTORE_REQUESTED => {
+                let r = pb::RestoreRequested::decode(e.payload.as_slice())
+                    .map_err(|_| Refused::Malformed)?;
+                let id: [u8; 16] = r
+                    .request_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refused::Malformed)?;
+                let agent = node_of(r.agent.as_ref())?;
+                if self.restores.contains_key(&id)
+                    || !matches!(
+                        r.existing.as_str(),
+                        "" | "skip" | "overwrite" | "keep-both" | "overwrite-if-newer"
+                    )
+                {
+                    return Err(Refused::Malformed);
+                }
+                if !self.agents.get(&agent).is_some_and(|a| a.revoked.is_none()) {
+                    return Err(Refused::NotApproved);
+                }
+                let (requester, used) = self.authorised(e, By::Admin)?;
+                self.record(Some(used));
+                self.restores.insert(
+                    id,
+                    RestoreJob {
+                        id,
+                        agent,
+                        snapshot_id: r.snapshot_id,
+                        paths: r.paths,
+                        target: r.target,
+                        existing: r.existing,
+                        requested_by: requester,
+                        requested: e.hlc,
+                        state: RestoreState::Requested,
+                    },
+                );
+                Ok(())
+            }
+            types::RESTORE_STARTED | types::RESTORE_FINISHED => {
+                if !self.is_member(&e.dr_id) {
+                    return Err(Refused::NotAMember);
+                }
+                let (id, finished) = if e.kind == types::RESTORE_STARTED {
+                    let s = pb::RestoreStarted::decode(e.payload.as_slice())
+                        .map_err(|_| Refused::Malformed)?;
+                    (s.request_id, None)
+                } else {
+                    let f = pb::RestoreFinished::decode(e.payload.as_slice())
+                        .map_err(|_| Refused::Malformed)?;
+                    let state = RestoreState::Finished {
+                        ok: f.ok,
+                        restored: f.restored,
+                        failed: f.failed,
+                        message: f.message,
+                    };
+                    (f.request_id, Some(state))
+                };
+                // A read event of a restore not requested through the log
+                // is kept but changes nothing.
+                if let Ok(id) = <[u8; 16]>::try_from(id.as_slice())
+                    && let Some(j) = self.restores.get_mut(&id)
+                {
+                    j.state = match finished {
+                        Some(f) => f,
+                        None if j.state == RestoreState::Requested => RestoreState::Running,
+                        None => j.state.clone(),
+                    };
                 }
                 Ok(())
             }

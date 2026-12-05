@@ -450,6 +450,16 @@ pub fn view_json(cluster: &str, v: &soor_proto::v1::ViewResp) -> Value {
             "source_node": hexid(a.source.as_ref()),
             "summary": a.summary,
         })).collect::<Vec<_>>(),
+        "restores": v.restores.iter().map(|r| json!({
+            "request_id": hex::encode(&r.request_id),
+            "agent": hexid(r.agent.as_ref()),
+            "snapshot_id": hex::encode(&r.snapshot_id),
+            "target": if r.target.is_empty() { "(original location)".to_owned() } else { r.target.clone() },
+            "state": r.state,
+            "restored": r.restored,
+            "failed": r.failed,
+            "message": r.message,
+        })).collect::<Vec<_>>(),
         "users": v.principals.iter().map(|p| json!({
             "id": hex::encode(&p.id),
             "name": p.name,

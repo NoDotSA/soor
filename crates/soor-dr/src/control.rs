@@ -21,7 +21,8 @@ use tonic::{Request, Response, Status};
 use crate::service::{Dr, store_status};
 
 /// Entry types an admin may submit.
-const SUBMITTABLE: [&str; 34] = [
+const SUBMITTABLE: [&str; 35] = [
+    types::RESTORE_REQUESTED,
     types::USER_ADDED,
     types::USER_REMOVED,
     types::USER_ROLE_CHANGED,
@@ -281,6 +282,43 @@ impl Control for Dr {
                 .get(types::settings::UPDATE_VERSION)
                 .cloned()
                 .unwrap_or_default(),
+            restores: {
+                use soor_log::cluster::RestoreState;
+                let mut v: Vec<_> = c
+                    .restores
+                    .values()
+                    .map(|j| {
+                        let (state, restored, failed, message) = match &j.state {
+                            RestoreState::Requested => ("requested", 0, 0, String::new()),
+                            RestoreState::Running => ("running", 0, 0, String::new()),
+                            RestoreState::Finished {
+                                ok,
+                                restored,
+                                failed,
+                                message,
+                            } => (
+                                if *ok { "done" } else { "failed" },
+                                *restored,
+                                *failed,
+                                message.clone(),
+                            ),
+                        };
+                        soor_proto::v1::RestoreView {
+                            request_id: j.id.to_vec(),
+                            agent: Some(id(&j.agent)),
+                            snapshot_id: j.snapshot_id.clone(),
+                            target: j.target.clone(),
+                            state: state.into(),
+                            restored,
+                            failed,
+                            message: message.chars().take(500).collect(),
+                            requested_ms: j.requested.wall_ms,
+                        }
+                    })
+                    .collect();
+                v.sort_by_key(|r| std::cmp::Reverse(r.requested_ms));
+                v
+            },
             alerts: c
                 .alerts
                 .iter()

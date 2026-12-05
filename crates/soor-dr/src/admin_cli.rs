@@ -516,6 +516,30 @@ pub fn admin_with_passkeys(
     .encode_to_vec()
 }
 
+/// Asks `agent` to restore a snapshot; returns (request ID, payload).
+pub fn restore_requested(
+    agent: &[u8; 32],
+    snapshot_id: &[u8],
+    paths: &[String],
+    target: &str,
+    existing: &str,
+) -> Result<([u8; 16], Vec<u8>), Error> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::Cluster("random source failed"))?;
+    Ok((
+        id,
+        pb::RestoreRequested {
+            request_id: id.to_vec(),
+            agent: Some(node(agent)),
+            snapshot_id: snapshot_id.to_vec(),
+            paths: paths.to_vec(),
+            target: target.to_owned(),
+            existing: existing.to_owned(),
+        }
+        .encode_to_vec(),
+    ))
+}
+
 /// A dashboard user with a new random ID; returns (ID, payload).
 pub fn user_added(
     name: &str,
@@ -761,6 +785,20 @@ pub fn describe(kind: &str, payload: &[u8]) -> String {
         types::REQUEST_OBJECTED => pb::RequestObjected::decode(payload).map_or_else(
             |_| "malformed".into(),
             |r| format!("object to request {}: {}", hex::encode(&r.request_id), r.note),
+        ),
+        types::RESTORE_REQUESTED => pb::RestoreRequested::decode(payload).map_or_else(
+            |_| "request a restore (unreadable)".into(),
+            |r| format!(
+                "RESTORE snapshot {} on {} to {}{}",
+                short(&r.snapshot_id),
+                node(r.agent.as_ref()),
+                if r.target.is_empty() { "its ORIGINAL location" } else { r.target.as_str() },
+                if r.existing.is_empty() { String::new() } else { format!(" ({} existing files)", r.existing) }
+            ),
+        ),
+        types::RESTORE_FINISHED => pb::RestoreFinished::decode(payload).map_or_else(
+            |_| "restore finished".into(),
+            |r| format!("restore {} finished: {} restored, {} failed", short(&r.request_id), r.restored, r.failed),
         ),
         types::USER_ADDED => pb::UserAdded::decode(payload).map_or_else(
             |_| "add a user (unreadable)".into(),

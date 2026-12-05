@@ -149,6 +149,18 @@ message ViewResp {
   string update_version = 5;         // the pushed release, if any
   repeated PrincipalView principals = 6;
   repeated AlertView alerts = 7;     // the latest 200, newest first
+  repeated RestoreView restores = 8; // requested restores, newest first
+}
+message RestoreView {
+  bytes request_id = 1;
+  NodeId agent = 2;
+  bytes snapshot_id = 3;
+  string target = 4;                 // empty: the original location
+  string state = 5;                  // requested, running, done, failed
+  uint64 restored = 6;
+  uint64 failed = 7;
+  string message = 8;
+  uint64 requested_ms = 9;
 }
 message AlertView {
   uint64 time_ms = 1;

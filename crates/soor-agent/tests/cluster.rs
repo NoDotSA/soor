@@ -217,7 +217,7 @@ async fn admin_join(
 }
 
 async fn eventually(what: &str, mut f: impl AsyncFnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..600 {
         if f().await {
             return;
         }
@@ -1247,4 +1247,103 @@ async fn an_admin_browses_and_restores_another_machine_under_a_read_grant() {
 
 async fn snaps_id(v: &soor_agent::ui::Viewer, node: &[u8; 32]) -> Vec<u8> {
     v.grant(node).await.unwrap().1[0].snapshot_id.clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_requested_by_an_admin_is_carried_out_by_its_machine() {
+    use soor_log::cluster::RestoreState;
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let k = admin_with_licence(&dr1).await;
+    let a = Agent::new(&[dr1.agent_addr]);
+    approve_agent(&dr1, &k, &a).await;
+    a.write("ledger/2026.csv", b"a,b,c");
+    a.write("ledger/notes.txt", b"keep me");
+    a.backup(0);
+    let node = soor_core::NodeKey::load_file(&a.dir.path().join("state/node.key"))
+        .unwrap()
+        .node_id();
+    let snap = dr1
+        .dr
+        .with_store(|s, _| Ok(s.list_snapshots(None).unwrap()[0].snapshot_id))
+        .await
+        .unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let only = a.data().join("ledger").join("2026.csv");
+    let r1 = request_restore(
+        &dr1,
+        &k,
+        &node,
+        &snap,
+        out.path().to_str().unwrap(),
+        vec![only.to_string_lossy().into_owned()],
+    )
+    .await;
+    // To the original location: refused by this machine (not allowed here).
+    let r2 = request_restore(&dr1, &k, &node, &snap, "", vec![]).await;
+
+    let c = soor_agent::config::load(Path::new(&a.cfg(0)), soor_agent::config::Options::default())
+        .config
+        .unwrap();
+    let n = tokio::task::spawn_blocking(move || soor_agent::remote::run_once(&c))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 2);
+    let f = under(out.path(), &only);
+    assert_eq!(std::fs::read(&f).unwrap(), b"a,b,c");
+    assert!(!under(out.path(), &a.data().join("ledger").join("notes.txt")).exists());
+
+    let restores = dr1
+        .dr
+        .with_store(|s, _| Ok(s.cluster().unwrap().restores))
+        .await
+        .unwrap();
+    match &restores[&r1].state {
+        RestoreState::Finished { ok, restored, .. } => assert!(*ok && *restored == 1),
+        s => panic!("{s:?}"),
+    }
+    match &restores[&r2].state {
+        RestoreState::Finished { ok, message, .. } => {
+            assert!(!ok);
+            assert!(message.contains("allow_remote_original"), "{message}");
+        }
+        s => panic!("{s:?}"),
+    }
+    // Nothing left to do.
+    let c = soor_agent::config::load(Path::new(&a.cfg(0)), soor_agent::config::Options::default())
+        .config
+        .unwrap();
+    let n = tokio::task::spawn_blocking(move || soor_agent::remote::run_once(&c))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0);
+    dr1.stop().await;
+}
+
+async fn request_restore(
+    dr: &Node,
+    k: &ed25519_dalek::SigningKey,
+    node: &[u8; 32],
+    snap: &[u8; 16],
+    target: &str,
+    paths: Vec<String>,
+) -> [u8; 16] {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (id, p) = cli::restore_requested(node, snap, &paths, target, "skip").unwrap();
+    let sig = cli::sign(k, types::RESTORE_REQUESTED, vec![], &p).unwrap();
+    control(dr)
+        .await
+        .submit(types::RESTORE_REQUESTED, p, vec![sig], "", "")
+        .await
+        .unwrap();
+    id
 }

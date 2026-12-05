@@ -60,6 +60,8 @@ pub mod types {
     pub const CATALOGUE_BROWSED: &str = "CatalogueBrowsed";
     pub const RESTORE_STARTED: &str = "RestoreStarted";
     pub const AUDIT_EXPORTED: &str = "AuditExported";
+    pub const RESTORE_REQUESTED: &str = "RestoreRequested";
+    pub const RESTORE_FINISHED: &str = "RestoreFinished";
 
     /// Setting keys (unknown keys are kept and ignored).
     pub mod settings {
@@ -133,6 +135,9 @@ pub mod types {
                 | USER_ADDED
                 | USER_REMOVED
                 | USER_ROLE_CHANGED
+                | RESTORE_REQUESTED
+                | RESTORE_STARTED
+                | RESTORE_FINISHED
         )
     }
 }
