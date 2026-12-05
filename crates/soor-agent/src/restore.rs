@@ -12,7 +12,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use soor_core::catalogue::pb::{ChunkRef, Entry, entry::Type};
+use soor_core::catalogue::pb::{AltStream, ChunkRef, Entry, entry::Type};
 use soor_core::{ChunkPtr, KeyRing};
 use soor_proto::MAX_HAVE_IDS;
 use soor_proto::v1::GetChunksReq;
@@ -637,13 +637,15 @@ impl Restorer<'_> {
             }
         }
         // What could not be applied, kept next to the restore.
+        let streams_here = self.streams_here();
         for it in items {
             let ty = Type::try_from(it.entry.r#type).unwrap_or(Type::Socket);
             let a = self.translate(&it.entry, ty == Type::File, &mut Report::default());
-            if a.untranslated || r.meta_failed.contains(&it.dest) {
+            let failed = r.meta_failed.contains(&it.dest);
+            if a.untranslated || failed {
                 r.untranslated.push(it.dest.clone());
                 if !self.dry_run {
-                    self.sidecar(it);
+                    self.sidecar(it, !streams_here || failed);
                 }
             }
         }
@@ -678,7 +680,8 @@ impl Restorer<'_> {
                 owner: None,
                 mode: None,
                 readonly: is_file && e.windows_attrs & READONLY != 0,
-                untranslated: !e.ads.is_empty(),
+                // Data streams are written with the file.
+                untranslated: false,
                 xattrs: false,
                 sd: self.security && !e.windows_sd.is_empty(),
             },
@@ -756,15 +759,80 @@ impl Restorer<'_> {
         }
     }
 
+    /// Whether data streams are written onto restored files here (Windows
+    /// to Windows).
+    fn streams_here(&self) -> bool {
+        self.source_os == meta::SourceOs::Windows
+            && meta::SourceOs::local() == meta::SourceOs::Windows
+    }
+
+    /// The plaintext of a data stream.
+    fn stream_bytes(&self, a: &AltStream) -> Result<Vec<u8>, Error> {
+        let refs = self
+            .ring
+            .read_content(&a.content, &a.content_lists, |id| self.fetch.one(id))?;
+        let mut f = std::io::Cursor::new(Vec::new());
+        let end = self.write_refs(&mut f, &refs, 0, &mut |e| {
+            Error::Restore(format!("data stream: {e}"))
+        })?;
+        let mut v = f.into_inner();
+        // A hole at the end.
+        v.resize(usize::try_from(end).unwrap_or(usize::MAX), 0);
+        Ok(v)
+    }
+
+    /// Writes a file's data streams onto `path`. False when one could not
+    /// be written (all of them are then kept aside too).
+    fn write_streams(&self, path: &Path, e: &Entry) -> bool {
+        let mut ok = true;
+        for a in &e.ads {
+            let res = stream_name(&a.name, self.source_os)
+                .ok_or_else(|| Error::Restore("bad data stream name".into()))
+                .and_then(|n| {
+                    let bytes = self.stream_bytes(a)?;
+                    let sp = crate::ads::stream_path(path, &n);
+                    fs::write(&sp, bytes).map_err(|e| Error::Io(sp, e))
+                });
+            if let Err(err) = res {
+                tracing::debug!(path = %path.display(), error = %err, "data stream not written");
+                ok = false;
+            }
+        }
+        ok
+    }
+
     /// Writes an entry's original ownership and permissions to
-    /// `.soor-meta/<path>.json` under the restore's target directory.
-    fn sidecar(&self, it: &Item) {
+    /// `.soor-meta/<path>.json` under the restore's target directory, and
+    /// with `streams` its data streams to `.soor-meta/<path>.streams/`.
+    fn sidecar(&self, it: &Item, streams: bool) {
         let Some(dir) = &self.meta_dir else { return };
         let mut p = dir.join(".soor-meta").join(relative(&it.source));
-        let mut name = p.file_name().unwrap_or_default().to_os_string();
+        let base = p.file_name().unwrap_or_default().to_os_string();
+        let mut name = base.clone();
         name.push(".json");
         p.set_file_name(name);
         let e = &it.entry;
+        let files: Vec<String> = e
+            .ads
+            .iter()
+            .map(|a| sidecar_stream_name(&a.name, self.source_os))
+            .collect();
+        if streams && !e.ads.is_empty() {
+            let mut sdir = base;
+            sdir.push(".streams");
+            let sdir = p.with_file_name(sdir);
+            let _ = fs::create_dir_all(&sdir);
+            for (a, f) in e.ads.iter().zip(&files) {
+                match self.stream_bytes(a) {
+                    Ok(b) => {
+                        let _ = fs::write(sdir.join(f), b);
+                    }
+                    Err(err) => {
+                        tracing::warn!(path = %it.dest.display(), error = %err, "data stream not restored");
+                    }
+                }
+            }
+        }
         let v = serde_json::json!({
             "path": it.source.to_string_lossy(),
             "system": match self.source_os { meta::SourceOs::Unix => "unix", meta::SourceOs::Windows => "windows" },
@@ -777,6 +845,7 @@ impl Restorer<'_> {
             "windows_sd": hex::encode(&e.windows_sd),
             "xattrs": e.xattrs.iter().map(|x| serde_json::json!({"name": hex::encode(&x.name), "value": hex::encode(&x.value)})).collect::<Vec<_>>(),
             "streams": e.ads.iter().map(|a| hex::encode(&a.name)).collect::<Vec<_>>(),
+            "stream_files": if streams { files } else { Vec::new() },
         });
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
@@ -833,6 +902,10 @@ impl Restorer<'_> {
         let tmp = part_name(&dest, &refs);
         // On failure the part stays for the next run to resume.
         self.write_file(&tmp, &refs, it.entry.size)?;
+        // Streams before the time: writing them changes it.
+        if self.streams_here() && !it.entry.ads.is_empty() && !self.write_streams(&tmp, &it.entry) {
+            r.meta_failed.push(it.dest.clone());
+        }
         // Time first: a read-only file cannot be opened to set it.
         if let Err(e) = set_mtime(&tmp, it.entry.mtime_ns) {
             let _ = fs::remove_file(&tmp);
@@ -907,7 +980,7 @@ impl Restorer<'_> {
 
     fn write_file(&self, tmp: &Path, refs: &[ChunkRef], size: u64) -> Result<(), Error> {
         let io = |e| Error::Io(tmp.to_path_buf(), e);
-        let (done, mut pos) = self.resume_point(tmp, refs);
+        let (done, pos) = self.resume_point(tmp, refs);
         if done > 0 {
             tracing::info!(file = %tmp.display(), bytes = pos, "resuming a partly restored file");
         }
@@ -920,6 +993,22 @@ impl Restorer<'_> {
         f.set_len(pos).map_err(io)?;
         f.seek(SeekFrom::Start(pos)).map_err(io)?;
         let refs = refs.get(done..).unwrap_or_default();
+        let pos = self.write_refs(&mut f, refs, pos, &mut |e| io(e))?;
+        if pos != size {
+            return Err(Error::Restore("restored size does not match".into()));
+        }
+        f.set_len(size).map_err(io)?;
+        f.sync_all().map_err(io)
+    }
+
+    /// Writes `refs` (starting at `pos`) to `f`; returns the end offset.
+    fn write_refs<W: Write + Seek>(
+        &self,
+        f: &mut W,
+        refs: &[ChunkRef],
+        mut pos: u64,
+        io: &mut dyn FnMut(std::io::Error) -> Error,
+    ) -> Result<u64, Error> {
         for part in refs.chunks(MAX_HAVE_IDS) {
             let ids: Vec<ChunkPtr> = part
                 .iter()
@@ -932,7 +1021,7 @@ impl Restorer<'_> {
                 }
                 if c.hole {
                     pos += u64::from(c.plain_len);
-                    f.seek(SeekFrom::Start(pos)).map_err(io)?;
+                    f.seek(SeekFrom::Start(pos)).map_err(&mut *io)?;
                     continue;
                 }
                 let framed = chunks
@@ -943,15 +1032,11 @@ impl Restorer<'_> {
                 if opened.plaintext.len() != c.plain_len as usize {
                     return Err(Error::Restore("chunk length does not match".into()));
                 }
-                f.write_all(&opened.plaintext).map_err(io)?;
+                f.write_all(&opened.plaintext).map_err(&mut *io)?;
                 pos += u64::from(c.plain_len);
             }
         }
-        if pos != size {
-            return Err(Error::Restore("restored size does not match".into()));
-        }
-        f.set_len(size).map_err(io)?;
-        f.sync_all().map_err(io)
+        Ok(pos)
     }
 
     fn symlink(&self, it: &Item, r: &mut Report) -> Result<(), Error> {
@@ -991,6 +1076,33 @@ impl Restorer<'_> {
             return Ok(());
         }
         fs::hard_link(first, &it.dest).map_err(|e| Error::Io(it.dest.clone(), e))
+    }
+}
+
+/// A data stream's name as written here: refused when it could name
+/// something other than a stream of the file.
+fn stream_name(name: &[u8], os: meta::SourceOs) -> Option<std::ffi::OsString> {
+    let n = meta::name_from(name, os)?;
+    let s = n.to_string_lossy();
+    let bad = s.is_empty() || s.chars().any(|c| matches!(c, '\\' | '/' | ':' | '\0'));
+    (!bad).then_some(n)
+}
+
+/// A data stream's file name in the sidecar: readable when it is plain,
+/// else the hex of its recorded name.
+fn sidecar_stream_name(name: &[u8], os: meta::SourceOs) -> String {
+    match meta::name_from(name, os) {
+        Some(n)
+            if n.to_str().is_some_and(|s| {
+                !s.is_empty()
+                    && !s.starts_with('.')
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+            }) =>
+        {
+            n.to_string_lossy().into_owned()
+        }
+        _ => format!("x-{}", hex::encode(name)),
     }
 }
 

@@ -12,7 +12,7 @@ use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::Gitignore;
-use soor_core::catalogue::pb::{ChunkRef, Entry, entry::Type};
+use soor_core::catalogue::pb::{AltStream, ChunkRef, Entry, entry::Type};
 use soor_core::chunker::{CdcStream, Cut, FixedStream};
 use soor_core::seal::CompressionMode;
 use soor_core::{ChunkPtr, KeyRing, Kind, Sealed};
@@ -34,11 +34,14 @@ pub trait Sink {
 }
 
 /// A file as recorded by the previous successful run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cached {
     pub stamp: Stamp,
     pub refs: Vec<ChunkRef>,
     pub inconsistent: bool,
+    /// Its named data streams (content unpacked), when they were read:
+    /// `None` in records from before streams were kept.
+    pub streams: Option<Vec<AltStream>>,
 }
 
 /// Previous-run file records, by full path.
@@ -304,6 +307,15 @@ impl Scanner<'_> {
 
 type ChunkItem = Result<(Cut, Vec<u8>), soor_core::Error>;
 
+/// The exact copies cached streams name, if every reference names one.
+fn stream_ptrs(streams: &[AltStream]) -> Option<Vec<ChunkPtr>> {
+    streams
+        .iter()
+        .flat_map(|s| s.content.iter().filter_map(|r| r.ptr().transpose()))
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
 /// Joins a catalogue path (names separated by `/`).
 fn join(parent: &[u8], name: &[u8]) -> Vec<u8> {
     let mut v = parent.to_vec();
@@ -544,14 +556,24 @@ impl Walk<'_, '_> {
                     .ok();
                 ptrs.map(|p| (c.clone(), p))
             });
-        let (refs, inconsistent, stamp) = match cached {
+        let (refs, inconsistent, stamp, streams) = match cached {
             Some((c, ptrs)) => {
                 self.emit_reuse(&ptrs)?;
                 self.stats.unchanged += 1;
-                (c.refs, c.inconsistent, stamp)
+                let streams = match c.streams.as_deref().and_then(stream_ptrs) {
+                    Some(p) => {
+                        self.emit_reuse(&p)?;
+                        c.streams.unwrap_or_default()
+                    }
+                    None => self.read_streams(path)?,
+                };
+                (c.refs, c.inconsistent, stamp, streams)
             }
             None => match self.read(path, stamp)? {
-                Some(r) => r,
+                Some((refs, inconsistent, stamp)) => {
+                    let streams = self.read_streams(path)?;
+                    (refs, inconsistent, stamp, streams)
+                }
                 None => return Ok(None),
             },
         };
@@ -559,12 +581,25 @@ impl Walk<'_, '_> {
         for c in packed.chunks {
             self.emit_catalogue(c)?;
         }
+        let mut ads = Vec::with_capacity(streams.len());
+        for s in &streams {
+            let packed = self.sc.ring.pack_content(s.content.clone())?;
+            for c in packed.chunks {
+                self.emit_catalogue(c)?;
+            }
+            ads.push(AltStream {
+                name: s.name.clone(),
+                content: packed.content,
+                content_lists: packed.content_lists,
+            });
+        }
         let mut e = meta::entry(name, &self.sc.source(path), m, Type::File, &mut self.names);
         e.size = stamp.size;
         e.mtime_ns = stamp.mtime_ns;
         e.content = packed.content;
         e.content_lists = packed.content_lists;
         e.possibly_inconsistent = inconsistent;
+        e.ads = ads;
         self.stats.files += 1;
         self.stats.logical_bytes += stamp.size;
         if inconsistent {
@@ -576,6 +611,7 @@ impl Walk<'_, '_> {
                 stamp,
                 refs,
                 inconsistent,
+                streams: Some(streams),
             },
         );
         Ok(Some(e))
@@ -624,7 +660,41 @@ impl Walk<'_, '_> {
     /// Chunks a file into the sink. The inner error is a read problem (the
     /// file is skipped); the outer one is a sink failure (the run stops).
     fn chunk_file(&mut self, path: &Path) -> Result<std::io::Result<Vec<ChunkRef>>, Error> {
-        let f = match File::open(self.sc.source(path)) {
+        self.chunk_source(&self.sc.source(path))
+    }
+
+    /// A file's named data streams, read and chunked. A stream that cannot
+    /// be read is left out (and reported); the file is kept.
+    fn read_streams(&mut self, path: &Path) -> Result<Vec<AltStream>, Error> {
+        let src = self.sc.source(path);
+        let names = match crate::ads::names(&src) {
+            Ok(n) => n,
+            Err(e) => {
+                self.problems
+                    .push((path.to_path_buf(), format!("its data streams: {e}")));
+                return Ok(Vec::new());
+            }
+        };
+        let mut out = Vec::with_capacity(names.len());
+        for n in names {
+            match self.chunk_source(&crate::ads::stream_path(&src, &n))? {
+                Ok(content) => out.push(AltStream {
+                    name: meta::name_bytes(&n),
+                    content,
+                    content_lists: Vec::new(),
+                }),
+                Err(e) => self.problems.push((
+                    path.to_path_buf(),
+                    format!("its data stream {}: {e}", n.to_string_lossy()),
+                )),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Chunks the file at `src` into the sink (see [`Self::chunk_file`]).
+    fn chunk_source(&mut self, src: &Path) -> Result<std::io::Result<Vec<ChunkRef>>, Error> {
+        let f = match File::open(src) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };

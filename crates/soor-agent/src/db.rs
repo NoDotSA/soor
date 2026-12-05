@@ -6,7 +6,7 @@ use std::path::Path;
 
 use prost::Message;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use soor_core::catalogue::pb::ChunkRef;
+use soor_core::catalogue::pb::{AltStream, ChunkRef};
 
 use crate::Error;
 use crate::config::Priority;
@@ -67,6 +67,12 @@ struct CacheRow {
     refs: Vec<ChunkRef>,
     #[prost(bool, tag = "6")]
     inconsistent: bool,
+    /// The file's named data streams (content unpacked).
+    #[prost(message, repeated, tag = "7")]
+    streams: Vec<AltStream>,
+    /// Whether `streams` was read (false in rows from before).
+    #[prost(bool, tag = "8")]
+    streams_read: bool,
 }
 
 pub struct StateDb {
@@ -124,6 +130,7 @@ impl StateDb {
                     },
                     refs: r.refs,
                     inconsistent: r.inconsistent,
+                    streams: r.streams_read.then_some(r.streams),
                 },
             );
         }
@@ -236,6 +243,8 @@ impl StateDb {
                     inode: c.stamp.inode,
                     refs: c.refs.clone(),
                     inconsistent: c.inconsistent,
+                    streams: c.streams.clone().unwrap_or_default(),
+                    streams_read: c.streams.is_some(),
                 };
                 let key = meta::name_bytes(path.as_os_str());
                 t.insert((g, key.as_slice()), row.encode_to_vec().as_slice())

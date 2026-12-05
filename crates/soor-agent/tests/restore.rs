@@ -619,6 +619,22 @@ fn commit_foreign(dr: &TestDr, a: &Agent) -> &'static str {
             hole: false,
             hash: data.storage_hash.to_vec(),
         }],
+        // From Windows: a data stream with the same bytes.
+        ads: if cfg!(unix) {
+            vec![soor_core::catalogue::pb::AltStream {
+                name: foreign_name("Zone.Identifier"),
+                content: vec![ChunkRef {
+                    id: Some(data.chunk_id.into()),
+                    plain_len: 19,
+                    offset: 0,
+                    hole: false,
+                    hash: data.storage_hash.to_vec(),
+                }],
+                content_lists: Vec::new(),
+            }]
+        } else {
+            Vec::new()
+        },
         ..Entry::default()
     };
     let inner = ring.seal_dir(vec![file]).unwrap();
@@ -750,11 +766,15 @@ fn a_snapshot_from_another_system_restores_with_its_permissions_kept_aside() {
     }
     #[cfg(unix)]
     {
-        // From Windows: read-only becomes 0444; nothing else to keep.
+        // From Windows: read-only becomes 0444; the data stream is kept
+        // aside with its content.
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o444);
-        assert!(!side.exists());
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&side).unwrap()).unwrap();
+        assert_eq!(v["stream_files"][0], "Zone.Identifier");
+        let stream = side.with_file_name("a.txt.streams").join("Zone.Identifier");
+        assert_eq!(std::fs::read(stream).unwrap(), b"from another system");
     }
 }
 
@@ -912,6 +932,61 @@ fn windows_permissions_come_back() {
     };
     assert!(everyone(&before) >= 1, "{before}");
     assert_eq!(everyone(&after), everyone(&before), "{after}");
+}
+
+#[cfg(windows)]
+#[test]
+fn data_streams_come_back() {
+    use soor_agent::ads::{names, stream_path};
+    let dr = TestDr::start(0);
+    let a = Agent::new(&dr);
+    a.write("downloaded.exe", b"main bytes");
+    let p = a.data().join("downloaded.exe");
+    let zone = stream_path(&p, "Zone.Identifier".as_ref());
+    std::fs::write(
+        &zone,
+        b"[ZoneTransfer]
+ZoneId=3
+",
+    )
+    .unwrap();
+    // Big enough for several chunks.
+    let big = noise(3 << 20, 11);
+    std::fs::write(stream_path(&p, "big".as_ref()), &big).unwrap();
+    a.backup();
+    // Unchanged: the second run reuses the file and its streams.
+    a.backup();
+    let restore = || {
+        let out_dir = tempfile::tempdir().unwrap();
+        let t = out_dir.path().to_str().unwrap();
+        let (code, out) = a.soor(&["restore", "--snapshot", "latest", "--target", t], "");
+        assert_eq!(code, 0, "{out}");
+        assert!(!out_dir.path().join(".soor-meta").exists(), "{out}");
+        out_dir
+    };
+    let out_dir = restore();
+    let r = under(out_dir.path(), &p);
+    assert_eq!(std::fs::read(&r).unwrap(), b"main bytes");
+    assert_eq!(names(&r).unwrap(), names(&p).unwrap());
+    assert_eq!(
+        std::fs::read(stream_path(&r, "Zone.Identifier".as_ref())).unwrap(),
+        b"[ZoneTransfer]
+ZoneId=3
+"
+    );
+    assert!(std::fs::read(stream_path(&r, "big".as_ref())).unwrap() == big);
+    // Writing a stream changes the file's time: read again.
+    std::fs::write(&zone, b"changed").unwrap();
+    a.backup();
+    let out_dir = restore();
+    let r = under(out_dir.path(), &p);
+    assert_eq!(
+        std::fs::read(stream_path(&r, "Zone.Identifier".as_ref())).unwrap(),
+        b"changed"
+    );
+    assert!(std::fs::read(stream_path(&r, "big".as_ref())).unwrap() == big);
+    // The restored file keeps its time though its streams were written.
+    assert_eq!(mtime(&r), mtime(&p));
 }
 
 #[cfg(target_os = "linux")]
