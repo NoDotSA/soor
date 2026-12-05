@@ -7,7 +7,7 @@
 //! backup time, and its length must match the reference.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -493,7 +493,7 @@ pub fn plan_from(
     Ok(items)
 }
 
-fn time_of(ns: i64) -> SystemTime {
+pub(crate) fn time_of(ns: i64) -> SystemTime {
     if ns >= 0 {
         UNIX_EPOCH + Duration::from_nanos(ns.unsigned_abs())
     } else {
@@ -546,6 +546,8 @@ pub struct Restorer<'a> {
     pub security: bool,
     /// Counted as entries are restored, for whoever watches.
     pub progress: Option<&'a Progress>,
+    /// Where files are changed: here, or through the restore helper.
+    pub fs: &'a dyn crate::restorefs::Fs,
 }
 
 /// How far a restore is: files and file bytes, done and in all.
@@ -629,9 +631,9 @@ impl Restorer<'_> {
             // Deepest first, once their contents are written: a read-only
             // directory would refuse new children.
             for (p, e) in dirs.iter().rev() {
-                let _ = set_mtime(p, e.mtime_ns);
+                let _ = self.fs.set_mtime(p, e.mtime_ns);
                 let a = self.translate(e, false, &mut r);
-                if !apply_meta(p, &a, false, e) {
+                if !apply_meta(self.fs, p, &a, false, e) {
                     r.meta_failed.push(p.clone());
                 }
             }
@@ -821,11 +823,11 @@ impl Restorer<'_> {
             let mut sdir = base;
             sdir.push(".streams");
             let sdir = p.with_file_name(sdir);
-            let _ = fs::create_dir_all(&sdir);
+            let _ = self.fs.create_dir_all(&sdir);
             for (a, f) in e.ads.iter().zip(&files) {
                 match self.stream_bytes(a) {
                     Ok(b) => {
-                        let _ = fs::write(sdir.join(f), b);
+                        let _ = self.fs.write(&sdir.join(f), &b);
                     }
                     Err(err) => {
                         tracing::warn!(path = %it.dest.display(), error = %err, "data stream not restored");
@@ -848,9 +850,11 @@ impl Restorer<'_> {
             "stream_files": if streams { files } else { Vec::new() },
         });
         if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = self.fs.create_dir_all(parent);
         }
-        let _ = fs::write(&p, serde_json::to_vec_pretty(&v).unwrap_or_default());
+        let _ = self
+            .fs
+            .write(&p, &serde_json::to_vec_pretty(&v).unwrap_or_default());
     }
 
     fn dir<'i>(
@@ -863,7 +867,9 @@ impl Restorer<'_> {
         if self.dry_run {
             return Ok(());
         }
-        fs::create_dir_all(&it.dest).map_err(|e| Error::Io(it.dest.clone(), e))?;
+        self.fs
+            .create_dir_all(&it.dest)
+            .map_err(|e| Error::Io(it.dest.clone(), e))?;
         dirs.push((it.dest.clone(), &it.entry));
         Ok(())
     }
@@ -897,7 +903,9 @@ impl Restorer<'_> {
         let parent = dest
             .parent()
             .ok_or_else(|| Error::Restore("target has no parent directory".into()))?;
-        fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_path_buf(), e))?;
+        self.fs
+            .create_dir_all(parent)
+            .map_err(|e| Error::Io(parent.to_path_buf(), e))?;
         // Named after the content, so an interrupted restore resumes it.
         let tmp = part_name(&dest, &refs);
         // On failure the part stays for the next run to resume.
@@ -907,8 +915,8 @@ impl Restorer<'_> {
             r.meta_failed.push(it.dest.clone());
         }
         // Time first: a read-only file cannot be opened to set it.
-        if let Err(e) = set_mtime(&tmp, it.entry.mtime_ns) {
-            let _ = fs::remove_file(&tmp);
+        if let Err(e) = self.fs.set_mtime(&tmp, it.entry.mtime_ns) {
+            let _ = self.fs.remove_file(&tmp);
             return Err(Error::Io(tmp, e));
         }
         let a = self.translate(&it.entry, true, r);
@@ -923,7 +931,7 @@ impl Restorer<'_> {
             sd: a.sd,
         };
         let a = Applied { sd: false, ..a };
-        if !apply_meta(&tmp, &a, true, &it.entry) {
+        if !apply_meta(self.fs, &tmp, &a, true, &it.entry) {
             r.meta_failed.push(it.dest.clone());
         }
         if replaces && cfg!(windows) {
@@ -935,11 +943,11 @@ impl Restorer<'_> {
                 let _ = fs::set_permissions(&dest, p);
             }
         }
-        fs::rename(&tmp, &dest).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
+        self.fs.rename(&tmp, &dest).map_err(|e| {
+            let _ = self.fs.remove_file(&tmp);
             Error::Io(dest.clone(), e)
         })?;
-        if late_sd.sd && !apply_meta(&dest, &late_sd, true, &it.entry) {
+        if late_sd.sd && !apply_meta(self.fs, &dest, &late_sd, true, &it.entry) {
             r.meta_failed.push(it.dest.clone());
         }
         r.restored += 1;
@@ -984,12 +992,7 @@ impl Restorer<'_> {
         if done > 0 {
             tracing::info!(file = %tmp.display(), bytes = pos, "resuming a partly restored file");
         }
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(tmp)
-            .map_err(io)?;
+        let mut f = self.fs.open_rw(tmp).map_err(io)?;
         f.set_len(pos).map_err(io)?;
         f.seek(SeekFrom::Start(pos)).map_err(io)?;
         let refs = refs.get(done..).unwrap_or_default();
@@ -1042,7 +1045,9 @@ impl Restorer<'_> {
     fn symlink(&self, it: &Item, r: &mut Report) -> Result<(), Error> {
         if fs::symlink_metadata(&it.dest).is_ok() {
             if self.existing == Existing::Overwrite && !self.dry_run {
-                fs::remove_file(&it.dest).map_err(|e| Error::Io(it.dest.clone(), e))?;
+                self.fs
+                    .remove_file(&it.dest)
+                    .map_err(|e| Error::Io(it.dest.clone(), e))?;
                 r.replaced += 1;
             } else {
                 r.skipped.push(it.dest.clone());
@@ -1055,7 +1060,9 @@ impl Restorer<'_> {
         }
         let target = meta::name_from(&it.entry.link_target, self.source_os)
             .ok_or_else(|| Error::Restore("bad link target".into()))?;
-        make_symlink(Path::new(&target), &it.dest).map_err(|e| Error::Io(it.dest.clone(), e))
+        self.fs
+            .symlink(Path::new(&target), &it.dest)
+            .map_err(|e| Error::Io(it.dest.clone(), e))
     }
 
     fn hardlink(
@@ -1075,7 +1082,9 @@ impl Restorer<'_> {
         if self.dry_run {
             return Ok(());
         }
-        fs::hard_link(first, &it.dest).map_err(|e| Error::Io(it.dest.clone(), e))
+        self.fs
+            .hard_link(first, &it.dest)
+            .map_err(|e| Error::Io(it.dest.clone(), e))
     }
 }
 
@@ -1121,27 +1130,21 @@ fn part_name(dest: &Path, refs: &[ChunkRef]) -> PathBuf {
     dest.with_file_name(name)
 }
 
-fn set_mtime(path: &Path, ns: i64) -> std::io::Result<()> {
-    if cfg!(windows) && path.is_dir() {
-        // Directory handles need backup semantics on Windows; skipped.
-        return Ok(());
-    }
-    let f = File::options()
-        .write(!path.is_dir())
-        .read(true)
-        .open(path)?;
-    f.set_modified(time_of(ns))
-}
-
 /// Permissions (and ownership when running as root). Best effort.
 /// Applies ownership, permissions and security attributes; false when
 /// some security attribute could not be set (it is then kept aside).
-fn apply_meta(path: &Path, a: &Applied, is_file: bool, e: &Entry) -> bool {
+fn apply_meta(
+    fs: &dyn crate::restorefs::Fs,
+    path: &Path,
+    a: &Applied,
+    is_file: bool,
+    e: &Entry,
+) -> bool {
     // Mode first: POSIX ACLs (set as attributes) then keep their mask.
-    apply_basic(path, a, is_file);
+    apply_basic(fs, path, a, is_file);
     let mut ok = true;
     if a.xattrs {
-        let failed = crate::secattr::set_xattrs(path, &e.xattrs);
+        let failed = fs.set_xattrs(path, &e.xattrs);
         if !failed.is_empty() {
             tracing::debug!(path = %path.display(), ?failed, "extended attributes not set");
             ok = false;
@@ -1153,22 +1156,22 @@ fn apply_meta(path: &Path, a: &Applied, is_file: bool, e: &Entry) -> bool {
     ok
 }
 
-fn apply_basic(path: &Path, a: &Applied, is_file: bool) {
+fn apply_basic(fs: &dyn crate::restorefs::Fs, path: &Path, a: &Applied, is_file: bool) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         if let Some((uid, gid)) = a.owner
-            && nix::unistd::geteuid().is_root()
+            && fs.may_chown()
         {
-            let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+            let _ = fs.chown(path, uid, gid);
         }
         if let Some(mode) = a.mode {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+            let _ = fs.chmod(path, mode);
         }
         let _ = is_file;
     }
     #[cfg(windows)]
     {
+        let _ = fs;
         if is_file
             && a.readonly
             && let Ok(m) = fs::metadata(path)
@@ -1182,21 +1185,6 @@ fn apply_basic(path: &Path, a: &Applied, is_file: bool) {
     {
         let _ = (path, a, is_file);
     }
-}
-
-#[cfg(unix)]
-fn make_symlink(target: &Path, at: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, at)
-}
-
-#[cfg(windows)]
-fn make_symlink(target: &Path, at: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_file(target, at)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn make_symlink(_target: &Path, _at: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::other("symlinks are not supported here"))
 }
 
 #[cfg(test)]
@@ -1249,6 +1237,7 @@ mod resume_tests {
             meta_dir: None,
             security: false,
             progress: None,
+            fs: &crate::restorefs::DIRECT,
         };
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("p");
@@ -1325,6 +1314,7 @@ mod progress_tests {
             meta_dir: None,
             security: false,
             progress: Some(&p),
+            fs: &crate::restorefs::DIRECT,
         };
         restorer(true).run(&items);
         assert_eq!(p.get(), (0, 0, 0, 0));

@@ -259,6 +259,18 @@ fn install_prints_a_systemd_unit() {
         ),
         ("soor-hook.socket", "ListenStream=/run/soor/hook.sock\n".into()),
         (
+            "soor-restore.socket",
+            "ListenStream=/run/soor/restore.sock\nSocketUser=root\nSocketGroup=soor\nSocketMode=0660\nAccept=yes\n".into(),
+        ),
+        (
+            "soor-restore@.service",
+            format!(
+                "ExecStart={} restore --config {} --allow-user soor\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\nCapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SETFCAP\nNoNewPrivileges=yes\n",
+                helper.display(),
+                abs.display()
+            ),
+        ),
+        (
             "soor-hook@.service",
             format!(
                 "ExecStart={} hook --config {} --allow-user soor\n",

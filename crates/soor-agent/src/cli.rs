@@ -700,8 +700,9 @@ where
             if json {
                 // The report as one object; the text log inside it.
                 let mut text = Vec::new();
-                let r = machine(config.as_deref())
-                    .and_then(|m| restore_on(&m, &args, input, &mut text, None));
+                let r = machine(config.as_deref()).and_then(|m| {
+                    restore_on(&m, &args, input, &mut text, None, &crate::restorefs::DIRECT)
+                });
                 let log = String::from_utf8_lossy(&text).into_owned();
                 let v = match &r {
                     Ok((ok, restored, failed)) => {
@@ -1417,7 +1418,7 @@ fn restore_cmd(
     out: &mut dyn Write,
 ) -> Result<bool, Error> {
     let m = machine(path)?;
-    restore_on(&m, a, input, out, None).map(|(ok, _, _)| ok)
+    restore_on(&m, a, input, out, None, &crate::restorefs::DIRECT).map(|(ok, _, _)| ok)
 }
 
 /// A restore admins requested through the cluster log, run here:
@@ -1436,10 +1437,17 @@ pub(crate) fn remote_restore(
         restore::Target::Original
     } else {
         let t = PathBuf::from(&job.target);
-        if !t.is_absolute() {
+        if !t.is_absolute() || t.components().any(|c| c == std::path::Component::ParentDir) {
             return Err(Error::Usage(
                 "the target must be an absolute directory".into(),
             ));
+        }
+        let t: PathBuf = t.components().collect();
+        if !cfg.remote_restore_targets.iter().any(|r| t.starts_with(r)) {
+            return Err(Error::Usage(format!(
+                "this machine does not allow remote restores into {} (`remote_restore_targets`)",
+                t.display()
+            )));
         }
         restore::Target::Into(t)
     };
@@ -1465,9 +1473,16 @@ pub(crate) fn remote_restore(
         numeric_ids: false,
         from_disk: None,
     };
+    let fs = remote_restore_fs(cfg, &a.target)?;
     let mut out = Vec::new();
-    let (ok, restored, failed) =
-        restore_on(&m, &a, &mut std::io::empty(), &mut out, Some(progress))?;
+    let (ok, restored, failed) = restore_on(
+        &m,
+        &a,
+        &mut std::io::empty(),
+        &mut out,
+        Some(progress),
+        fs.as_ref(),
+    )?;
     Ok((
         ok,
         restored,
@@ -1476,12 +1491,35 @@ pub(crate) fn remote_restore(
     ))
 }
 
+/// Where a remote restore changes files: through the restore helper on
+/// Linux when the agent is not root (it runs as its own user there), else
+/// directly.
+fn remote_restore_fs(
+    cfg: &Config,
+    target: &restore::Target,
+) -> Result<Box<dyn crate::restorefs::Fs>, Error> {
+    #[cfg(target_os = "linux")]
+    if !nix::unistd::geteuid().is_root() {
+        let roots = match target {
+            restore::Target::Into(t) => vec![t.clone()],
+            restore::Target::Original => cfg.folders.iter().map(|f| f.path.clone()).collect(),
+        };
+        return Ok(Box::new(crate::restorefs::Helper::new(
+            cfg.restore_socket.value.clone(),
+            roots,
+        )));
+    }
+    let _ = (cfg, target);
+    Ok(Box::new(crate::restorefs::Direct))
+}
+
 fn restore_on(
     m: &Machine,
     a: &RestoreArgs,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     progress: Option<&restore::Progress>,
+    fs: &dyn crate::restorefs::Fs,
 ) -> Result<(bool, u64, u64), Error> {
     let ring = m.state.key_ring()?;
     let existing: restore::Existing = a.existing.parse().map_err(Error::Usage)?;
@@ -1551,6 +1589,7 @@ fn restore_on(
         meta_dir: meta_dir.clone(),
         security: true,
         progress,
+        fs,
     };
     let risky = a.target == restore::Target::Original
         && matches!(
@@ -1755,8 +1794,8 @@ StandardError=journal
             format!(
                 "[Unit]
 Description=SOOR backup agent
-After=network-online.target soor-journal.socket soor-snapshot.socket soor-hook.socket
-Wants=network-online.target soor-journal.socket soor-snapshot.socket soor-hook.socket
+After=network-online.target soor-journal.socket soor-snapshot.socket soor-hook.socket soor-restore.socket
+Wants=network-online.target soor-journal.socket soor-snapshot.socket soor-hook.socket soor-restore.socket
 
 [Service]
 ExecStartPre=+{exe} self install-staged --config {config}
@@ -1819,6 +1858,20 @@ RestartSec=10
         (
             "soor-hook@.service".into(),
             per_connection("hook", "hook", None),
+        ),
+        (
+            "soor-restore.socket".into(),
+            socket("restore", &cfg.restore_socket.value, true),
+        ),
+        // Restores admins request: only under `remote_restore_targets` (or
+        // the folders, with `allow_remote_original`).
+        (
+            "soor-restore@.service".into(),
+            per_connection(
+                "restore",
+                "restore",
+                Some("CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SETFCAP"),
+            ),
         ),
     ]
 }
@@ -1921,6 +1974,7 @@ fn install(path: Option<&Path>, print: bool, out: &mut dyn Write) -> Result<(), 
             "soor-journal.socket",
             "soor-snapshot.socket",
             "soor-hook.socket",
+            "soor-restore.socket",
         ][..],
         &["enable", "--now", "soor-journal.service", "soor.service"][..],
     ] {

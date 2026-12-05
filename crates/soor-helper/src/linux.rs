@@ -18,7 +18,8 @@ use soor_helper::sys;
 const USAGE: &str = "usage:
   soor-helper journal  --config FILE [--socket PATH] [--allow-user USER]
   soor-helper snapshot --config FILE [--socket PATH] [--allow-user USER] [--mount-dir DIR]
-  soor-helper hook     --config FILE [--socket PATH] [--allow-user USER] [--run-dir DIR]";
+  soor-helper hook     --config FILE [--socket PATH] [--allow-user USER] [--run-dir DIR]
+  soor-helper restore  --config FILE [--socket PATH] [--allow-user USER]";
 
 struct Args {
     role: String,
@@ -101,6 +102,7 @@ pub fn main() -> ExitCode {
         "journal" => journal(&a, scope),
         "snapshot" => connections(&a, &scope, Role::Snapshot),
         "hook" => connections(&a, &scope, Role::Hook),
+        "restore" => restores(&a, &scope),
         _ => Err(USAGE.to_owned()),
     };
     match r {
@@ -162,6 +164,46 @@ fn connections(a: &Args, scope: &Scope, role: Role) -> Result<(), String> {
             let mut input = stdin.lock();
             let mut out = std::io::stdout().lock();
             run_session(role, scope, &dir, &mut input, &mut out)
+        }
+    }
+}
+
+/// Serves restore connections: from `--socket` (a thread each), or the
+/// single connection on standard input and output (systemd `Accept=yes`).
+fn restores(a: &Args, scope: &Scope) -> Result<(), String> {
+    let serve = |fd: std::os::fd::RawFd, input: &mut dyn std::io::BufRead| {
+        check_peer(fd, a.allow)?;
+        soor_helper::restore::session(
+            &mut soor_helper::beneath::System,
+            scope,
+            input,
+            &mut soor_helper::beneath::SocketReply(fd),
+        )
+    };
+    match &a.socket {
+        Some(p) => {
+            let listener = listen(p)?;
+            std::thread::scope(|t| {
+                for s in listener.incoming() {
+                    let Ok(s) = s else { continue };
+                    t.spawn(move || {
+                        let r = s
+                            .try_clone()
+                            .map_err(|e| e.to_string())
+                            .and_then(|c| serve(s.as_raw_fd(), &mut BufReader::new(c)));
+                        if let Err(e) = r {
+                            eprintln!("{e}");
+                        }
+                    });
+                }
+            });
+            Ok(())
+        }
+        None => {
+            let stdin = std::io::stdin();
+            let fd = stdin.as_raw_fd();
+            // Replies go to the same socket (systemd passes it as both).
+            serve(fd, &mut stdin.lock())
         }
     }
 }

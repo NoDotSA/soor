@@ -12,6 +12,8 @@
 //!   connection closes, also when the agent dies.
 //! - `hook`: started per connection; runs the pre and post hooks named in
 //!   the configuration as root, and the post hooks if the agent dies.
+//! - `restore`: started per connection; creates and changes files for a
+//!   restore, as root, only under a target the configuration allows.
 //!
 //! What a helper may touch comes from the agent's configuration file, read
 //! by the helper itself and only when root owns it and nobody else can
@@ -22,9 +24,12 @@ pub mod events;
 pub mod hooks;
 pub mod mountinfo;
 pub mod proto;
+pub mod restore;
 pub mod scope;
 pub mod snapshot;
 
+#[cfg(target_os = "linux")]
+pub mod beneath;
 #[cfg(target_os = "linux")]
 pub mod journal;
 #[cfg(target_os = "linux")]
@@ -36,3 +41,5 @@ pub const JOURNAL_SOCKET: &str = "/run/soor/journal.sock";
 pub const SNAPSHOT_SOCKET: &str = "/run/soor/snapshot.sock";
 /// Default socket of the hook helper.
 pub const HOOK_SOCKET: &str = "/run/soor/hook.sock";
+/// Default socket of the restore helper.
+pub const RESTORE_SOCKET: &str = "/run/soor/restore.sock";

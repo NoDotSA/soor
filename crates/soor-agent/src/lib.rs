@@ -13,6 +13,8 @@ pub mod doctor;
 pub mod enroll;
 mod error;
 #[cfg(target_os = "linux")]
+mod fdpass;
+#[cfg(target_os = "linux")]
 pub mod helper;
 pub mod hooks;
 pub mod keys;
@@ -24,6 +26,7 @@ pub mod pg;
 pub mod rekey;
 pub mod remote;
 pub mod restore;
+pub mod restorefs;
 pub mod scan;
 pub mod schedule;
 pub mod secattr;

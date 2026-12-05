@@ -1374,6 +1374,16 @@ async fn a_restore_requested_by_an_admin_is_carried_out_by_its_machine() {
         .await
         .unwrap();
     let out = tempfile::tempdir().unwrap();
+    // The machine allows remote restores into this directory only.
+    let text = std::fs::read_to_string(a.cfg(0)).unwrap();
+    std::fs::write(
+        a.cfg(0),
+        format!(
+            "remote_restore_targets = [{}]\n{text}",
+            common::lit(out.path())
+        ),
+    )
+    .unwrap();
     let only = a.data().join("ledger").join("2026.csv");
     let r1 = request_restore(
         &dr1,
@@ -1386,6 +1396,17 @@ async fn a_restore_requested_by_an_admin_is_carried_out_by_its_machine() {
     .await;
     // To the original location: refused by this machine (not allowed here).
     let r2 = request_restore(&dr1, &k, &node, &snap, "", vec![]).await;
+    // Outside the directories this machine allows: refused too.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let r3 = request_restore(
+        &dr1,
+        &k,
+        &node,
+        &snap,
+        elsewhere.path().to_str().unwrap(),
+        vec![],
+    )
+    .await;
 
     // A running restore's progress shows in the view, from memory only.
     {
@@ -1450,7 +1471,7 @@ async fn a_restore_requested_by_an_admin_is_carried_out_by_its_machine() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(n, 2);
+    assert_eq!(n, 3);
     let f = under(out.path(), &only);
     assert_eq!(std::fs::read(&f).unwrap(), b"a,b,c");
     assert!(!under(out.path(), &a.data().join("ledger").join("notes.txt")).exists());
@@ -1474,6 +1495,14 @@ async fn a_restore_requested_by_an_admin_is_carried_out_by_its_machine() {
         }
         s => panic!("{s:?}"),
     }
+    match &restores[&r3].state {
+        RestoreState::Finished { ok, message, .. } => {
+            assert!(!ok);
+            assert!(message.contains("remote_restore_targets"), "{message}");
+        }
+        s => panic!("{s:?}"),
+    }
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     // Nothing left to do.
     let c = soor_agent::config::load(Path::new(&a.cfg(0)), soor_agent::config::Options::default())
         .config

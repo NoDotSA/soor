@@ -124,6 +124,7 @@ pub fn run(
         meta_dir: None,
         security: false,
         progress: None,
+        fs: &crate::restorefs::DIRECT,
     }
     .run(&items);
     restoring.finish(&rt);

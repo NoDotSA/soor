@@ -214,6 +214,7 @@ pub fn restore(
         meta_dir: None,
         security: true,
         progress: None,
+        fs: &crate::restorefs::DIRECT,
     };
     let r = restorer.run(&data_items);
     if let Some((p, why)) = r.failed.first() {

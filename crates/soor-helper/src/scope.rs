@@ -37,6 +37,11 @@ pub fn duration_ms(s: &str) -> Option<u64> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
     pub folders: Vec<Folder>,
+    /// `remote_restore_targets`: directories restores may write into.
+    pub restore_targets: Vec<PathBuf>,
+    /// `allow_remote_original`: restores may write into configured
+    /// folders (their original location).
+    pub allow_remote_original: bool,
 }
 
 /// A path from the root without `..`, with `.` parts and trailing separators
@@ -108,7 +113,35 @@ pub fn parse(src: &str) -> Result<Scope, String> {
             });
         }
     }
-    Ok(Scope { folders })
+    let mut restore_targets = Vec::new();
+    if let Some(list) = t.get("remote_restore_targets") {
+        let list = list
+            .as_array()
+            .ok_or("`remote_restore_targets` must be a list of paths")?;
+        for v in list {
+            let raw = v
+                .as_str()
+                .ok_or("`remote_restore_targets` must be a list of paths")?;
+            restore_targets.push(
+                normalize(Path::new(raw))
+                    .filter(|p| p.parent().is_some())
+                    .ok_or_else(|| {
+                        format!("restore target `{raw}` must be an absolute path below /")
+                    })?,
+            );
+        }
+    }
+    let allow_remote_original = match t.get("allow_remote_original") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or("`allow_remote_original` must be true or false")?,
+    };
+    Ok(Scope {
+        folders,
+        restore_targets,
+        allow_remote_original,
+    })
 }
 
 /// Reads the scope from the agent's configuration file, refusing a file

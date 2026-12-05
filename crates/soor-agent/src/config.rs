@@ -219,6 +219,7 @@ pub fn parse_rate(s: &str) -> Option<Option<u64>> {
 pub const DEFAULT_JOURNAL_SOCKET: &str = "/run/soor/journal.sock";
 pub const DEFAULT_SNAPSHOT_SOCKET: &str = "/run/soor/snapshot.sock";
 pub const DEFAULT_HOOK_SOCKET: &str = "/run/soor/hook.sock";
+pub const DEFAULT_RESTORE_SOCKET: &str = "/run/soor/restore.sock";
 
 /// Default size cap of the offline cache.
 pub const DEFAULT_CACHE_MAX_GB: u64 = 50;
@@ -409,6 +410,9 @@ pub struct Config {
     /// Restores admins request may write to the original location
     /// (default false: only into a directory they name).
     pub allow_remote_original: bool,
+    /// Directories restores admins request may write into (Linux: the
+    /// restore helper writes only there).
+    pub remote_restore_targets: Vec<PathBuf>,
     pub offline: Setting<OfflineMode>,
     /// Where `cache` mode keeps encrypted chunks (excluded from backups).
     pub cache_dir: Setting<PathBuf>,
@@ -419,6 +423,8 @@ pub struct Config {
     pub snapshot_socket: Setting<PathBuf>,
     /// Socket of the hook helper (Linux).
     pub hook_socket: Setting<PathBuf>,
+    /// Socket of the restore helper (Linux).
+    pub restore_socket: Setting<PathBuf>,
     /// How chunks travel: the data lane where the DR offers it, or gRPC.
     pub transport: Setting<Transport>,
     /// Parallel data lane streams per DR.
@@ -648,6 +654,7 @@ struct RawConfig {
     insecure_dev: Option<Spanned<bool>>,
     auto_update: Option<Spanned<bool>>,
     allow_remote_original: Option<Spanned<bool>>,
+    remote_restore_targets: Option<Vec<Spanned<String>>>,
     snapshot: Option<Spanned<String>>,
     transport: Option<Spanned<String>>,
     lane_streams: Option<Spanned<i64>>,
@@ -696,6 +703,7 @@ struct RawHelpers {
     journal_socket: Option<Spanned<String>>,
     snapshot_socket: Option<Spanned<String>>,
     hook_socket: Option<Spanned<String>>,
+    restore_socket: Option<Spanned<String>>,
 }
 
 #[derive(Deserialize)]
@@ -781,6 +789,7 @@ const TOP: &[(&str, Schema)] = &[
     ("insecure_dev", Schema::Leaf),
     ("auto_update", Schema::Leaf),
     ("allow_remote_original", Schema::Leaf),
+    ("remote_restore_targets", Schema::Leaf),
     ("transport", Schema::Leaf),
     ("lane_streams", Schema::Leaf),
     ("dr", Schema::TableArray(&[("address", Schema::Leaf)])),
@@ -808,6 +817,7 @@ const TOP: &[(&str, Schema)] = &[
             ("journal_socket", Schema::Leaf),
             ("snapshot_socket", Schema::Leaf),
             ("hook_socket", Schema::Leaf),
+            ("restore_socket", Schema::Leaf),
         ]),
     ),
     ("folder", Schema::TableArray(FOLDER)),
@@ -1145,6 +1155,18 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             .and_then(|s| absolute(s, "hook_socket", &mut d)),
         PathBuf::from(DEFAULT_HOOK_SOCKET),
     );
+    let restore_socket = Setting::new(
+        helpers
+            .and_then(|h| h.restore_socket.as_ref())
+            .and_then(|s| absolute(s, "restore_socket", &mut d)),
+        PathBuf::from(DEFAULT_RESTORE_SOCKET),
+    );
+    let remote_restore_targets: Vec<PathBuf> = raw
+        .remote_restore_targets
+        .iter()
+        .flatten()
+        .filter_map(|s| absolute(s, "remote_restore_targets", &mut d))
+        .collect();
 
     let default_exclusions = Setting::new(raw.default_exclusions.map(|s| s.into_inner()), true);
     let snapshot_default = Setting::new(
@@ -1355,12 +1377,14 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
             insecure_dev,
             auto_update,
             allow_remote_original,
+            remote_restore_targets,
             offline,
             cache_dir: cache_dir_setting,
             cache_max_bytes,
             journal_socket,
             snapshot_socket,
             hook_socket,
+            restore_socket,
             transport,
             lane_streams,
             limits,

@@ -398,6 +398,7 @@ pub fn restore_into(
         meta_dir: None,
         security,
         progress: None,
+        fs: &crate::restorefs::DIRECT,
     }
     .run(&items);
     Ok((r, items))
