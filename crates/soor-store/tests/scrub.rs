@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 
+use soor_core::seal::CompressionMode;
+use soor_core::{KeyRing, Kind, MasterKey};
 use soor_store::store::{Store, StoreConfig};
 
 mod common;
@@ -113,4 +115,45 @@ fn the_rate_limit_holds() {
         bytes += s.scrub(T0 + t * 1000).unwrap().bytes;
     }
     assert!(bytes <= 11 * 1_000 * 10, "{bytes}");
+}
+
+#[test]
+fn a_late_pass_reads_at_the_rate_limit_even_when_its_plan_shrank() {
+    // The pass is planned over one tiny segment, which is then collected;
+    // the big segments sealed afterwards must still be read once the pass
+    // is late, not at the tiny plan's pace. One disk, as on a small DR.
+    let rig = Rig::new(1);
+    let mut s = open_with(&rig, |c| c.scrub_interval_ms = 1_000);
+    let tiny = KeyRing::new(MasterKey::from_bytes([4; 32]))
+        .seal(Kind::Data, b"tiny", CompressionMode::Never)
+        .unwrap();
+    s.put_batch(&[tiny.framed.as_slice()], 1, T0).unwrap();
+    s.maybe_seal(T0 + 60_000).unwrap();
+    let planned = s.sealed_segments().unwrap();
+    assert_eq!(planned.len(), 1);
+    // The pass begins (nothing read yet: no credit).
+    assert!(s.scrub(T0).unwrap().checked.is_empty());
+    let late = T0 + 72 * 3_600_000;
+    s.collect_garbage(late).unwrap();
+    while let Some(id) = s.compaction_candidate().unwrap() {
+        s.compact(id, late).unwrap();
+    }
+    assert!(
+        s.sealed_segments().unwrap().is_empty(),
+        "the tiny one is gone"
+    );
+    fill(&mut s, 60);
+    let n = s.sealed_segments().unwrap().len();
+    assert!(n >= 3);
+    let mut finished = None;
+    for t in 1..=5u64 {
+        if s.scrub(late + t * 1000).unwrap().pass_finished {
+            finished = Some(t);
+            break;
+        }
+    }
+    assert!(
+        finished.is_some_and(|t| t <= 2),
+        "finished after {finished:?} s"
+    );
 }
