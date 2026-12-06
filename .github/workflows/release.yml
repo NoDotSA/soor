@@ -1,7 +1,9 @@
 name: Release
 
 # Builds release artifacts for a version tag and leaves them, unsigned, in a
-# draft release (a manual run only builds, to check the build). Binaries are signed offline (see packaging/README.md) and
+# draft release (a manual run only builds, to check the build). Linux is
+# built on the self-hosted runner; Windows and the draft step on GitHub's
+# runners. Binaries are signed offline (see packaging/README.md) and
 # the signatures uploaded before the release is published.
 #
 # Asset names carry what they are, so nothing clashes between platforms and
@@ -24,41 +26,89 @@ env:
 jobs:
   linux:
     name: linux ${{ matrix.arch }}
-    # GitHub's runners; the build runs in Debian 11 (glibc 2.31), so the
-    # programs run on Debian 11+, Ubuntu 20.04+ and RHEL 9.
-    runs-on: ${{ matrix.runner }}
-    container: debian:bullseye
+    # On the self-hosted runner; both architectures are built for glibc
+    # 2.31 with zig, so the programs run on Debian 11+, Ubuntu 20.04+ and
+    # RHEL 9 alike.
+    runs-on: [self-hosted]
     strategy:
       matrix:
         include:
           - arch: amd64
             rust_arch: x86_64
-            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
           - arch: arm64
             rust_arch: aarch64
-            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     steps:
-      - name: Build tools
-        run: |
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends build-essential pkg-config curl ca-certificates git
       - uses: actions/checkout@v6
-      - name: Toolchain
+
+      - name: Ensure C toolchain on runner
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" toolchain install   # reads rust-toolchain.toml
+          need() { for t in cc c++ make pkg-config; do command -v "$t" >/dev/null 2>&1 || echo "$t"; done; }
+          missing=$(need | xargs)
+          if [ -n "$missing" ]; then
+            echo "Missing: $missing - installing"
+            if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif sudo -n true 2>/dev/null; then SUDO="sudo -n"; else
+              echo "::error::Missing $missing and the runner user has no passwordless sudo. Install once on the runner host: Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config | RHEL: sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config"
+              exit 1
+            fi
+            if command -v apt-get >/dev/null 2>&1; then
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -q
+              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q build-essential pkg-config
+            elif command -v dnf >/dev/null 2>&1; then
+              $SUDO dnf install -y -q gcc gcc-c++ make pkgconf-pkg-config
+            else
+              echo "::error::No apt-get or dnf found; install a C toolchain (cc, c++, make, pkg-config) manually."
+              exit 1
+            fi
+            missing=$(need | xargs)
+            [ -z "$missing" ] || { echo "::error::Still missing after install: $missing"; exit 1; }
+          fi
+          cc --version | head -1
+
+      - name: Ensure rustup and pinned toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
+
+      # zig provides the ARM64 linker/sysroot. Pinned release, verified by SHA-256,
+      # cached on the runner between runs.
+      - name: Install zig
+        env:
+          ZIG_VERSION: 0.17.1
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        run: |
+          dir="$HOME/.cache/soor-ci/zig-$ZIG_VERSION"
+          if [ ! -x "$dir/zig" ]; then
+            tmp=$(mktemp -d)
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+            echo "$ZIG_SHA256  $tmp/zig.tar.xz" | sha256sum -c -
+            mkdir -p "$dir"
+            tar -xJf "$tmp/zig.tar.xz" -C "$dir" --strip-components=1
+            rm -rf "$tmp"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/zig" version
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
       - name: Build (reproducible)
         run: |
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export RUSTFLAGS="--remap-path-prefix=$PWD=/build --remap-path-prefix=$HOME/.cargo=/cargo"
-          cargo build --release --locked -p soor-agent -p soor-dr -p soor-helper -p soor-mgmt -p soor-server
+          cargo zigbuild --release --locked --target ${{ matrix.target }}.2.31 -p soor-agent -p soor-dr -p soor-helper -p soor-mgmt -p soor-server
           VERSION=${GITHUB_REF_NAME#v}
           mkdir -p dist/${{ matrix.arch }}
           for b in soor soor-dr soor-helper soor-mgmt soor-server; do
-            cp target/release/$b dist/${{ matrix.arch }}/
-            cp target/release/$b dist/$b-${VERSION}-linux-${{ matrix.rust_arch }}
+            cp target/${{ matrix.target }}/release/$b dist/${{ matrix.arch }}/
+            cp target/${{ matrix.target }}/release/$b dist/$b-${VERSION}-linux-${{ matrix.rust_arch }}
           done
       - name: Install nfpm and cargo-cyclonedx
         uses: taiki-e/install-action@v2
@@ -114,6 +164,7 @@ jobs:
     needs: [linux, windows]
     # Only a pushed v* tag makes a release; a manual run only builds.
     if: startsWith(github.ref, 'refs/tags/v')
+    # One minute; GitHub's runner has gh.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

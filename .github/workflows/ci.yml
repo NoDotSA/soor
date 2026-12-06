@@ -20,7 +20,9 @@ env:
 jobs:
   checks:
     name: fmt, clippy, test, audit, deny
-    runs-on: [self-hosted]
+    # The self-hosted runner, but pull requests from forks run on GitHub's
+    # runners: outside code never reaches the self-hosted machine.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -82,7 +84,9 @@ jobs:
 
   vectors:
     name: test vectors (independent Python reference)
-    runs-on: [self-hosted]
+    # The self-hosted runner, but pull requests from forks run on GitHub's
+    # runners: outside code never reaches the self-hosted machine.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -97,7 +101,9 @@ jobs:
 
   fuzz:
     name: fuzz (30 s per target)
-    runs-on: [self-hosted]
+    # The self-hosted runner, but pull requests from forks run on GitHub's
+    # runners: outside code never reaches the self-hosted machine.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'self-hosted' }}
     needs: checks
     steps:
       - uses: actions/checkout@v6
@@ -197,7 +203,9 @@ jobs:
 
   build:
     name: release build (x86-64, ARM64)
-    runs-on: [self-hosted]
+    # The self-hosted runner, but pull requests from forks run on GitHub's
+    # runners: outside code never reaches the self-hosted machine.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'self-hosted' }}
     needs: checks
     steps:
       - uses: actions/checkout@v6
@@ -267,7 +275,9 @@ jobs:
 
   zstd-arch:
     name: zstd output identical on x86-64 and ARM64
-    runs-on: [self-hosted]
+    # The self-hosted runner, but pull requests from forks run on GitHub's
+    # runners: outside code never reaches the self-hosted machine.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'self-hosted' }}
     needs: checks
     env:
       X86: x86_64-unknown-linux-musl
