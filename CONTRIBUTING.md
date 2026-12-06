@@ -117,10 +117,10 @@ Every push and pull request runs:
 | fmt, clippy, test, audit, deny | Formatting, lints (warnings fail), all tests, known vulnerabilities, licences and sources of dependencies |
 | test vectors | The Python reference agrees with `testvectors/v1.json` |
 | fuzz | Every fuzz target for 30 seconds |
-| release build | x86-64 and ARM64 release builds |
+| release build (x86-64), release build (ARM64) | Release builds for both architectures |
 | zstd output | Compression gives identical bytes on x86-64 and ARM64 (deduplication depends on it) |
 
-All five must pass before a merge.
+All of them must pass before a merge. They run in parallel.
 
 ## Code rules
 
@@ -161,8 +161,8 @@ request. The command's `--help` text and `docs/commands-*.md` must agree.
 ## Pull requests
 
 - Keep one change per pull request, with tests for it.
-- Branch from `main`. Pull requests need one approving review and the five
-  CI checks; review comments must be resolved before a merge.
+- Branch from `main`. Pull requests need one approving review and all CI
+  checks; review comments must be resolved before a merge.
 - New commits after an approval need a new approval.
 - Describe what changes for users, and how you tested it.
 - Commit messages say what the change does, in one line, present tense.

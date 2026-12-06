@@ -101,7 +101,6 @@ jobs:
   fuzz:
     name: fuzz (30 s per target)
     runs-on: ubuntu-latest
-    needs: checks
     steps:
       - uses: actions/checkout@v6
 
@@ -203,10 +202,20 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts
 
+  # One job per architecture, in parallel: each release build takes minutes.
   build:
-    name: release build (x86-64, ARM64)
+    name: release build (${{ matrix.arch }})
     runs-on: ubuntu-latest
-    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            target: x86_64-unknown-linux-gnu
+            cargo: build
+          - arch: ARM64
+            target: aarch64-unknown-linux-gnu
+            cargo: zigbuild
     steps:
       - uses: actions/checkout@v6
 
@@ -243,14 +252,15 @@ jobs:
           fi
           rustup toolchain install
 
-      # zig provides the ARM64 linker/sysroot. Pinned release, verified by SHA-256,
-      # cached on the runner between runs.
       - name: Cache crates and compiled dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: cross
+          key: release-${{ matrix.arch }}
 
+      # zig provides the ARM64 linker/sysroot. Pinned release, verified by SHA-256,
+      # cached on the runner between runs.
       - name: Install zig
+        if: matrix.cargo == 'zigbuild'
         env:
           ZIG_VERSION: 0.17.1
           ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
@@ -268,20 +278,17 @@ jobs:
           "$dir/zig" version
 
       - name: Install cargo-zigbuild
+        if: matrix.cargo == 'zigbuild'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
 
-      - name: Build x86-64
-        run: cargo build --workspace --release --locked --target x86_64-unknown-linux-gnu
-
-      - name: Build ARM64
-        run: cargo zigbuild --workspace --release --locked --target aarch64-unknown-linux-gnu
+      - name: Build
+        run: cargo ${{ matrix.cargo }} --workspace --release --locked --target ${{ matrix.target }}
 
   zstd-arch:
     name: zstd output identical on x86-64 and ARM64
     runs-on: ubuntu-latest
-    needs: checks
     env:
       X86: x86_64-unknown-linux-musl
       ARM: aarch64-unknown-linux-musl
