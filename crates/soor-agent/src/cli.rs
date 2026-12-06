@@ -2493,3 +2493,15 @@ fn retention_text(r: &crate::config::Retention) -> String {
         parts.join(", ")
     }
 }
+
+#[cfg(test)]
+mod cli_tests {
+    use clap::CommandFactory;
+
+    /// clap checks a command definition only when that command runs; this
+    /// checks every subcommand at once.
+    #[test]
+    fn command_line_definition_is_valid() {
+        super::Cli::command().debug_assert();
+    }
+}

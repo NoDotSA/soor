@@ -469,6 +469,15 @@ enum SeedCmd {
     },
 }
 
+/// The reason given with `--reason`, or `default` when it was left out.
+fn or_default(reason: &str, default: &str) -> String {
+    if reason.trim().is_empty() {
+        default.to_owned()
+    } else {
+        reason.to_owned()
+    }
+}
+
 /// Where an admin action is sent: a DR's peer port and its node ID.
 #[derive(clap::Args)]
 pub(crate) struct Target {
@@ -604,8 +613,6 @@ enum AdminCmd {
         key: PathBuf,
         #[arg(long)]
         admin_id: String,
-        #[arg(long, default_value = "removed")]
-        reason: String,
     },
     /// Admit a joining DR by the code it shows.
     ApproveDr {
@@ -626,8 +633,6 @@ enum AdminCmd {
         key: PathBuf,
         #[arg(long)]
         node: String,
-        #[arg(long, default_value = "removed by admin")]
-        reason: String,
     },
     /// Add an admin with the recovery admin key (alerts every admin).
     Recover {
@@ -683,8 +688,6 @@ enum AdminCmd {
         /// The snapshot ID (hex).
         #[arg(long)]
         id: String,
-        #[arg(long)]
-        reason: String,
     },
     /// Delete snapshots by law (every DR, immutable ones too, after 24
     /// hours; at most 10 a day). In Quorum mode add --request.
@@ -1751,12 +1754,8 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             println!("role changed");
             Ok(())
         }),
-        AdminCmd::Remove {
-            to,
-            key,
-            admin_id,
-            reason,
-        } => rt.block_on(async {
+        AdminCmd::Remove { to, key, admin_id } => rt.block_on(async {
+            let reason = or_default(&to.reason, "removed");
             let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
             let id = hex32(&admin_id, "--admin-id must be 64 hex characters")?;
             send(
@@ -1801,12 +1800,8 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             println!("DR admitted");
             Ok(())
         }),
-        AdminCmd::RemoveDr {
-            to,
-            key,
-            node,
-            reason,
-        } => rt.block_on(async {
+        AdminCmd::RemoveDr { to, key, node } => rt.block_on(async {
+            let reason = or_default(&to.reason, "removed by admin");
             let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
             let id = hex32(&node, "--node must be 64 hex characters")?;
             send(
@@ -1886,12 +1881,11 @@ fn admin_command(cmd: AdminCmd) -> Result<(), Error> {
             println!("peers now reach {node} at {address}");
             Ok(())
         }),
-        AdminCmd::DeleteSnapshot {
-            to,
-            key,
-            id,
-            reason,
-        } => rt.block_on(async {
+        AdminCmd::DeleteSnapshot { to, key, id } => rt.block_on(async {
+            if to.reason.trim().is_empty() {
+                return Err(Error::Cluster("--reason is required"));
+            }
+            let reason = to.reason.clone();
             let k = admin_cli::load_key(&key, &passphrase("admin key passphrase")?)?;
             let mut sid = [0u8; 16];
             hex::decode_to_slice(id.trim(), &mut sid)
@@ -2307,4 +2301,16 @@ fn hex16(s: &str) -> Result<[u8; 16], Error> {
     hex::decode_to_slice(s.trim(), &mut b)
         .map_err(|_| Error::Cluster("--id must be 32 hex characters"))?;
     Ok(b)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use clap::CommandFactory;
+
+    /// clap checks a command definition only when that command runs; this
+    /// checks every subcommand at once (duplicate names, bad defaults).
+    #[test]
+    fn command_line_definition_is_valid() {
+        super::Cli::command().debug_assert();
+    }
 }

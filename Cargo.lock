@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "soor-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2241,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "soor-auth"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "soor-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "soor-dr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "clap",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "soor-helper"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "libc",
@@ -2354,7 +2354,7 @@ dependencies = [
 
 [[package]]
 name = "soor-lane"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quinn",
  "rustls",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "soor-log"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "soor-mgmt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "soor-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "prost",
@@ -2432,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "soor-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "soor-dr",
@@ -2442,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "soor-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "fs4",
