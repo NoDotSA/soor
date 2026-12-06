@@ -22,6 +22,10 @@ fn run(args: Vec<OsString>) -> i32 {
         Some("mgmt") => {
             soor_mgmt::run_with(std::iter::once(OsString::from("soor-mgmt")).chain(rest))
         }
+        Some("serve") if rest.iter().any(|a| a == "--help" || a == "-h") => {
+            println!("{SERVE_HELP}");
+            0
+        }
         Some("serve") => match parse(&rest).and_then(|p| prepare(&p).map(|d| (p, d))) {
             Ok((p, d)) => serve(p, d),
             Err(e) => {
@@ -32,6 +36,20 @@ fn run(args: Vec<OsString>) -> i32 {
         _ => dr(args),
     }
 }
+
+const SERVE_HELP: &str = "Run a DR and its dashboard in one process
+
+Usage: soor-server serve --data <DATA> [--dashboard-config <FILE>] [DR options]
+
+Options:
+      --data <DATA>               The DR's data directory (`soor-server init` creates it)
+      --dashboard-config <FILE>   The dashboard's configuration [default: DATA/mgmt/mgmt.toml,
+                                  written on first start: dashboard on 127.0.0.1:8443]
+  -h, --help                      Print help
+
+Every other option goes to the DR, as for `soor-dr serve`: --listen (agents,
+default 127.0.0.1:7443), --peer-listen (default 0.0.0.0:7445), --data-listen,
+--admin-listen, --time-zone, --no-cleanup, ... (see `soor-server help serve`).";
 
 /// The DR command line on a thread with room for its frames.
 fn dr(args: Vec<OsString>) -> i32 {
@@ -194,6 +212,12 @@ mod tests {
 
     fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn serve_has_help() {
+        assert_eq!(run(os(&["soor-server", "serve", "--help"])), 0);
+        assert!(SERVE_HELP.contains("--dashboard-config"));
     }
 
     #[test]

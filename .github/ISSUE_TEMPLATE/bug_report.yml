@@ -1,0 +1,57 @@
+name: Bug report
+description: Something does not work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems: do not report them here; use the Security tab (Report a vulnerability).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - agent (soor)
+        - DR (soor-dr)
+        - dashboard (soor-mgmt)
+        - soor-server
+        - helpers (soor-helper)
+        - packaging or install
+        - other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `soor --version` / `soor-dr --version` (or the commit if built from source).
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: For example Debian 12 x86-64, Windows Server 2022, Ubuntu 24.04 ARM64.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and doctor output
+      description: Relevant log lines, and `soor doctor` or `soor-dr doctor` output. Remove host names, addresses and paths you do not want to share.
+      render: text

@@ -1,0 +1,21 @@
+name: Feature request
+description: An idea for SOOR.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What do you want to do that SOOR does not let you do today?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: How you would like it to work.
+  - type: textarea
+    id: other
+    attributes:
+      label: Other ways
+      description: Workarounds or other tools you use for it now.

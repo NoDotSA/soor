@@ -296,7 +296,11 @@ jobs:
             fi
             if command -v apt-get >/dev/null 2>&1; then
               $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -q
-              $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q qemu-user-static
+              # Newer Ubuntu releases only offer qemu-user-static as a virtual
+              # package: try the packages that provide qemu-aarch64 in turn.
+              for p in qemu-user-static qemu-user-binfmt qemu-user; do
+                $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$p" && break
+              done
             elif command -v dnf >/dev/null 2>&1; then
               $SUDO dnf install -y -q qemu-user-static-aarch64 || $SUDO dnf install -y -q qemu-user-static
             fi
