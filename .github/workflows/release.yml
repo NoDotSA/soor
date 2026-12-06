@@ -83,6 +83,11 @@ jobs:
 
       # zig provides the ARM64 linker/sysroot. Pinned release, verified by SHA-256,
       # cached on the runner between runs.
+      - name: Cache crates and compiled dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
       - name: Install zig
         env:
           ZIG_VERSION: 0.17.1
@@ -175,6 +180,11 @@ jobs:
             *) v="0.0.0" ;;
           esac
           echo "VERSION=$v" >> "$GITHUB_ENV"
+      - name: Cache crates and compiled dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
       - name: Build
         run: |
           rustup toolchain install

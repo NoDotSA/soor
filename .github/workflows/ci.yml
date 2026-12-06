@@ -58,6 +58,9 @@ jobs:
           rustup toolchain install   # reads rust-toolchain.toml
           rustc --version && cargo --version
 
+      - name: Cache crates and compiled dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Install cargo-deny and cargo-audit
         uses: taiki-e/install-action@v2
         with:
@@ -136,6 +139,11 @@ jobs:
           fi
           rustup toolchain install   # reads fuzz/rust-toolchain.toml
           rustc --version
+
+      - name: Cache crates and compiled dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
 
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@v2
@@ -237,6 +245,11 @@ jobs:
 
       # zig provides the ARM64 linker/sysroot. Pinned release, verified by SHA-256,
       # cached on the runner between runs.
+      - name: Cache crates and compiled dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cross
+
       - name: Install zig
         env:
           ZIG_VERSION: 0.17.1
@@ -285,6 +298,11 @@ jobs:
           rustup toolchain install
           # Static musl binaries run under qemu without an ARM64 sysroot.
           rustup target add "$X86" "$ARM"
+
+      - name: Cache crates and compiled dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
 
       - name: Ensure qemu user-mode emulation for ARM64
         run: |
