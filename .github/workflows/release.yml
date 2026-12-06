@@ -165,7 +165,7 @@ jobs:
             c=$(basename "$(dirname "$f")")
             mv "$f" "dist/sbom-${c}-linux-${{ matrix.rust_arch }}.json"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: linux-${{ matrix.arch }}
           path: dist/
@@ -203,7 +203,7 @@ jobs:
           # WiX v5: v7 needs its Open Source Maintenance Fee EULA accepted.
           dotnet tool install --global wix --version 5.0.2
           wix build -arch x64 -d Version=$v -d Bin=dist/x86_64 packaging/windows/soor.wxs -o "dist/soor-$v-windows-x86_64.msi"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: windows-x86_64
           path: dist/
@@ -215,7 +215,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
       - name: Checksums and draft
