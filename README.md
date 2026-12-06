@@ -7,9 +7,10 @@ encrypted on the machine before it leaves; DRs store and replicate chunks
 they cannot read. Several DRs form a cluster that replicates, repairs and
 enforces admin-signed decisions on its own.
 
-> **Status: pre-release.** No release has been published yet; build from
-> source to try it. Formats and commands may still change before 1.0. Keep
-> another backup of anything that matters while you evaluate SOOR.
+> **Status: early releases (0.x).** Signed releases are on the
+> [Releases](https://github.com/NoDotSA/soor/releases) page. Formats and
+> commands may still change before 1.0. Keep another backup of anything
+> that matters while you evaluate SOOR.
 
 ## Features
 
@@ -33,6 +34,63 @@ enforces admin-signed decisions on its own.
 - **Dashboard** (passkey sign-in, Prometheus metrics) and a local viewer to
   browse backups on your own computer.
 
+## How it works
+
+```text
+ machine (agent)                         DR 1  <── replicates ──>  DR 2
+ ───────────────                         ────                      ────
+ read files (VSS / snapshot)             store encrypted chunks    same data,
+ cut into chunks (FastCDC)    ──TLS──>   on several disks          its own disks
+ skip chunks the DR has                  (erasure coding)
+ compress (zstd), encrypt                scrub, repair, retention
+ (XChaCha20-Poly1305)                    check every admin signature
+```
+
+1. **Backup.** The agent reads each folder from a filesystem snapshot (VSS
+   on Windows), so open files are consistent. It cuts files into chunks by
+   content, so an edit in the middle of a big file changes only a few
+   chunks. Each chunk gets a keyed hash; the agent asks the DR which hashes
+   it already has and sends only the new chunks, compressed and encrypted.
+   The list of files (names, sizes, owners) is encrypted too, as part of
+   the snapshot.
+2. **Storage.** The DR spreads each chunk over its data disks with erasure
+   coding, checks them on a schedule and repairs damage. Other DRs of the
+   cluster pull copies. Retention deletes old snapshots by the rules of
+   each priority group; unreferenced chunks are removed after a grace
+   period.
+3. **Decisions.** Every change to the cluster (a new machine, a deleted
+   snapshot, a new setting) is an entry in a signed log, signed by an
+   admin. Each DR checks every signature itself before it acts. In Quorum
+   mode, several admins must approve.
+4. **Restore.** The agent downloads the chunks of the files you ask for,
+   decrypts them and writes the files with their owners, permissions,
+   ACLs and streams. A local viewer (`soor ui`) restores any machine's files
+   on another computer, with the key file and an admin key.
+
+## Security model
+
+- **A DR cannot read your data.** Chunks and file lists are encrypted on
+  the machine with the repository key, which never reaches a DR in clear.
+  Deduplication uses keyed hashes, so a DR cannot test whether you have a
+  known file.
+- **A stolen DR or admin password is not enough to delete backups.**
+  Deletions and other sensitive actions need an admin signature (a key
+  file or a passkey), which every DR checks. Quorum mode needs several
+  admins; immutable DRs refuse deletion except legal deletion, which waits
+  24 hours and is visible to every admin.
+- **Machines and DRs authenticate each other** with TLS certificates from
+  the cluster's own certificate authority; its root key stays offline.
+- **The dashboard cannot act.** It only reads state and forwards requests
+  that admins sign.
+- **Updates are signed** with the SOOR release key; programs refuse any
+  pushed update without that signature.
+- **What SOOR does not protect against:** an attacker who controls a
+  machine while it runs can read that machine's files and its key ring.
+  Keep the repository key file and its recovery code offline as well, or
+  nobody (you included) can read the backups.
+
+Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
+
 ## Components
 
 | Program | Runs on | What it does |
@@ -43,6 +101,18 @@ enforces admin-signed decisions on its own.
 | `soor-server` | Linux | A DR and its dashboard in one process (home and small setups) |
 | `soor-helper` | Linux | Small privileged helpers for the agent (change journal, snapshots, hooks, restores) |
 
+## Supported systems
+
+| Program | Systems | Architectures |
+|---|---|---|
+| Agent (`soor`) | Linux with systemd (glibc 2.31 or newer: Debian 11, Ubuntu 20.04, RHEL 9 and later); Windows (64-bit) | x86-64, ARM64 (Linux) |
+| DR, dashboard, home server | Linux with systemd (glibc 2.31 or newer) | x86-64, ARM64 |
+
+Packages: `.deb` and `.rpm` for the agent and the DR, `.msi` for the
+Windows agent, and plain binaries for every program. Filesystem snapshots
+on Linux need LVM, ZFS or Btrfs; without them, the agent reads live files,
+checks them, and alerts (`snapshot = "auto"`).
+
 ## Free to use
 
 SOOR is source-available under the [Business Source License 1.1](LICENSE).
@@ -52,10 +122,17 @@ companies trying it out. Larger clusters, and offering SOOR to others as a
 paid or commercial backup service, need a commercial licence. Each version
 becomes Apache 2.0 four years after it is published.
 
-## Build
+## Install
+
+Download the packages from the
+[Releases](https://github.com/NoDotSA/soor/releases) page and check their
+signatures first; [docs/install.md](docs/install.md) shows each step.
+
+## Build from source
 
 You need Rust (the version in `rust-toolchain.toml` is installed by
-`rustup` automatically) and a C compiler.
+`rustup` automatically) and a C compiler (`build-essential` on Debian and
+Ubuntu, Visual Studio Build Tools on Windows).
 
 ```sh
 git clone https://github.com/NoDotSA/soor
