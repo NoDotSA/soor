@@ -1015,7 +1015,7 @@ pub fn parse(file: &Path, src: &str, opts: Options) -> Report {
         } else {
             d.err(
                 &f.span(),
-                "cluster_fingerprint must be 64 hex characters (as `soor-dr admin ca-init` prints it)",
+                "cluster_fingerprint must be 64 hex characters (as `soor-dr ca init` prints it)",
             );
         }
     }

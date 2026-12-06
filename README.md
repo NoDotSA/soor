@@ -78,7 +78,7 @@ soor-server cluster init --data /var/lib/soor-server --address <server address>:
 soor-server admin keygen --out admin.key
 
 # 3. Start the DR and the dashboard (keep it running; a service unit later)
-soor-server serve --data /var/lib/soor-server --listen 0.0.0.0:7443
+soor-server serve --data /var/lib/soor-server --listen 0.0.0.0:7443 --data-listen 0.0.0.0:7444
 
 # 4. In a second terminal: the first admin and the certificate authority
 soor-server admin setup --data /var/lib/soor-server       # prints a one-time code
@@ -126,6 +126,22 @@ latest --target <folder>` restores; `soor doctor` checks the setup.
 
 The dashboard is at `http://127.0.0.1:8443` on the server; `soor-server
 serve` prints the one command that approves it.
+
+## Documentation
+
+The [documentation](docs/README.md) explains the setup and every command
+step by step:
+
+- [Concepts](docs/concepts.md): agents, DRs, admins, keys and ports.
+- [Install](docs/install.md): check the signatures, install the packages.
+- [Home setup](docs/setup-home.md) and [cluster setup](docs/setup-cluster.md),
+  command by command, with service units.
+- [Agent configuration](docs/agent-config.md): every field of `agent.toml`.
+- Command references: [`soor`](docs/commands-soor.md),
+  [`soor-dr` and `soor-server`](docs/commands-soor-dr.md),
+  [`soor-mgmt`](docs/commands-soor-mgmt.md).
+- [Operations](docs/operations.md): restores, restore tests, keys, updates,
+  alerts, disaster recovery.
 
 ## More
 
