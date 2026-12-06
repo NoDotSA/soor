@@ -3,6 +3,12 @@ name: Release
 # Builds release artifacts for a version tag and leaves them, unsigned, in a
 # draft release. Binaries are signed offline (see packaging/README.md) and
 # the signatures uploaded before the release is published.
+#
+# Asset names carry what they are, so nothing clashes between platforms and
+# the signing script can read them:
+#   <program>-<version>-<os>-<arch>[.exe]   each program on its own (pushed updates)
+#   soor-<version>-linux-<arch>.tar.gz      all Linux programs with install.sh
+#   *.deb, *.rpm, soor-<version>-windows-x86_64.msi, sbom-<os>-<arch>.json, SHA256SUMS
 
 on:
   push:
@@ -23,9 +29,11 @@ jobs:
       matrix:
         include:
           - arch: amd64
+            rust_arch: x86_64
             target: x86_64-unknown-linux-gnu
             linker: ""
           - arch: arm64
+            rust_arch: aarch64
             target: aarch64-unknown-linux-gnu
             linker: aarch64-linux-gnu-gcc
     steps:
@@ -41,10 +49,13 @@ jobs:
         run: |
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export RUSTFLAGS="--remap-path-prefix=$PWD=/build --remap-path-prefix=$HOME/.cargo=/cargo"
-          cargo build --release --locked --target ${{ matrix.target }} -p soor-agent -p soor-dr -p soor-helper
+          cargo build --release --locked --target ${{ matrix.target }} \
+            -p soor-agent -p soor-dr -p soor-helper -p soor-mgmt -p soor-server
+          VERSION=${GITHUB_REF_NAME#v}
           mkdir -p dist/${{ matrix.arch }}
-          for b in soor soor-dr soor-helper; do
+          for b in soor soor-dr soor-helper soor-mgmt soor-server; do
             cp target/${{ matrix.target }}/release/$b dist/${{ matrix.arch }}/
+            cp target/${{ matrix.target }}/release/$b dist/$b-${VERSION}-linux-${{ matrix.rust_arch }}
           done
       - name: Install nfpm and cargo-cyclonedx
         uses: taiki-e/install-action@v2
@@ -57,10 +68,16 @@ jobs:
             nfpm package -f packaging/nfpm-soor.yaml -p $f -t dist/
             nfpm package -f packaging/nfpm-soor-dr.yaml -p $f -t dist/
           done
-          tar -C dist/${{ matrix.arch }} -czf dist/soor-${VERSION}-linux-${{ matrix.arch }}.tar.gz soor soor-dr soor-helper \
+          tar -C dist/${{ matrix.arch }} -czf dist/soor-${VERSION}-linux-${{ matrix.rust_arch }}.tar.gz \
+            soor soor-dr soor-helper soor-mgmt soor-server \
             -C "$PWD/packaging" install.sh release-key.pub systemd
       - name: SBOM
-        run: cargo cyclonedx --format json --override-filename sbom && mv crates/*/sbom.json dist/ 2>/dev/null || true
+        run: |
+          cargo cyclonedx --format json --override-filename sbom
+          for f in crates/*/sbom.json; do
+            c=$(basename "$(dirname "$f")")
+            mv "$f" "dist/sbom-${c}-linux-${{ matrix.rust_arch }}.json"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
@@ -75,12 +92,15 @@ jobs:
         run: |
           rustup toolchain install
           cargo build --release --locked -p soor-agent
-          mkdir dist\x86_64
-          copy target\release\soor.exe dist\x86_64\
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          New-Item -ItemType Directory -Force dist/x86_64 | Out-Null
+          Copy-Item target/release/soor.exe dist/x86_64/
+          Copy-Item target/release/soor.exe "dist/soor-$v-windows-x86_64.exe"
       - name: MSI
         run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
           dotnet tool install --global wix
-          wix build -arch x64 -d Version=$($env:GITHUB_REF_NAME.TrimStart('v')) -d Bin=dist\x86_64 packaging\windows\soor.wxs -o dist\soor.msi
+          wix build -arch x64 -d Version=$v -d Bin=dist/x86_64 packaging/windows/soor.wxs -o "dist/soor-$v-windows-x86_64.msi"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64
@@ -98,6 +118,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd dist
-          find . -type f ! -name SHA256SUMS -exec sha256sum {} + > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --draft --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" $(find . -type f)
+          # The assets are the files at the top of each build's artifact;
+          # the per-arch folders only fed the archives and packages.
+          mkdir -p assets
+          find dist -mindepth 2 -maxdepth 2 -type f -exec cp {} assets/ \;
+          cd assets
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --draft --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" *
