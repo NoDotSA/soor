@@ -1,7 +1,7 @@
 name: Release
 
 # Builds release artifacts for a version tag and leaves them, unsigned, in a
-# draft release. Binaries are signed offline (see packaging/README.md) and
+# draft release (a manual run only builds, to check the build). Binaries are signed offline (see packaging/README.md) and
 # the signatures uploaded before the release is published.
 #
 # Asset names carry what they are, so nothing clashes between platforms and
@@ -24,38 +24,41 @@ env:
 jobs:
   linux:
     name: linux ${{ matrix.arch }}
-    runs-on: [self-hosted]
+    # GitHub's runners; the build runs in Debian 11 (glibc 2.31), so the
+    # programs run on Debian 11+, Ubuntu 20.04+ and RHEL 9.
+    runs-on: ${{ matrix.runner }}
+    container: debian:bullseye
     strategy:
       matrix:
         include:
           - arch: amd64
             rust_arch: x86_64
-            target: x86_64-unknown-linux-gnu
-            linker: ""
+            runner: ubuntu-24.04
           - arch: arm64
             rust_arch: aarch64
-            target: aarch64-unknown-linux-gnu
-            linker: aarch64-linux-gnu-gcc
+            runner: ubuntu-24.04-arm
     steps:
+      - name: Build tools
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends build-essential pkg-config curl ca-certificates git
       - uses: actions/checkout@v6
       - name: Toolchain
         run: |
-          rustup toolchain install
-          rustup target add ${{ matrix.target }}
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install   # reads rust-toolchain.toml
       - name: Build (reproducible)
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
-          CC_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
         run: |
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export RUSTFLAGS="--remap-path-prefix=$PWD=/build --remap-path-prefix=$HOME/.cargo=/cargo"
-          cargo build --release --locked --target ${{ matrix.target }} \
-            -p soor-agent -p soor-dr -p soor-helper -p soor-mgmt -p soor-server
+          cargo build --release --locked -p soor-agent -p soor-dr -p soor-helper -p soor-mgmt -p soor-server
           VERSION=${GITHUB_REF_NAME#v}
           mkdir -p dist/${{ matrix.arch }}
           for b in soor soor-dr soor-helper soor-mgmt soor-server; do
-            cp target/${{ matrix.target }}/release/$b dist/${{ matrix.arch }}/
-            cp target/${{ matrix.target }}/release/$b dist/$b-${VERSION}-linux-${{ matrix.rust_arch }}
+            cp target/release/$b dist/${{ matrix.arch }}/
+            cp target/release/$b dist/$b-${VERSION}-linux-${{ matrix.rust_arch }}
           done
       - name: Install nfpm and cargo-cyclonedx
         uses: taiki-e/install-action@v2
@@ -109,7 +112,9 @@ jobs:
   draft:
     name: draft release
     needs: [linux, windows]
-    runs-on: [self-hosted]
+    # Only a pushed v* tag makes a release; a manual run only builds.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
