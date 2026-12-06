@@ -1,5 +1,6 @@
 # Agent package (.deb / .rpm): `nfpm package -f packaging/nfpm-soor.yaml -p deb`
-# with ARCH (amd64 | arm64) and VERSION set and the binaries in dist/$ARCH/.
+# with VERSION set, ${ARCH} replaced first (amd64 | arm64; nfpm does not
+# expand it in contents paths) and the binaries in dist/<arch>/.
 name: soor
 arch: ${ARCH}
 platform: linux

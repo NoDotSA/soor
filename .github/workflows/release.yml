@@ -147,9 +147,13 @@ jobs:
       - name: Packages
         run: |
           export ARCH=${{ matrix.arch }}
-          for f in deb rpm; do
-            nfpm package -f packaging/nfpm-soor.yaml -p $f -t dist/
-            nfpm package -f packaging/nfpm-soor-dr.yaml -p $f -t dist/
+          # nfpm does not expand variables in contents paths: write the
+          # architecture into a copy of each config first.
+          for c in soor soor-dr; do
+            sed "s|\${ARCH}|$ARCH|g" packaging/nfpm-$c.yaml > "$RUNNER_TEMP/nfpm-$c.yaml"
+            for f in deb rpm; do
+              nfpm package -f "$RUNNER_TEMP/nfpm-$c.yaml" -p $f -t dist/
+            done
           done
           tar -C dist/${{ matrix.arch }} -czf dist/soor-${VERSION}-linux-${{ matrix.rust_arch }}.tar.gz \
             soor soor-dr soor-helper soor-mgmt soor-server \
