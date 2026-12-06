@@ -110,10 +110,30 @@ jobs:
             cp target/${{ matrix.target }}/release/$b dist/${{ matrix.arch }}/
             cp target/${{ matrix.target }}/release/$b dist/$b-${VERSION}-linux-${{ matrix.rust_arch }}
           done
-      - name: Install nfpm and cargo-cyclonedx
+      - name: Install cargo-cyclonedx
         uses: taiki-e/install-action@v2
         with:
-          tool: nfpm,cargo-cyclonedx
+          tool: cargo-cyclonedx
+      # nfpm is not in install-action: a pinned release, checked against its
+      # checksums.txt, cached on the runner between runs.
+      - name: Install nfpm
+        env:
+          NFPM_VERSION: 2.41.1
+        run: |
+          dir="$HOME/.cache/soor-ci/nfpm-$NFPM_VERSION"
+          if [ ! -x "$dir/nfpm" ]; then
+            tmp=$(mktemp -d)
+            base="https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION"
+            file="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/$file" "$base/$file"
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/checksums.txt" "$base/checksums.txt"
+            (cd "$tmp" && grep " $file\$" checksums.txt | sha256sum -c -)
+            mkdir -p "$dir"
+            tar -xzf "$tmp/$file" -C "$dir" nfpm
+            rm -rf "$tmp"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/nfpm" --version
       - name: Packages
         run: |
           export ARCH=${{ matrix.arch }} VERSION=${GITHUB_REF_NAME#v}
@@ -152,7 +172,8 @@ jobs:
       - name: MSI
         run: |
           $v = $env:GITHUB_REF_NAME.TrimStart('v')
-          dotnet tool install --global wix
+          # WiX v5: v7 needs its Open Source Maintenance Fee EULA accepted.
+          dotnet tool install --global wix --version 5.0.2
           wix build -arch x64 -d Version=$v -d Bin=dist/x86_64 packaging/windows/soor.wxs -o "dist/soor-$v-windows-x86_64.msi"
       - uses: actions/upload-artifact@v4
         with:
