@@ -362,7 +362,7 @@ pub struct Publication {
 pub type SealedCopies = BTreeMap<[u8; 32], Vec<u8>>;
 
 /// Free tier: agents and DRs a cluster may have without a licence.
-pub const FREE_AGENTS: u32 = 7;
+pub const FREE_AGENTS: u32 = 3;
 pub const FREE_DRS: u32 = 2;
 
 /// What the licence allows at a given time.

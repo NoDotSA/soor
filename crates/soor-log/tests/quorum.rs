@@ -812,32 +812,32 @@ fn approved(n: u8) -> Vec<u8> {
 #[test]
 fn the_free_tier_and_the_licence_limit_new_approvals_only() {
     let mut c = three_admins();
-    // Free tier: no Quorum mode, seven agents.
+    // Free tier: no Quorum mode, three agents.
     quorum_request(&mut c, T + 10, 30);
     assert!(c.quorum.is_none());
     assert!(matches!(
         c.requests[&[30; 16]].state,
         RequestState::Failed(_)
     ));
-    for n in 0..7 {
+    for n in 0..soor_log::cluster::FREE_AGENTS {
         c.apply(&entry(
             &dr(1),
             T + 20 + u64::from(n),
             types::AGENT_APPROVED,
-            approved(100 + n),
+            approved(100 + u8::try_from(n).unwrap()),
             Some(&admin(10)),
         ))
         .unwrap();
     }
-    assert_eq!(c.agents_in_use(), 7);
-    let eighth = entry(
+    assert_eq!(c.agents_in_use(), soor_log::cluster::FREE_AGENTS);
+    let one_more = entry(
         &dr(1),
         T + 30,
         types::AGENT_APPROVED,
         approved(120),
         Some(&admin(10)),
     );
-    assert!(matches!(c.apply(&eighth), Err(Refused::LicenceLimit(_))));
+    assert!(matches!(c.apply(&one_more), Err(Refused::LicenceLimit(_))));
     // Re-approving an agent in use adds none.
     c.apply(&entry(
         &dr(1),
@@ -861,7 +861,7 @@ fn the_free_tier_and_the_licence_limit_new_approvals_only() {
         Some(&admin(10)),
     ))
     .unwrap();
-    assert_eq!(c.agents_in_use(), 6);
+    assert_eq!(c.agents_in_use(), soor_log::cluster::FREE_AGENTS - 1);
     c.apply(&entry(
         &dr(1),
         T + 33,
@@ -870,7 +870,7 @@ fn the_free_tier_and_the_licence_limit_new_approvals_only() {
         Some(&admin(11)),
     ))
     .unwrap();
-    assert_eq!(c.agents_in_use(), 7);
+    assert_eq!(c.agents_in_use(), soor_log::cluster::FREE_AGENTS);
     // A successor replaces one: allowed at the limit.
     let next = NodeKey::from_seed(&[121; 32]);
     let s = pb::AgentSucceeded {
@@ -888,7 +888,7 @@ fn the_free_tier_and_the_licence_limit_new_approvals_only() {
         Some(&admin(10)),
     ))
     .unwrap();
-    assert_eq!(c.agents_in_use(), 7);
+    assert_eq!(c.agents_in_use(), soor_log::cluster::FREE_AGENTS);
 
     // A licence for 50 (expires at 1_800_000_000_000): approvals go on and
     // Quorum mode may be switched on.
