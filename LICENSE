@@ -6,9 +6,18 @@ Licensor:             NoDotSA
 Licensed Work:        SOOR
                       The Licensed Work is (c) 2026 NoDotSA.
 Additional Use Grant: You may make production use of the Licensed Work,
-                      provided that each Cluster in which you use it contains
-                      no more than three (3) Agents and no more than two (2)
-                      DR Nodes.
+                      provided that:
+
+                      (a) each Cluster in which you use it contains no more
+                          than three (3) Agents and no more than two (2) DR
+                          Nodes; and
+
+                      (b) you do not use it to provide backup, storage or
+                          recovery services to third parties, whether hosted,
+                          managed or otherwise, for a fee or as part of a
+                          commercial offering. Third parties do not include
+                          your own employees or, for an individual, the
+                          members of your household.
 
                       A "Cluster" is a set of SOOR DR Nodes that share one
                       cluster ID, together with the Agents approved in it.
@@ -18,8 +27,9 @@ Additional Use Grant: You may make production use of the Licensed Work,
                       member of the Cluster. Management and dashboard
                       instances are not limited.
 
-                      Production use beyond these limits requires a
-                      commercial license from the Licensor.
+                      Production use beyond these limits, or as such a
+                      service, requires a commercial license from the
+                      Licensor.
 Change Date:          Four years from the date the Licensed Work is published.
 Change License:       Apache License, Version 2.0
 

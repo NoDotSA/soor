@@ -47,9 +47,10 @@ enforces admin-signed decisions on its own.
 
 SOOR is source-available under the [Business Source License 1.1](LICENSE).
 Production use is free for clusters of up to **3 agents and 2 DRs**, for
-anyone: home users, self-hosters, and companies trying it out. Larger
-clusters need a commercial licence. Each version becomes Apache 2.0 four
-years after it is published.
+anyone backing up their own machines: home users, self-hosters, and
+companies trying it out. Larger clusters, and offering SOOR to others as a
+paid or commercial backup service, need a commercial licence. Each version
+becomes Apache 2.0 four years after it is published.
 
 ## Build
 
