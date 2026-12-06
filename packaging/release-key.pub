@@ -1,3 +1,2 @@
-# The SOOR release public key, built into every binary: updates signed by
-# any other key are refused. Create the key offline (`minisign -G`) and add
-# its public key line (base64) below; release builds trust no key until then.
+untrusted comment: minisign public key A08C0BFE0ACD9B78
+RWR4m80K/guMoFMqETzOW5f/kf8rj1I1CK3Ut5n/Exi/g50YzFYr0G2b

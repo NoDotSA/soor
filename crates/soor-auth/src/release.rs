@@ -65,6 +65,32 @@ fn b64(s: &str) -> Result<Vec<u8>, Error> {
         .map_err(|_| Error::Malformed("base64"))
 }
 
+/// The key ID of a release key: the first eight bytes of BLAKE3 of its
+/// public key.
+pub fn key_id(public_key: &[u8; 32]) -> [u8; 8] {
+    let h = blake3::hash(public_key);
+    let mut id = [0u8; 8];
+    for (d, s) in id.iter_mut().zip(h.as_bytes()) {
+        *d = *s;
+    }
+    id
+}
+
+/// A public key file as `minisign -G` writes it (what `minisign -V -p`
+/// reads, and what release-key.pub holds).
+pub fn public_key_file(k: &PublicKey) -> String {
+    let mut b = b"Ed".to_vec();
+    b.extend_from_slice(&k.key_id);
+    b.extend_from_slice(&k.key);
+    let mut id = k.key_id;
+    id.reverse();
+    format!(
+        "untrusted comment: minisign public key {}\n{}\n",
+        hex_of(&id).to_uppercase(),
+        base64::engine::general_purpose::STANDARD.encode(b)
+    )
+}
+
 /// A public key line: base64 of `"Ed" | key_id 8 | key 32`.
 pub fn parse_public_key(line: &str) -> Result<PublicKey, Error> {
     let b = b64(line)?;

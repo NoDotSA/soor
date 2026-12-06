@@ -10,7 +10,8 @@
 //!
 //! The cluster root CA key file has the same layout with magic "SOORCA01"
 //! and AAD "soor root ca key v1", and the vendor's licence signing key
-//! magic "SOORVND1" and AAD "soor vendor key v1"; the trailing ID is BLAKE3
+//! magic "SOORVND1" and AAD "soor vendor key v1", and the release signing
+//! key magic "SOORREL1" and AAD "soor release key v1"; the trailing ID is BLAKE3
 //! of the public key. A distinct magic and AAD keep them from being
 //! mistaken for each other.
 
@@ -46,6 +47,11 @@ const VENDOR: Format = Format {
     magic: b"SOORVND1",
     aad: b"soor vendor key v1",
     what: "vendor key file",
+};
+const RELEASE: Format = Format {
+    magic: b"SOORREL1",
+    aad: b"soor release key v1",
+    what: "release key file",
 };
 const LEN: usize = 8 + 16 + 12 + 24 + 48 + 32;
 const MIN_PASSPHRASE: usize = 12;
@@ -111,6 +117,16 @@ pub fn lock_vendor(key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec
     lock_as(VENDOR, key, passphrase, cost)
 }
 
+/// Encodes the release signing key as a release key file.
+pub fn lock_release(key: &SigningKey, passphrase: &str, cost: Cost) -> Result<Vec<u8>, Error> {
+    lock_as(RELEASE, key, passphrase, cost)
+}
+
+/// Unlocks a release key file.
+pub fn unlock_release(file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
+    unlock_as(RELEASE, file, passphrase)
+}
+
 /// Unlocks a vendor key file.
 pub fn unlock_vendor(file: &[u8], passphrase: &str) -> Result<SigningKey, Error> {
     unlock_as(VENDOR, file, passphrase)
@@ -155,6 +171,8 @@ fn id_of(f: Format, file: &[u8]) -> Result<[u8; 32], Error> {
             "not an admin key file"
         } else if f.magic == VENDOR.magic {
             "not a vendor key file"
+        } else if f.magic == RELEASE.magic {
+            "not a release key file"
         } else {
             "not a root CA key file"
         }));

@@ -9,18 +9,28 @@ release.
 
 ## Signing (offline)
 
-Every binary is signed with the SOOR release key, offline, with a trusted
-comment naming exactly what it is; binaries refuse pushed updates whose
-signature or comment does not match:
+Every binary is signed with the SOOR release key (key ID
+`A08C0BFE0ACD9B78`), offline, with a trusted comment naming exactly what it
+is; binaries refuse pushed updates whose signature or comment does not
+match. The maintainers sign with their private tool, which writes
+`FILE.minisig` in minisign's format:
 
-    minisign -S -s release.key -m soor \
-      -t "soor-update component=soor version=1.2.0 platform=linux-x86_64 blake3=<b3sum of soor>"
+    soor-vendor sign --key release.key --update soor 1.2.0 linux-x86_64 soor
+    soor-vendor sign --key release.key soor-1.2.0-linux-x86_64.tar.gz SHA256SUMS
 
-`platform` is `<os>-<arch>` as Rust names them (`linux-x86_64`,
-`linux-aarch64`, `windows-x86_64`). The public key line goes into
-`crates/soor-auth/release-key.pub` (built into every binary) and
-`packaging/release-key.pub` (for `install.sh`). Nightly builds are signed
-by a separate CI key that release builds do not trust.
+With `--update` the trusted comment is
+`soor-update component=<c> version=<v> platform=<os>-<arch> blake3=<hex>`
+(`platform` as Rust names them: `linux-x86_64`, `linux-aarch64`,
+`windows-x86_64`); without it, `soor-release file=<name> blake3=<hex>`.
+
+Anyone can check a download with the standard tool:
+
+    minisign -V -p release-key.pub -m soor-1.2.0-linux-x86_64.tar.gz
+
+The public key is in `crates/soor-auth/release-key.pub` (built into every
+binary) and `packaging/release-key.pub` (for `install.sh`); the two files
+are the same. Nightly builds are signed by a separate CI key that release
+builds do not trust.
 
 ## Pushed updates
 
