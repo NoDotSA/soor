@@ -38,6 +38,15 @@ jobs:
             target: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v6
+      - name: Version
+        shell: bash
+        run: |
+          # A v* tag names the release; a manual run builds as 0.0.0.
+          case "$GITHUB_REF" in
+            refs/tags/v*) v="${GITHUB_REF_NAME#v}" ;;
+            *) v="0.0.0" ;;
+          esac
+          echo "VERSION=$v" >> "$GITHUB_ENV"
 
       - name: Ensure C toolchain on runner
         run: |
@@ -101,7 +110,6 @@ jobs:
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export RUSTFLAGS="--remap-path-prefix=$PWD=/build --remap-path-prefix=$HOME/.cargo=/cargo"
           cargo zigbuild --release --locked --target ${{ matrix.target }}.2.31 -p soor-agent -p soor-dr -p soor-helper -p soor-mgmt -p soor-server
-          VERSION=${GITHUB_REF_NAME#v}
           mkdir -p dist/${{ matrix.arch }}
           for b in soor soor-dr soor-helper soor-mgmt soor-server; do
             cp target/${{ matrix.target }}/release/$b dist/${{ matrix.arch }}/
@@ -133,7 +141,7 @@ jobs:
           "$dir/nfpm" --version
       - name: Packages
         run: |
-          export ARCH=${{ matrix.arch }} VERSION=${GITHUB_REF_NAME#v}
+          export ARCH=${{ matrix.arch }}
           for f in deb rpm; do
             nfpm package -f packaging/nfpm-soor.yaml -p $f -t dist/
             nfpm package -f packaging/nfpm-soor-dr.yaml -p $f -t dist/
@@ -158,17 +166,26 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Version
+        shell: bash
+        run: |
+          # A v* tag names the release; a manual run builds as 0.0.0.
+          case "$GITHUB_REF" in
+            refs/tags/v*) v="${GITHUB_REF_NAME#v}" ;;
+            *) v="0.0.0" ;;
+          esac
+          echo "VERSION=$v" >> "$GITHUB_ENV"
       - name: Build
         run: |
           rustup toolchain install
           cargo build --release --locked -p soor-agent
-          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          $v = $env:VERSION
           New-Item -ItemType Directory -Force dist/x86_64 | Out-Null
           Copy-Item target/release/soor.exe dist/x86_64/
           Copy-Item target/release/soor.exe "dist/soor-$v-windows-x86_64.exe"
       - name: MSI
         run: |
-          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          $v = $env:VERSION
           # WiX v5: v7 needs its Open Source Maintenance Fee EULA accepted.
           dotnet tool install --global wix --version 5.0.2
           wix build -arch x64 -d Version=$v -d Bin=dist/x86_64 packaging/windows/soor.wxs -o "dist/soor-$v-windows-x86_64.msi"
