@@ -739,6 +739,57 @@ fn key_show(cfg: &str) -> serde_json::Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn key_ring_info_hides_the_key_file_from_strangers() {
+    use soor_dr::admin_cli as cli;
+    use soor_log::entry::types;
+    let (data1, peers1) = fresh().await;
+    cluster::init(
+        data1.path(),
+        &peers1.local_addr().unwrap().to_string(),
+        soor_dr::system_now()(),
+    )
+    .unwrap();
+    let dr1 = Node::start(data1, peers1, cfg(30 * 24 * 3_600_000)).await;
+    let k = admin_with_licence(&dr1).await;
+    let a = Agent::new(&[dr1.agent_addr]);
+    approve_agent(&dr1, &k, &a).await;
+    a.write("one.txt", b"hello");
+    a.backup(0);
+
+    // Publish the key file the agent made.
+    let file = std::fs::read(a.dir.path().join("state/keyfile.soor")).unwrap();
+    let repo = soor_auth::ringfile::master_key_id_of(&file).unwrap();
+    let p = cli::key_file_published(&repo, 1, file.clone());
+    let sig = cli::sign(&k, types::KEY_RING_UPDATED, vec![], &p).unwrap();
+    control(&dr1)
+        .await
+        .submit(types::KEY_RING_UPDATED, p, vec![sig], "", "")
+        .await
+        .unwrap();
+
+    // A stranger (a throwaway identity, as admin read commands use) sees the
+    // key number and the agent list, but never the locked key file.
+    let info = control(&dr1).await.key_ring_info().await.unwrap();
+    assert_eq!(info.repository, repo.to_vec());
+    assert_eq!(info.agents.len(), 1);
+    assert!(
+        info.key_file.is_empty(),
+        "the locked key file leaked to an unidentified caller"
+    );
+
+    // A member DR still gets the key file.
+    let dr_key = soor_dr::NodeKey::load(dr1.data.path()).unwrap();
+    let id = dr_key.node_id();
+    let info = cli::Conn::connect_as(&dr_key.into_inner(), dr1.peer_addr, id)
+        .await
+        .unwrap()
+        .key_ring_info()
+        .await
+        .unwrap();
+    assert_eq!(info.key_file, file, "a member must still get the key file");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_key_rotation_reaches_agents_and_new_machines_fetch_the_key_file() {
     use soor_auth::ringfile::{self, Reason, Unlock};
     use soor_dr::admin_cli as cli;

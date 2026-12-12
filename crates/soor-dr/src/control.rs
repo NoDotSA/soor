@@ -360,12 +360,21 @@ impl Control for Dr {
 
     async fn key_ring_info(
         &self,
-        _req: Request<soor_proto::v1::KeyRingInfoReq>,
+        req: Request<soor_proto::v1::KeyRingInfoReq>,
     ) -> Result<Response<soor_proto::v1::KeyRingInfoResp>, Status> {
+        let who = crate::peer::caller_id(&req)?;
         let c = self
             .with_store(|s, _| s.cluster().map_err(store_status))
             .await?;
         let k = c.key_ring.clone().unwrap_or_default();
+        // The locked key file goes only to an enrolled agent, a member DR
+        // or the approved dashboard. Admin commands read the repository ID
+        // and key number with a throwaway identity, so those stay open; the
+        // key file does not, or anyone could pull it and guess the
+        // passphrase offline.
+        let trusted = c.is_member(&who)
+            || c.is_management(&who)
+            || c.agents.get(&who).is_some_and(|a| a.revoked.is_none());
         Ok(Response::new(soor_proto::v1::KeyRingInfoResp {
             repository: if c.key_ring.is_some() {
                 k.repository.to_vec()
@@ -373,7 +382,7 @@ impl Control for Dr {
                 Vec::new()
             },
             current_key_id: k.current_key_id,
-            key_file: k.key_file,
+            key_file: if trusted { k.key_file } else { Vec::new() },
             agents: c
                 .agents
                 .values()

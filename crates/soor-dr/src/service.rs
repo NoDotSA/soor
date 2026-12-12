@@ -1601,8 +1601,27 @@ impl Backup for Dr {
         let id = id16(&r.snapshot_id, "snapshot_id")?;
         let (tx, rx) = mpsc::channel(4);
         if r.release {
-            self.with_store(move |s, _| s.release(&id).map_err(store_status))
-                .await?;
+            // Only the owning lineage may drop a hold. Otherwise one agent
+            // could release another machine's hold and let cleanup remove
+            // chunks that machine's restore still needs.
+            self.with_store(move |s, _| {
+                if let Some(meta) = s
+                    .list_snapshots(None)
+                    .map_err(store_status)?
+                    .into_iter()
+                    .find(|m| m.snapshot_id == id)
+                {
+                    let c = s.cluster().map_err(store_status)?;
+                    if !c.lineage_members(&c.lineage_of(&agent)).contains(&meta.agent) {
+                        return Err(Status::permission_denied(
+                            "releasing another machine's restore hold is an admin action",
+                        ));
+                    }
+                    s.release(&id).map_err(store_status)?;
+                }
+                Ok(())
+            })
+            .await?;
             return Ok(Response::new(ReceiverStream::new(rx)));
         }
         let dr = self.clone();

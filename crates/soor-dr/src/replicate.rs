@@ -141,11 +141,19 @@ impl Dr {
             ..LogSync::default()
         };
         if reply.removed {
-            // Only believe a removal signed by a member that names us.
+            // Believe this shortcut only when a current member wrote the
+            // removal and it names us. A removed or outside DR must not be
+            // able to stop us pulling. The log fold still re-checks the
+            // admin signature when the entry itself arrives.
             let framed = reply.removal;
+            let cluster = self
+                .with_store(|s, _| s.cluster().map_err(store_status))
+                .await
+                .map_err(peer_err)?;
             let removal = Entry::open(&framed)
                 .ok()
                 .filter(|(e, _)| e.kind == types::DR_REMOVED)
+                .filter(|(e, _)| cluster.is_member(&e.dr_id))
                 .is_some_and(|(e, _)| {
                     prost::Message::decode(e.payload.as_slice())
                         .ok()
