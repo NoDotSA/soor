@@ -161,7 +161,7 @@ group run before the group's filesystem snapshot is taken (for example to
 freeze or stop an application), and the `post` hooks run when the group is
 done. `post` hooks always run: when the backup fails, and also when the
 agent stops in the middle (a watchdog process runs them, or the agent runs
-them at its next start). `timeout` (default `10m`; units `s`, `m`, `h`,
+them at its next backup run). `timeout` (default `10m`; units `s`, `m`, `h`,
 `d`) stops a hook that runs too long. On Linux, hooks run through the hook
 helper (`soor-helper hook`), as root.
 

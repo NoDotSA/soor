@@ -126,7 +126,8 @@ passphrase.
 ### Lost admin key
 
 Another admin adds you again with `admin add`. If no admin is left, use the
-recovery admin key (every admin is alerted):
+recovery admin key (its use is recorded in the log and the audit log,
+where every admin sees it):
 
 ```sh
 soor-dr admin keygen --out new-admin.key
@@ -150,7 +151,11 @@ After a **suspected leak** of the key file and its passphrase:
 3. Re-encrypt the old snapshots, on a trusted machine:
    `soor key reencrypt --dr <host:7445> --dr-id <node ID> --admin-key admin.key`.
 
-After step 3 the leaked key no longer opens anything the DRs keep.
+After step 3 the leaked key no longer opens the snapshots on normal DRs.
+An immutable DR keeps the old copies of re-encrypted snapshots pinned
+(it never deletes data early), so the leaked key still opens those copies
+until retention removes the snapshots. See
+[internals/crypto.md](internals/crypto.md#re-encryption-after-a-leak).
 
 ## Machines
 

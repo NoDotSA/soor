@@ -1,6 +1,6 @@
 # SOOR documentation
 
-These documents describe **SOOR 0.1.1**. Check your version with
+These documents describe **SOOR 0.1.2**. Check your version with
 `soor --version`, `soor-dr --version` or `soor-server --version`. Options
 can change before 1.0; every program prints its own help with `--help`
 (for example `soor restore --help`), and that help is always right for the
@@ -24,6 +24,13 @@ version you run.
 | [`soor-dr` and `soor-server` commands](commands-soor-dr.md) | The DR: cluster, admins, certificates, agents, disks |
 | [`soor-mgmt` commands](commands-soor-mgmt.md) | The dashboard server and `mgmt.toml` |
 | [Operations](operations.md) | Restores, restore tests, key rotation, updates, alerts, disaster recovery |
+| [Troubleshooting](troubleshooting.md) | Error messages and what to do, limits, exit codes |
+
+## How it works
+
+The [internals](internals/README.md) explain formats, protocols and
+algorithms in detail, and list the edge cases and failure behaviour of
+each part.
 
 ## Conventions in these documents
 

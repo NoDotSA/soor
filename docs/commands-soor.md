@@ -239,8 +239,11 @@ soor restore --database soor_main --target /var/lib/postgresql/restore --time 20
 ```
 
 Restores keep owners, permissions, ACLs, extended attributes, Windows
-security descriptors and alternate data streams. On Linux the restore
-helper writes them as root, and it cannot write outside the target folder.
+security descriptors and alternate data streams. `soor restore` writes
+the files itself, so run it as root (Windows: as administrator) to set
+owners. Restores that an admin requests (`admin restore-request`) go
+through the restore helper, which cannot write outside the allowed
+folders.
 
 ## `soor verify`
 
@@ -289,8 +292,8 @@ On Linux (systemd) it creates the user `soor`, the units `soor.service`,
 `soor-hook.socket`, `soor-restore.socket` (and their `@.service` units),
 and starts them. The agent runs unprivileged; the helpers do the
 privileged parts. On Windows it installs the service `soor` (account `NT
-SERVICE\soor`, with the backup and restore privileges only) and the
-restore helper service `soor-restore`. Run it again when another command
+SERVICE\soor`, with the backup privilege only) and the restore helper
+service `soor-restore`, which also has the restore privilege. Run it again when another command
 tells you to: for example `soor key init` on Linux stores the key ring as a
 systemd credential, which the service receives only after `soor install`.
 

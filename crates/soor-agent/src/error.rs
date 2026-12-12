@@ -25,7 +25,7 @@ pub enum Error {
     #[error("cannot reach any DR: {0}")]
     Unreachable(String),
     #[error(
-        "no `cluster_fingerprint` in the configuration: set it to what `soor-dr admin ca-init` printed"
+        "no `cluster_fingerprint` in the configuration: set it to what `soor-dr ca init` printed"
     )]
     NoClusterFingerprint,
     #[error("enrollment: {0}")]

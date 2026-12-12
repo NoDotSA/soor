@@ -288,7 +288,7 @@ soor-dr admin object <admin options> --id <request ID> --note <text>
 | Command | Notes |
 |---|---|
 | `quorum` | Turns Quorum mode on (needs at least 3 admins, and approval) or off (`--off`). `--slow-track-days`: 7 to 30. `--approvals`: approvals needed; 0 is the default formula, and you cannot go below it. |
-| `requests` | Lists open requests. |
+| `requests` | Lists all requests, open and closed, with their state. |
 | `approve` | Approves another admin's request. |
 | `cancel` | Cancels a pending request before its slow-track deadline. |
 | `object` | Objects to a request, with a note. The admin that a removal targets may only do this. |
