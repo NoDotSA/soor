@@ -1612,7 +1612,10 @@ impl Backup for Dr {
                     .find(|m| m.snapshot_id == id)
                 {
                     let c = s.cluster().map_err(store_status)?;
-                    if !c.lineage_members(&c.lineage_of(&agent)).contains(&meta.agent) {
+                    if !c
+                        .lineage_members(&c.lineage_of(&agent))
+                        .contains(&meta.agent)
+                    {
                         return Err(Status::permission_denied(
                             "releasing another machine's restore hold is an admin action",
                         ));
