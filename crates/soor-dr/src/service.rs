@@ -56,6 +56,9 @@ pub fn system_now() -> Now {
 
 type Agent = [u8; 32];
 
+/// One entry of a peer's log: its owner and sequence number.
+pub(crate) type PeerSeq = ([u8; 32], u64);
+
 /// Shared state of one DR node.
 #[derive(Clone)]
 pub struct Dr {
@@ -104,6 +107,9 @@ pub struct Dr {
     pub(crate) data: Arc<std::sync::OnceLock<std::path::PathBuf>>,
     /// When each peer last answered a pull.
     pub(crate) reached: Arc<Mutex<HashMap<[u8; 32], u64>>>,
+    /// Peer log entries (owner, seq) already reported as bad commits, so a
+    /// peer cannot make this DR log the same alert on every pull.
+    pub(crate) refused_commits: Arc<Mutex<std::collections::HashSet<PeerSeq>>>,
     /// Open admin read grants.
     pub(crate) grants: crate::read::Grants,
     /// When each lasting health condition was last alerted.
@@ -235,6 +241,7 @@ impl Dr {
             lane_out: Arc::new(AtomicU64::new(0)),
             data: Arc::new(std::sync::OnceLock::new()),
             reached: Arc::new(Mutex::new(HashMap::new())),
+            refused_commits: Arc::new(Mutex::new(std::collections::HashSet::new())),
             grants: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(HashMap::new())),
             restore_progress: Arc::new(Mutex::new(HashMap::new())),

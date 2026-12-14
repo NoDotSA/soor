@@ -152,3 +152,39 @@ fn a_replicated_log_segment_keeps_its_kind_and_database() {
     assert_eq!(got[0].kind, soor_store::store::CommitKind::LogSegment);
     assert_eq!(got[0].database_id, [9; 16]);
 }
+
+/// The entry `e` with its announced commit time or node changed.
+fn forged(e: &Entry, f: impl FnOnce(&mut soor_log::pb::SnapshotCommitted)) -> Entry {
+    use prost::Message;
+    let mut c = soor_log::pb::SnapshotCommitted::decode(e.payload.as_slice()).unwrap();
+    f(&mut c);
+    Entry {
+        payload: c.encode_to_vec(),
+        ..e.clone()
+    }
+}
+
+#[test]
+fn a_commit_time_that_does_not_match_its_entry_is_refused() {
+    // A peer DR must not choose the commit time retention judges by:
+    // back-dated or future snapshots could push real ones out.
+    let chunks: Vec<_> = (0..2).map(chunk).collect();
+    let (_o, e) = origin(&chunks);
+    assert!(announced(&e).unwrap().is_some());
+
+    let back = forged(&e, |c| c.committed_wall_ms -= 3 * DAY);
+    assert!(announced(&back).is_err());
+    let ahead = forged(&e, |c| c.committed_wall_ms = e.hlc.wall_ms + DAY);
+    assert!(announced(&ahead).is_err());
+    let other = forged(&e, |c| c.committed_node = vec![0x77; 32]);
+    assert!(announced(&other).is_err());
+}
+
+#[test]
+fn a_future_start_time_is_clamped_to_the_commit() {
+    let chunks: Vec<_> = (0..2).map(chunk).collect();
+    let (_o, e) = origin(&chunks);
+    let late = forged(&e, |c| c.opened_ms = c.committed_wall_ms + 30 * DAY);
+    let a = announced(&late).unwrap().unwrap();
+    assert_eq!(a.meta.opened_ms, a.meta.committed_at.wall_ms);
+}

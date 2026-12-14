@@ -34,6 +34,10 @@ fn ptr_of(p: Option<&soor_core::catalogue::pb::ChunkPtr>) -> Result<ChunkPtr, Er
         .ok_or(Error::Corrupt("malformed SnapshotCommitted entry"))
 }
 
+/// The most a commit's time may lie before the log entry announcing it.
+/// Both are stamped in one call, so a real gap is milliseconds.
+pub const COMMIT_LOG_GAP_MS: u64 = 5 * 60 * 1000;
+
 /// The snapshot a `SnapshotCommitted` entry announces.
 pub fn announced(e: &Entry) -> Result<Option<Announced>, Error> {
     if e.kind != types::SNAPSHOT_COMMITTED {
@@ -65,10 +69,25 @@ pub fn announced(e: &Entry) -> Result<Option<Announced>, Error> {
         snapshot_record: record,
         series_id: c.series_id.as_slice().try_into().map_err(|_| bad())?,
         retention: c.retention.map(Into::into).ok_or_else(bad)?,
-        opened_ms: c.opened_ms,
+        // No later than the commit: a peer cannot use a future start to
+        // make retention drop real database log segments.
+        opened_ms: c.opened_ms.min(c.committed_wall_ms),
         kind,
         database_id: c.database_id,
     };
+    // The DR that wrote the entry stamped the commit just before it. A
+    // commit time it did not stamp, or far from the entry's own time, is
+    // refused: retention judges snapshots by it, so a peer that could pick
+    // it could push real snapshots out with back-dated or future ones.
+    let at = &meta.committed_at;
+    if at.node != e.dr_id
+        || (at.wall_ms, at.logical) >= (e.hlc.wall_ms, e.hlc.logical)
+        || e.hlc.wall_ms.saturating_sub(at.wall_ms) > COMMIT_LOG_GAP_MS
+    {
+        return Err(Error::Corrupt(
+            "SnapshotCommitted time does not match its log entry",
+        ));
+    }
     Ok(Some(Announced {
         seq: e.seq,
         meta,

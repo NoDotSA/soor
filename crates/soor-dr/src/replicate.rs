@@ -91,6 +91,9 @@ impl Peer {
     }
 }
 
+/// How many refused peer entries are remembered (see `refused_commits`).
+const REFUSED_COMMITS_MAX: usize = 10_000;
+
 fn peer_err(s: tonic::Status) -> Error {
     Error::Peer("peer".into(), s.message().to_owned())
 }
@@ -332,7 +335,39 @@ impl Dr {
                 if removed_at.is_some_and(|r| e.hlc > r) {
                     continue;
                 }
-                if let Some(mut a) = soor_store::store::announced(&e).map_err(Error::Store)?
+                let announced = match soor_store::store::announced(&e) {
+                    Ok(a) => a,
+                    // A bad entry is skipped: it never imports. Reported
+                    // once (the set is bounded; a flood only re-reports).
+                    Err(err) => {
+                        let first = self.refused_commits.lock().is_ok_and(|mut set| {
+                            if set.len() >= REFUSED_COMMITS_MAX {
+                                set.clear();
+                            }
+                            set.insert((owner, e.seq))
+                        });
+                        if !first {
+                            continue;
+                        }
+                        let _ = self
+                            .raise_alert(
+                                "dr.bad_commit",
+                                crate::alerts::CRITICAL,
+                                "a peer's log announces a snapshot that does not match its entry",
+                                serde_json::json!({
+                                    "peer": hex::encode(owner),
+                                    "seq": e.seq,
+                                    "error": err.to_string(),
+                                }),
+                                false,
+                                None,
+                            )
+                            .await;
+                        sync.rejected += 1;
+                        continue;
+                    }
+                };
+                if let Some(mut a) = announced
                     && !cluster.deletions.contains_key(&a.meta.snapshot_id)
                     && !cluster.legal.contains_key(&a.meta.snapshot_id)
                 {
